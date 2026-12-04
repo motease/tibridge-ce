@@ -43,15 +43,28 @@ curl -fsS http://127.0.0.1:8080/api/ready
 
 返回的 `status` 和 `ticdc` 都是 `ready` 时，在本机浏览器打开 `http://127.0.0.1:8080`，用刚才配置的账号登录。
 
-### 2. 使用docker快速开始
-直接获取[docker-compose.yaml](deploy/docker/docker-compose.yaml)和[.env.example](deploy/docker/.env.example)文件. 把.env.example文件修改为.env，并修改里面的参数。
-```sh
-# 拉取镜像并启动，端口默认为18080
-docker compose -f docker-compose.yaml up -d
-# 查看镜像状态为 up 
-docker ps -a
+### 2. Docker Compose 部署
+
+在目标架构的 Linux 主机运行 `make docker-image`，镜像包含 Web 和两个 Engine 程序。将 [docker-compose.yaml](deploy/docker/docker-compose.yaml) 放到部署目录，在同一目录创建权限为 `600` 的 `.env`。首次启动需设置管理员密码。
+
+```dotenv
+INITIAL_ADMIN_USERNAME=admin
+INITIAL_ADMIN_PASSWORD='替换为至少8位且含大小写字母和数字的密码'
+WEB_HOST=127.0.0.1
+WEB_PORT=8080
+DATA_DIR=/srv/tibridge/data
 ```
-查看docker `status` 为 up 时，在本机浏览器打开 `http://127.0.0.1:18080`，用在.env中配置的账号和密码登录。
+
+```sh
+sudo install -d -m 700 -o 10001 -g 10001 /srv/tibridge/data
+docker compose --env-file .env -f docker-compose.yaml up -d
+docker compose --env-file .env -f docker-compose.yaml ps
+```
+
+默认从本机 `http://127.0.0.1:8080` 访问。需要局域网访问时，把 `WEB_HOST` 改为宿主机的局域网 IP。宿主机数据目录挂载到容器的 `/var/lib/tibridge`，其中 `metadata.db` 保存平台元数据，`engine/` 保存任务文件和日志。修改挂载路径时，将已有数据迁到新目录并保留 UID 10001 的读写权限。
+
+使用外部元数据库时，在 `.env` 设置 `DB_DRIVER=mysql` 或 `pgsql`，并填写对应的 `DB_DSN`。Prometheus 地址使用 `PROMETHEUS_URL`。更换镜像标签可设置 `TIBRIDGE_IMAGE`，修改参数后再次执行 `up -d`。首次初始化完成后，在 Web 中修改管理员密码。
+
 
 
 ## 第一条同步任务
@@ -107,27 +120,6 @@ DBNGINX_WEB_TICDC_DATA_DIR="$PWD/web/backend/ticdc-data" \
 
 在目标架构的 Linux 主机上执行 `make package`，会在 `dist/` 生成 `.tar.gz` 安装包及 SHA-256 校验文件，支持 amd64 和 arm64。版本号来自 [VERSION](VERSION)，也可以用 `make package PACKAGE_VERSION=v1.0.1` 指定本次打包版本。
 
-### Docker Compose 部署
-
-在目标架构的 Linux 主机运行 `make docker-image`，镜像包含 Web 和两个 Engine 程序。将 [docker-compose.yaml](deploy/docker/docker-compose.yaml) 放到部署目录，在同一目录创建权限为 `600` 的 `.env`。首次启动需设置管理员密码。
-
-```dotenv
-INITIAL_ADMIN_USERNAME=admin
-INITIAL_ADMIN_PASSWORD='替换为至少8位且含大小写字母和数字的密码'
-WEB_HOST=127.0.0.1
-WEB_PORT=8080
-DATA_DIR=/srv/tibridge/data
-```
-
-```sh
-sudo install -d -m 700 -o 10001 -g 10001 /srv/tibridge/data
-docker compose --env-file .env -f docker-compose.yaml up -d
-docker compose --env-file .env -f docker-compose.yaml ps
-```
-
-默认从本机 `http://127.0.0.1:8080` 访问。需要局域网访问时，把 `WEB_HOST` 改为宿主机的局域网 IP。宿主机数据目录挂载到容器的 `/var/lib/tibridge`，其中 `metadata.db` 保存平台元数据，`engine/` 保存任务文件和日志。修改挂载路径时，将已有数据迁到新目录并保留 UID 10001 的读写权限。
-
-使用外部元数据库时，在 `.env` 设置 `DB_DRIVER=mysql` 或 `pgsql`，并填写对应的 `DB_DSN`。Prometheus 地址使用 `PROMETHEUS_URL`。更换镜像标签可设置 `TIBRIDGE_IMAGE`，修改参数后再次执行 `up -d`。首次初始化完成后，在 Web 中修改管理员密码。
 
 ## 代码目录
 

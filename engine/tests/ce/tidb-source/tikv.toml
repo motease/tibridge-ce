@@ -1,0 +1,11 @@
+# Copyright 2026 TenSafe, Inc.
+[storage]
+reserve-space = "0MB"
+[storage.block-cache]
+capacity = "128MB"
+[rocksdb]
+max-open-files = 512
+[raftdb]
+max-open-files = 512
+[readpool.unified]
+max-thread-count = 2

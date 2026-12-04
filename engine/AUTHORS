@@ -1,0 +1,9 @@
+# TiBridge CE authors and attribution
+
+Copyright 2026 TenSafe, Inc.
+
+TiBridge CE project authorship and maintenance: TenSafe.
+
+Applicable upstream and third-party source, copyright, license, and attribution notices accompany the relevant files. TiBridge CE contributions and downstream changes have separate attribution.
+
+TenSafe modified the upstream `go.mod` and `go.sum` dependency records for TiBridge Community Edition.

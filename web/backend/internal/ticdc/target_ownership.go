@@ -1,0 +1,84 @@
+// Copyright 2026 TenSafe, Inc.
+
+package ticdc
+
+import (
+	"fmt"
+	"net"
+	"slices"
+	"strings"
+)
+
+// The data directory already has a single management owner. Hold runner.mu
+// across this check and the operation's reservation, including target preparation.
+// This guards tasks managed here; unrelated installations must use separate targets.
+func (r *runner) requireTargetAvailable(task Task) error {
+	for _, other := range r.store.list() {
+		if other.ID == task.ID || !sameTargetEndpoint(other, task) {
+			continue
+		}
+		var overlap string
+		for _, a := range task.Objects {
+			for _, b := range other.Objects {
+				if strings.EqualFold(a.TargetSchema, b.TargetSchema) && strings.EqualFold(a.TargetTable, b.TargetTable) {
+					overlap = a.TargetSchema + "." + a.TargetTable
+				}
+			}
+		}
+		if overlap == "" {
+			continue
+		}
+		busy := other.SCNSync != nil && other.SCNSync.Mode == "native" && (other.SCNSync.State == "requested" || other.SCNSync.State == "running") || len(r.processes[other.ID]) > 0 || r.preflight[other.ID] || r.resyncing[other.ID] ||
+			(r.comparing[other.ID] && other.Compare == "repairing")
+		switch other.State {
+		case "running", "starting", "stopping", "pausing", "resetting":
+			busy = true
+		}
+		if !busy {
+			// A failed/stopped task may still have a surviving writer.
+			busy = r.requireNoResidualProcesses(other) != nil
+		}
+		if busy {
+			return fmt.Errorf("目标表 %s 正被任务 %s（%s）占用；请先停止该任务及其后台写入，再操作当前任务", overlap, other.Name, other.ID)
+		}
+	}
+	return nil
+}
+
+func sameTargetEndpoint(a, b Task) bool {
+	// A schema is scoped to the connected database on PostgreSQL and SQL
+	// Server. Oracle service names can alias the same PDB, so keep the
+	// conservative address check for Oracle targets.
+	if engine := targetEngine(a); engine == targetEngine(b) && a.Target.Database != "" && b.Target.Database != "" {
+		switch engine {
+		case "postgres":
+			if a.Target.Database != b.Target.Database {
+				return false
+			}
+		case "mssql":
+			if !strings.EqualFold(a.Target.Database, b.Target.Database) {
+				return false
+			}
+		}
+	}
+	if targetEndpointKey(a.Target) == targetEndpointKey(b.Target) {
+		return true
+	}
+	return a.TargetDataSourceID != "" && a.TargetDataSourceID == b.TargetDataSourceID &&
+		!slices.Contains(a.TargetOverrideFields, "address") && !slices.Contains(b.TargetOverrideFields, "address")
+}
+
+func targetEndpointKey(e Endpoint) string {
+	address := strings.ToLower(strings.TrimSpace(e.Address))
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		host, port = strings.Trim(address, "[]"), "4000"
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		host = "loopback"
+	} else if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
+	}
+	return net.JoinHostPort(host, port)
+}

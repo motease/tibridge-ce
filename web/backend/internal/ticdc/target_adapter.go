@@ -1,0 +1,374 @@
+// Copyright 2026 TenSafe, Inc.
+
+package ticdc
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/sijms/go-ora/v2/network"
+)
+
+// Tasks saved before the target selector always identify a TiDB downstream.
+func targetEngine(task Task) string {
+	if engine := strings.ToLower(strings.TrimSpace(task.TargetEngine)); engine != "" {
+		return engine
+	}
+	return "tidb"
+}
+
+func targetCheckpointSchema(task Task) string {
+	if targetEngine(task) == "oracle" {
+		return strings.ToUpper(task.Target.User)
+	}
+	return "tidb_cdc"
+}
+
+func defaultMSSQLAddedColumns(task Task) string {
+	if targetEngine(task) == "tidb" {
+		return "follow"
+	}
+	return "stop"
+}
+
+// The worker receives its password separately. Keep diagnostics and comparison
+// command arguments independent of the target credential.
+func targetSinkURL(task Task) *url.URL {
+	engine := targetEngine(task)
+	u := &url.URL{Scheme: engine, Host: task.Target.Address, Path: "/", User: url.User(task.Target.User)}
+	q := u.Query()
+	q.Set("time-zone", taskTimeZone(task))
+	workers, maxTxnRows, _ := sinkWriteProfile(task.SnapshotSpeed)
+	q.Set("worker-count", strconv.Itoa(workers))
+	q.Set("max-txn-row", strconv.Itoa(maxTxnRows))
+	switch engine {
+	case "tidb":
+		if !nativeTiDBTask(task) && task.oracleDictionaryGeneration != oracleDictionaryManaged {
+			u.Scheme = "mysql"
+		}
+	case "postgres":
+		u.Path += task.Target.Database
+	case "mssql":
+		u.Scheme = "sqlserver"
+		q.Set("database", task.Target.Database)
+		q.Set("encrypt", "disable")
+	case "oracle":
+		u.Path += task.Target.Service
+		q.Set("oracle-strict", "true")
+	}
+	u.RawQuery = q.Encode()
+	return u
+}
+
+func openTaskTarget(ctx context.Context, task Task, password string) (*sql.DB, error) {
+	endpoint := task.Target
+	endpoint.Password = password
+	return openDB(ctx, targetEngine(task), endpoint)
+}
+
+func targetTableSQL(task Task, schema, table string) string {
+	quote := func(name, delimiter string) string {
+		return delimiter + strings.ReplaceAll(name, delimiter, delimiter+delimiter) + delimiter
+	}
+	switch targetEngine(task) {
+	case "oracle":
+		return quote(strings.ToUpper(schema), `"`) + "." + quote(strings.ToUpper(table), `"`)
+	case "postgres":
+		return quote(schema, `"`) + "." + quote(table, `"`)
+	case "mssql":
+		bracket := func(name string) string { return "[" + strings.ReplaceAll(name, "]", "]]") + "]" }
+		return bracket(schema) + "." + bracket(table)
+	default:
+		return quote(schema, "`") + "." + quote(table, "`")
+	}
+}
+
+func targetParameter(task Task, number int) string {
+	arg := strconv.Itoa(number)
+	switch targetEngine(task) {
+	case "oracle":
+		return ":" + arg
+	case "postgres":
+		return "$" + arg
+	case "mssql":
+		return "@p" + arg
+	default:
+		return "?"
+	}
+}
+
+func validateTaskTarget(task Task) error {
+	engine := targetEngine(task)
+	switch engine {
+	case "oracle", "mysql", "postgres", "mssql", "tidb":
+	default:
+		return fmt.Errorf("不支持的目标库类型: %q", engine)
+	}
+	if err := validateEndpoint(task.Target, engine, false); err != nil {
+		return fmt.Errorf("目标库: %w", err)
+	}
+	if engine == "tidb" {
+		return nil
+	}
+	switch engine {
+	case "postgres", "mssql":
+		if task.Target.Database == "" {
+			return fmt.Errorf("%s 目标数据库名必填", engineLabel(engine))
+		}
+	case "oracle":
+		service := task.Target.Service
+		if service == "" || len(service) > 255 || strings.ContainsAny(service, " \t\r\n/\\") {
+			return errors.New("Oracle 目标库必须填写有效的 PDB 或非 CDB 服务名")
+		}
+		if !safeName.MatchString(task.Target.User) {
+			return errors.New("Oracle 目标用户名必须是可用作检查点 Schema 的普通数据库标识符")
+		}
+	}
+	if !ordinarySnapshot(task) && ((task.CaptureMode != "" && task.CaptureMode != CaptureModeLog) || taskSnapshotOnly(task)) ||
+		task.SnapshotConsistent || task.IntelligentSync != nil {
+		return errors.New("当前目标库仅支持普通表全量和单向日志增量")
+	}
+	if targetTableMode(task) != TargetTableModeExisting && !externalAutoTarget(task) {
+		return errors.New("当前目标库需要使用预建表或外部源普通表自动建表")
+	}
+	if task.ObjectFailurePolicy == "isolate" || task.SchemaRecovery == "follow" || task.SelfHealMode == "auto" {
+		return errors.New("当前目标库不支持对象隔离、自动结构重建或自动自愈")
+	}
+	if task.Engine == "mssql" && (task.MSSQLAddedColumns == "follow" || task.MSSQLRetireOwnedCDC) {
+		return errors.New("SQL Server 源库在当前目标上必须遇新增列停止，并保留原 CDC 捕获实例")
+	}
+	for _, object := range task.Objects {
+		if object.Kind != "table" {
+			return fmt.Errorf("当前目标库仅支持普通表: %s", object.Source)
+		}
+		if object.ExchangeType != nil || objectRowKey(object) || (!externalAutoTarget(task) && (len(object.IgnoreTargetColumns) != 0 || len(object.ColumnTypes) != 0)) {
+			return fmt.Errorf("当前目标库使用预建表结构，不支持整行行键、软删除、下游维护字段或目标类型覆盖: %s", object.Source)
+		}
+	}
+	return nil
+}
+
+// Non-TiDB targets opt in to initial CREATE explicitly. Tasks saved before
+// this option continue to use DBA-maintained targets.
+func externalAutoTarget(task Task) bool {
+	return !nativeTiDBTask(task) && targetEngine(task) != "tidb" && task.TargetTableMode == TargetTableModeAuto && strings.TrimSpace(task.TargetTableDDL) == ""
+}
+
+func taskUsesPortableTarget(task Task) bool {
+	switch targetEngine(task) {
+	case "oracle", "postgres", "mssql":
+		return true
+	default:
+		return false
+	}
+}
+
+func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, password string) []Check {
+	engine := targetEngine(task)
+	connected := Check{Name: "连接 " + engineLabel(engine) + " 目标库"}
+	db, err := openTaskTarget(ctx, task, password)
+	if err != nil {
+		connected.Detail = redactDBError(err, password).Error()
+		return []Check{connected}
+	}
+	defer db.Close()
+	var targetContainer string
+	switch engine {
+	case "mysql":
+		var version string
+		if err = db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err == nil && strings.Contains(strings.ToLower(version), "tidb") {
+			err = errors.New("目标是 TiDB 服务，请在向导中选择 TiDB")
+		}
+	case "oracle":
+		targetContainer, err = oracleSessionContainer(ctx, db)
+		if err == nil && (strings.EqualFold(targetContainer, "CDB$ROOT") || strings.EqualFold(targetContainer, "PDB$SEED")) {
+			err = errors.New("请使用目标 Oracle PDB 服务或非 CDB 服务")
+		}
+	}
+	if err != nil {
+		connected.Detail = redactDBError(err, password).Error()
+		return []Check{connected}
+	}
+	connected.OK, connected.Detail = true, "目标库连接已验证"
+	result := []Check{connected}
+	if conflicts := sourceTargetOverlaps(task); len(conflicts) != 0 && sourceTargetSameDatabase(ctx, task, source, db, targetContainer) {
+		return append(result, Check{Name: "源库与目标库对象隔离", Detail: "源表和目标表重合: " + strings.Join(conflicts, "、")})
+	}
+	if externalAutoTarget(task) {
+		return result
+	}
+	return append(result, nonTiDBTargetTablesCheck(ctx, db, task, password))
+}
+
+// Oracle 11g has no multitenant container attribute. Confirm the server
+// version before treating an unavailable attribute as a non-CDB.
+func oracleSessionContainer(ctx context.Context, db *sql.DB) (string, error) {
+	var name sql.NullString
+	err := db.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV','CON_NAME') FROM dual").Scan(&name)
+	if err == nil && name.Valid && name.String != "" {
+		return name.String, nil
+	}
+	var oe *network.OracleError
+	if err != nil && (!errors.As(err, &oe) || oe.ErrCode != 2003) {
+		return "", err
+	}
+	var legacy int
+	if e := db.QueryRowContext(ctx, "SELECT 1 FROM SYS.V_$VERSION WHERE BANNER LIKE 'Oracle Database 11g %' AND ROWNUM=1").Scan(&legacy); e != nil {
+		return "", fmt.Errorf("无法确认 Oracle 非 CDB 版本: %w", e)
+	}
+	return "", nil
+}
+
+// Resolve the exact configured spelling first, then accept one unambiguous
+// Oracle dictionary match for legacy tasks with unquoted names.
+func oracleMappedTarget(ctx context.Context, db *sql.DB, schema, table string) (string, string, error) {
+	rows, err := db.QueryContext(ctx, `SELECT OWNER,TABLE_NAME FROM ALL_TABLES WHERE UPPER(OWNER)=UPPER(:1) AND UPPER(TABLE_NAME)=UPPER(:2) AND TEMPORARY='N'`, schema, table)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	var matchSchema, matchTable string
+	count := 0
+	for rows.Next() {
+		if err := rows.Scan(&matchSchema, &matchTable); err != nil {
+			return "", "", err
+		}
+		if matchSchema == schema && matchTable == table {
+			return schema, table, nil
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", err
+	}
+	switch count {
+	case 0:
+		return "", "", sql.ErrNoRows
+	case 1:
+		return matchSchema, matchTable, nil
+	}
+	return "", "", fmt.Errorf("目标 %s.%s 匹配多个仅大小写不同的表，请使用实际名称", schema, table)
+}
+
+func nonTiDBTargetTablesCheck(ctx context.Context, db *sql.DB, task Task, password string) Check {
+	engine := targetEngine(task)
+	check := Check{Name: engineLabel(engine) + " 目标表"}
+	var query string
+	switch engine {
+	case "mysql":
+		query = "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'"
+	case "postgres":
+		query = "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p')"
+	case "mssql":
+		query = "SELECT COUNT(*) FROM sys.tables t JOIN sys.schemas s ON t.schema_id=s.schema_id WHERE s.name=@p1 AND t.name=@p2 AND t.is_ms_shipped=0"
+
+	}
+	var missing []string
+	for _, object := range task.Objects {
+		schema, table := object.TargetSchema, object.TargetTable
+		if engine == "oracle" {
+			_, _, err := oracleMappedTarget(ctx, db, schema, table)
+			if errors.Is(err, sql.ErrNoRows) {
+				missing = append(missing, schema+"."+table)
+				continue
+			}
+			if err != nil {
+				check.Detail = redactDBError(err, password).Error()
+				return check
+			}
+			continue
+		}
+		var count int
+		if err := db.QueryRowContext(ctx, query, schema, table).Scan(&count); err != nil {
+			check.Detail = redactDBError(err, password).Error()
+			return check
+		}
+		if count == 0 {
+			missing = append(missing, schema+"."+table)
+		}
+	}
+	if len(missing) > 0 {
+		check.Detail = "目标库缺少可见的预建普通表: " + strings.Join(missing, "、")
+		return check
+	}
+	check.OK, check.Detail = true, fmt.Sprintf("%d 个映射目标表均已存在", len(task.Objects))
+	return check
+}
+
+func sourceTargetOverlaps(task Task) []string {
+	if task.Engine != targetEngine(task) {
+		return nil
+	}
+	sources := make(map[string]bool, len(task.Objects))
+	for _, object := range task.Objects {
+		parts := strings.Split(object.Source, ".")
+		if len(parts) >= 2 {
+			sources[strings.ToLower(strings.Join(parts[len(parts)-2:], "."))] = true
+		}
+	}
+	var overlaps []string
+	for _, object := range task.Objects {
+		target := object.TargetSchema + "." + object.TargetTable
+		if sources[strings.ToLower(target)] {
+			overlaps = append(overlaps, target)
+		}
+	}
+	return overlaps
+}
+
+// Use server identity when visible so aliases do not accidentally route writes
+// back to their capture tables. Owners without identity privileges can still
+// use separately addressed instances.
+func sourceTargetSameDatabase(ctx context.Context, task Task, source Endpoint, target *sql.DB, targetContainer string) bool {
+	var identityQuery string
+	sameAddress := targetEndpointKey(source) == targetEndpointKey(task.Target)
+	switch task.Engine {
+	case "mysql":
+		identityQuery = "SELECT @@server_uuid"
+	case "postgres":
+		if source.Database != task.Target.Database {
+			return false
+		}
+		identityQuery = "SELECT system_identifier::text FROM pg_control_system()"
+	case "mssql":
+		if !strings.EqualFold(source.Database, task.Target.Database) {
+			return false
+		}
+		identityQuery = "SELECT CONVERT(varchar(36), database_guid) FROM sys.database_recovery_status WHERE database_id=DB_ID()"
+	case "oracle":
+		if source.PDB != "" {
+			if !strings.EqualFold(source.PDB, targetContainer) {
+				return false
+			}
+		} else if !strings.EqualFold(source.Service, task.Target.Service) {
+			sameAddress = false
+		}
+		identityQuery = "SELECT TO_CHAR(DBID) FROM V$DATABASE"
+	default:
+		return false
+	}
+	if sameAddress {
+		return true
+	}
+	db, err := openDB(ctx, task.Engine, source)
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	if task.Engine == "oracle" && source.PDB == "" {
+		sourceContainer, err := oracleSessionContainer(ctx, db)
+		if err != nil ||
+			!strings.EqualFold(sourceContainer, targetContainer) {
+			return false
+		}
+	}
+	var sourceID, targetID string
+	return db.QueryRowContext(ctx, identityQuery).Scan(&sourceID) == nil &&
+		target.QueryRowContext(ctx, identityQuery).Scan(&targetID) == nil &&
+		sourceID != "" && sourceID == targetID
+}

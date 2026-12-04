@@ -1,0 +1,399 @@
+// Copyright 2026 TenSafe, Inc.
+
+package ticdc
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"go.etcd.io/bbolt"
+)
+
+const nativeBootstrapFile = "tidb-native-bootstrap.db"
+
+type nativeGeneration struct {
+	Low  uint64 `json:"low"`
+	High uint64 `json:"high"`
+}
+
+type nativeDispatcher struct {
+	Matcher      []string `json:"matcher"`
+	TargetSchema string   `json:"target-schema"`
+	TargetTable  string   `json:"target-table"`
+}
+
+type nativeBootstrapRoute struct {
+	Source       string `json:"source"`
+	TargetSchema string `json:"target_schema"`
+	TargetTable  string `json:"target_table"`
+}
+
+type nativeBootstrapHandoff struct {
+	ClusterID uint64                 `json:"source_cluster_id"`
+	Keyspace  string                 `json:"keyspace"`
+	StartTS   uint64                 `json:"start_ts"`
+	FeedID    string                 `json:"changefeed"`
+	Routes    []nativeBootstrapRoute `json:"routes"`
+}
+
+var nativeBootstrapIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func validNativeBootstrapRoute(object Object) bool {
+	schema, table, ok := strings.Cut(object.Source, ".")
+	return ok && nativeBootstrapIdentifier.MatchString(schema) && nativeBootstrapIdentifier.MatchString(table) &&
+		nativeBootstrapIdentifier.MatchString(object.TargetSchema) && nativeBootstrapIdentifier.MatchString(object.TargetTable)
+}
+
+func nativeBootstrapRoutes(t Task) []nativeBootstrapRoute {
+	routes := make([]nativeBootstrapRoute, 0, len(t.Objects))
+	for _, o := range t.Objects {
+		routes = append(routes, nativeBootstrapRoute{Source: o.Source, TargetSchema: o.TargetSchema, TargetTable: o.TargetTable})
+	}
+	slices.SortFunc(routes, func(a, b nativeBootstrapRoute) int { return strings.Compare(a.Source, b.Source) })
+	return routes
+}
+
+func nativeBootstrapFeedMatches(f nativeFeed, s nativeState, t Task) bool {
+	if s.StartTS <= 1 || f.ID != s.FeedID || f.UpstreamID != s.ClusterID || f.StartTS != s.StartTS ||
+		f.CheckpointTS < s.StartTS || f.Generation == (nativeGeneration{}) ||
+		s.Generation != nil && *s.Generation != f.Generation || !nativeFeedTimeZoneMatches(f, t) {
+		return false
+	}
+	want := targetSinkURL(t)
+	have, err := url.Parse(f.SinkURI)
+	if err != nil || want == nil || want.User == nil || have.User == nil || want.Host != have.Host ||
+		want.User.Username() != have.User.Username() || strings.TrimSuffix(want.Path, "/") != strings.TrimSuffix(have.Path, "/") ||
+		nativeSinkScheme(want.Scheme) != nativeSinkScheme(have.Scheme) || want.Query().Get("database") != have.Query().Get("database") ||
+		targetEngine(t) == "oracle" && have.Query().Get("oracle-strict") != "true" {
+		return false
+	}
+	if s.SinkIdentity != "" && s.SinkIdentity != nativeSinkIdentity(have) {
+		return false
+	}
+	gotRules := slices.Clone(f.Config.Filter.Rules)
+	slices.Sort(gotRules)
+	if !slices.Equal(gotRules, nativeRules(t)) {
+		return false
+	}
+	expected := map[string]nativeBootstrapRoute{}
+	for _, route := range nativeBootstrapRoutes(t) {
+		if route.Source != route.TargetSchema+"."+route.TargetTable {
+			expected[route.Source] = route
+		}
+	}
+	if len(f.Config.Sink.Dispatchers) != len(expected) {
+		return false
+	}
+	for _, d := range f.Config.Sink.Dispatchers {
+		if len(d.Matcher) != 1 {
+			return false
+		}
+		route, ok := expected[d.Matcher[0]]
+		if !ok || d.TargetSchema != route.TargetSchema || d.TargetTable != route.TargetTable {
+			return false
+		}
+		delete(expected, d.Matcher[0])
+	}
+	return true
+}
+
+func (h nativeBootstrapHandoff) matches(s nativeState, t Task) bool {
+	return h.ClusterID == s.ClusterID && h.Keyspace == "default" && h.StartTS == s.StartTS &&
+		h.FeedID == s.FeedID && slices.Equal(h.Routes, nativeBootstrapRoutes(t))
+}
+
+// After the bootstrap child exits, inspect the Engine's durable create intent.
+// A snapshot TSO alone does not prove that the Engine created a feed.
+func bootstrapCreateAttempted(dir string, s *nativeState, t Task) (bool, error) {
+	if s.FeedID != t.TiDBChangefeedID || s.FeedID != nativeFeedID(filepath.Join(dir, "task.json")) ||
+		s.Fingerprint != nativeFingerprint(t) || s.StartTS <= 1 || s.StartTS != s.SnapshotTS {
+		return false, errors.New("跨库任务的引导身份与恢复点不符")
+	}
+	db, err := bbolt.Open(filepath.Join(dir, nativeBootstrapFile), 0600, &bbolt.Options{ReadOnly: true, Timeout: time.Second})
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("读取引擎引导状态: %w", err)
+	}
+	defer db.Close()
+	var record struct {
+		Version         int
+		Handoff         nativeBootstrapHandoff
+		Ready           bool
+		CreateAttempted bool   `json:"create_attempted"`
+		NativeGID       string `json:"native_gid"`
+	}
+	err = db.View(func(tx *bbolt.Tx) error {
+		b := tx.Bucket([]byte("tidb-bootstrap"))
+		if b == nil {
+			return nil // Engine opened the file but has not started the snapshot.
+		}
+		if err := json.Unmarshal(b.Get([]byte("state")), &record); err != nil {
+			return err
+		}
+		if record.Version != 1 || !record.Handoff.matches(*s, t) || record.CreateAttempted && !record.Ready {
+			return errors.New("引擎引导记录与任务不符")
+		}
+		if record.NativeGID != "" {
+			gid, err := hex.DecodeString(record.NativeGID)
+			if err != nil || len(gid) != 16 || !record.CreateAttempted {
+				return errors.New("引擎引导记录的 changefeed 代际无效")
+			}
+			generation := nativeGeneration{Low: binary.LittleEndian.Uint64(gid), High: binary.LittleEndian.Uint64(gid[8:])}
+			if generation == (nativeGeneration{}) || s.Generation != nil && *s.Generation != generation {
+				return errors.New("引擎与 Web 记录的 changefeed 代际不符")
+			}
+			s.Generation = &generation
+		}
+		return nil
+	})
+	return record.CreateAttempted, err
+}
+
+func resumeBootstrapFeed(ctx context.Context, c nativeHTTP, s nativeState, t Task) error {
+	f, err := c.feed(ctx, s.FeedID)
+	if errors.Is(err, errNativeMissing) {
+		return errors.New("已绑定的原生 changefeed 已被删除，不能在现有目标上静默重建")
+	}
+	if err != nil {
+		return err
+	}
+	if s.Generation == nil || !nativeBootstrapFeedMatches(f, s, t) {
+		return errors.New("原生 changefeed 已变化，不能从现有检查点恢复")
+	}
+	if f.State == "stopped" {
+		return c.request(ctx, "POST", "/api/v2/changefeeds/"+s.FeedID+"/resume", map[string]any{}, nil)
+	}
+	return nil
+}
+
+func nativeSinkScheme(scheme string) string {
+	switch scheme {
+	case "postgresql":
+		return "postgres"
+	case "mssql":
+		return "sqlserver"
+	default:
+		return scheme
+	}
+}
+
+func nativeSinkIdentity(sink *url.URL) string {
+	clean := *sink
+	clean.User = url.User(sink.User.Username())
+	clean.RawQuery = sink.Query().Encode()
+	digest := sha256.Sum256([]byte(clean.String()))
+	return hex.EncodeToString(digest[:])
+}
+
+func nativeBootstrapSinkURL(t Task, password string) *url.URL {
+	sink := targetSinkURL(t)
+	if sink == nil || sink.User == nil {
+		return nil
+	}
+	sink.User = url.UserPassword(sink.User.Username(), password)
+	if targetEngine(t) == "mysql" {
+		// The bootstrap validates a strict list of MySQL connection options.
+		// External-source applier tuning does not configure its snapshot loader.
+		q := sink.Query()
+		q.Del("worker-count")
+		q.Del("max-txn-row")
+		sink.RawQuery = q.Encode()
+	}
+	return sink
+}
+
+func nativeBootstrapStartTS(ctx context.Context, db *sql.DB) (uint64, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var tso uint64
+	if err := tx.QueryRowContext(ctx, "SELECT @@tidb_current_ts").Scan(&tso); err != nil {
+		return 0, err
+	}
+	if tso <= 1 {
+		return 0, errors.New("源 TiDB 未返回有效的全量起点 TSO")
+	}
+	return tso, nil
+}
+
+func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql.DB, source Endpoint, targetPassword string) (retErr error) {
+	if !filepath.IsAbs(binary) {
+		return errors.New("TiDB 跨库引导需要配置同发行版引擎的绝对路径")
+	}
+	binding, err := inspectNativeBinding(ctx, t, source)
+	if err != nil {
+		return err
+	}
+	cluster := binding.Info.SourceClusterID
+	if t.TiDBChangefeedID != nativeFeedID(filepath.Join(dir, "task.json")) {
+		return errors.New("TiDB 跨库引导的任务与 changefeed 身份不符")
+	}
+	stateFile := filepath.Join(dir, "tidb-native.json")
+	bootstrapFile := filepath.Join(dir, nativeBootstrapFile)
+	c := newNativeHTTP(t.TiDBCDCAddress)
+	s, err := readNativeState(stateFile)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(bootstrapFile); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("引擎引导状态已有记录，但 Web 任务起点不可用；请检查原有任务状态")
+		}
+		if _, err := c.feed(ctx, t.TiDBChangefeedID); !errors.Is(err, errNativeMissing) {
+			if err != nil {
+				return err
+			}
+			return errors.New("原生 changefeed 已存在，拒绝覆盖或接管")
+		}
+		tso, err := nativeBootstrapStartTS(ctx, db)
+		if err != nil {
+			return err
+		}
+		s = nativeState{
+			FeedID: t.TiDBChangefeedID, Fingerprint: nativeFingerprint(t), ClusterID: cluster,
+			StartTS: tso, SnapshotTS: tso,
+		}
+		if err = writeNativeState(stateFile, s); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if s.FeedID != t.TiDBChangefeedID || s.Fingerprint != nativeFingerprint(t) || s.ClusterID != cluster || s.StartTS <= 1 {
+		return errors.New("任务端点、对象或源 PD 集群已变化；不能复用原有跨库引导起点")
+	}
+	defer func() {
+		if ctx.Err() != nil && errors.Is(retErr, context.Canceled) {
+			retErr = nil
+		}
+		shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := pauseTiDBTask(shutdown, t, stateFile); err != nil && retErr == nil {
+			retErr = err
+		}
+	}()
+	nativeLog("tidb native applier started", "[resumePosition=native]")
+	if s.Complete || s.Generation != nil {
+		// A pause can bind the generation before the Engine finishes transferring history.
+		if !s.Complete {
+			attempted, err := bootstrapCreateAttempted(dir, &s, t)
+			if err != nil {
+				return err
+			}
+			if !attempted {
+				return errors.New("缺少原有引导创建记录，不能恢复未完成交接的 changefeed")
+			}
+		}
+		if err := resumeBootstrapFeed(ctx, c, s, t); err != nil {
+			return err
+		}
+	}
+	if !s.Complete {
+		nativeLog("tidb native bootstrap started", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
+		if err := executeNativeBootstrap(ctx, t, dir, binary, binding.EffectivePD[0], source.Password, targetPassword, s); err != nil {
+			return err
+		}
+		f, err := c.feed(ctx, s.FeedID)
+		if err != nil {
+			return err
+		}
+		if !nativeBootstrapFeedMatches(f, s, t) {
+			return errors.New("引导结束后原生 changefeed 身份与目标路由不符，拒绝接管")
+		}
+		u, _ := url.Parse(f.SinkURI)
+		s.Complete, s.Generation, s.SinkIdentity = true, &f.Generation, nativeSinkIdentity(u)
+		if err := writeNativeState(stateFile, s); err != nil {
+			return err
+		}
+		nativeLog("tidb native snapshot completed", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
+	}
+	nativeLog("tidb cdc streaming started", "[changefeed="+s.FeedID+"] [incrementalCounters=unavailable]")
+	return watchNativeFeed(ctx, c, t, s)
+}
+
+func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, sourcePassword, targetPassword string, state nativeState) error {
+	mapping := struct {
+		Tables []nativeBootstrapRoute `json:"tables"`
+	}{nativeBootstrapRoutes(t)}
+	payload, err := json.Marshal(mapping)
+	if err != nil {
+		return err
+	}
+	mappingPath := filepath.Join(dir, "tidb-native-bootstrap-mapping.json")
+	if err := os.WriteFile(mappingPath, payload, 0600); err != nil {
+		return err
+	}
+	sink := nativeBootstrapSinkURL(t, targetPassword)
+	if sink == nil {
+		return errors.New("TiDB 跨库目标地址不可用")
+	}
+	secretDir, err := os.MkdirTemp("", "tibridge-native-bootstrap-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(secretDir)
+	secretPath := filepath.Join(secretDir, "target.uri")
+	if err := os.WriteFile(secretPath, []byte(sink.String()), 0640); err != nil {
+		return err
+	}
+	if err := os.Chmod(secretPath, 0640); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, binary, "cli", "--server", t.TiDBCDCAddress, "changefeed", "bootstrap-tidb",
+		"--source-pd", pd, "--source-address", t.Source.Address, "--source-user", t.Source.User,
+		"--source-password-file", filepath.Join(dir, "source.pwd"), "--target-uri-file", secretPath,
+		"--mapping", mappingPath, "--state-file", filepath.Join(dir, nativeBootstrapFile),
+		"--changefeed-id", state.FeedID, "--start-ts", strconv.FormatUint(state.StartTS, 10))
+	cmd.Args = append(cmd.Args, snapshotConcurrencyArgs(t, "snapshot-concurrency")...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 8 * time.Second
+	// Stream the Engine's structure events to the worker log while leaving
+	// stdout exclusively for the durable handoff JSON.
+	diagnostics, err := os.CreateTemp(secretDir, "diagnostics-")
+	if err != nil {
+		return err
+	}
+	writer := &redactingLog{file: diagnostics, mirror: os.Stderr, secrets: []string{sourcePassword, targetPassword}}
+	cmd.Stderr = writer
+	stdout, err := cmd.Output()
+	if closeErr := writer.Close(); err == nil && closeErr != nil {
+		return closeErr
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			last, _ := tail(diagnostics.Name(), 8<<20)
+			detail := strings.TrimSpace(RedactPublicText(last, sourcePassword, targetPassword))
+			if summary := engineStructureSummary(detail); summary != "" {
+				return errors.New(summary)
+			}
+			return fmt.Errorf("TiDB 跨库引导失败: %w\n%s", err, detail)
+		}
+		return fmt.Errorf("启动 TiDB 跨库引导: %w", err)
+	}
+	var handoff nativeBootstrapHandoff
+	if json.Unmarshal(stdout, &handoff) != nil || !handoff.matches(state, t) {
+		return errors.New("TiDB 跨库引导返回的交接记录与原任务身份不符")
+	}
+	return nil
+}

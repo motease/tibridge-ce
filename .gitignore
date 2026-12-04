@@ -1,0 +1,36 @@
+# Local tools and environment
+.idea/
+.DS_Store
+Thumbs.db
+__pycache__/
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Release packages and Engine binaries
+/dist/
+/engine/bin/
+/engine/**/*.log
+
+# Web dependencies, builds and local test output
+/web/**/node_modules/
+/web/**/dist/
+/web/**/coverage/
+/web/**/tmp/
+/web/**/*.tsbuildinfo
+/web/**/*.log
+!/web/backend/internal/ticdc/testdata/*.log
+/web/backend/server
+/web/backend/server.exe
+/web/backend/vendor/
+
+# Web runtime and metadata
+/web/**/.runtime/
+/web/backend/*.db
+/web/backend/*.db-*
+/web/backend/ticdc-data/
+
+# Compose bind mounts when started from the template or the project root
+/deploy/docker/data/
+/data/

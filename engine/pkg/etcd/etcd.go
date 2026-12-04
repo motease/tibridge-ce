@@ -1,0 +1,689 @@
+// Copyright 2020 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package etcd
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"strings"
+
+	"github.com/pingcap/log"
+	"github.com/pingcap/ticdc/pkg/common"
+	"github.com/pingcap/ticdc/pkg/config"
+	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.etcd.io/etcd/api/v3/mvccpb"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.etcd.io/etcd/client/v3/concurrency"
+	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+)
+
+// DefaultCDCClusterID is the default value of cdc cluster id
+const DefaultCDCClusterID = "default"
+
+// CaptureOwnerKey is the capture owner path that is saved to etcd
+func CaptureOwnerKey(clusterID string) string {
+	return BaseKey(clusterID) + metaPrefix + "/owner"
+}
+
+func LogCoordinatorKey(clusterID string) string {
+	return NewCDCBaseKey(clusterID) + metaPrefix + "/log_coordinator"
+}
+
+// CaptureInfoKeyPrefix is the capture info path that is saved to etcd
+func CaptureInfoKeyPrefix(clusterID string) string {
+	return BaseKey(clusterID) + metaPrefix + captureKey
+}
+
+// TaskPositionKeyPrefix is the prefix of task position keys
+func TaskPositionKeyPrefix(clusterID, keyspace string) string {
+	return KeyspacePrefix(clusterID, keyspace) + taskPositionKey
+}
+
+// ChangefeedStatusKeyPrefix is the prefix of changefeed status keys
+func ChangefeedStatusKeyPrefix(clusterID, keyspace string) string {
+	return KeyspacePrefix(clusterID, keyspace) + ChangefeedStatusKey
+}
+
+// GetEtcdKeyChangeFeedList returns the prefix key of all changefeed config
+func GetEtcdKeyChangeFeedList(clusterID, keyspace string) string {
+	return fmt.Sprintf("%s/changefeed/info", KeyspacePrefix(clusterID, keyspace))
+}
+
+// GetEtcdKeyChangeFeedInfo returns the key of a changefeed config
+func GetEtcdKeyChangeFeedInfo(clusterID string, changefeedID common.ChangeFeedDisplayName) string {
+	return fmt.Sprintf("%s/%s", GetEtcdKeyChangeFeedList(clusterID,
+		changefeedID.Keyspace), changefeedID.Name)
+}
+
+// GetEtcdKeyCaptureInfo returns the key of a capture info
+func GetEtcdKeyCaptureInfo(clusterID, id string) string {
+	return CaptureInfoKeyPrefix(clusterID) + "/" + id
+}
+
+// GetEtcdKeyJob returns the key for a job status
+func GetEtcdKeyJob(clusterID string, changeFeedID common.ChangeFeedDisplayName) string {
+	return ChangefeedStatusKeyPrefix(clusterID, changeFeedID.Keyspace) + "/" + changeFeedID.Name
+}
+
+// MigrateBackupKey is the key of backup data during a migration.
+func MigrateBackupKey(version int, backupKey string) string {
+	if strings.HasPrefix(backupKey, "/") {
+		return fmt.Sprintf("%s/%d%s", migrateBackupPrefix, version, backupKey)
+	}
+	return fmt.Sprintf("%s/%d/%s", migrateBackupPrefix, version, backupKey)
+}
+
+// OwnerCaptureInfoClient is the sub interface of CDCEtcdClient that used for get owner capture information
+type OwnerCaptureInfoClient interface {
+	GetOwnerID(context.Context) (config.CaptureID, error)
+
+	GetOwnerRevision(context.Context, config.CaptureID) (int64, error)
+
+	GetLogCoordinatorRevision(context.Context, config.CaptureID) (int64, error)
+
+	GetCaptures(context.Context) (int64, []*config.CaptureInfo, error)
+}
+
+// CDCEtcdClient extracts CDCEtcdClients's method used for apiv2.
+type CDCEtcdClient interface {
+	OwnerCaptureInfoClient
+
+	GetClusterID() string
+
+	GetEtcdClient() Client
+
+	GetAllCDCInfo(ctx context.Context) ([]*mvccpb.KeyValue, error)
+
+	// GetChangefeedInfoAndStatus returns kv revision and a map mapping from changefeedID to changefeed info and status
+	GetChangefeedInfoAndStatus(ctx context.Context) (revision int64, statusMap map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, infoMap map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, err error)
+
+	// GetAllChangeFeedInfo queries all changefeed information
+	GetChangeFeedInfo(ctx context.Context,
+		id common.ChangeFeedDisplayName,
+	) (*config.ChangeFeedInfo, error)
+
+	GetChangeFeedStatus(ctx context.Context,
+		id common.ChangeFeedID,
+	) (*config.ChangeFeedStatus, int64, error)
+
+	GetUpstreamInfo(ctx context.Context,
+		upstreamID config.UpstreamID,
+		keyspace string,
+	) (*config.UpstreamInfo, error)
+
+	GetGCServiceID() string
+
+	GetEnsureGCServiceID(tag string) string
+
+	PutCaptureInfo(context.Context, *config.CaptureInfo, clientv3.LeaseID) error
+
+	DeleteCaptureInfo(context.Context, config.CaptureID) error
+
+	CheckMultipleCDCClusterExist(ctx context.Context) error
+}
+
+// CDCEtcdClientImpl is a wrap of etcd client
+type CDCEtcdClientImpl struct {
+	Client        Client
+	ClusterID     string
+	etcdClusterID uint64
+}
+
+var _ CDCEtcdClient = (*CDCEtcdClientImpl)(nil)
+
+// NewCDCEtcdClient returns a new CDCEtcdClient
+func NewCDCEtcdClient(ctx context.Context,
+	cli *clientv3.Client,
+	clusterID string,
+) (*CDCEtcdClientImpl, error) {
+	metrics := map[string]prometheus.Counter{
+		EtcdPut:    etcdRequestCounter.WithLabelValues(EtcdPut),
+		EtcdGet:    etcdRequestCounter.WithLabelValues(EtcdGet),
+		EtcdDel:    etcdRequestCounter.WithLabelValues(EtcdDel),
+		EtcdTxn:    etcdRequestCounter.WithLabelValues(EtcdTxn),
+		EtcdGrant:  etcdRequestCounter.WithLabelValues(EtcdGrant),
+		EtcdRevoke: etcdRequestCounter.WithLabelValues(EtcdRevoke),
+	}
+	resp, err := cli.MemberList(ctx)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return &CDCEtcdClientImpl{
+		etcdClusterID: resp.Header.ClusterId,
+		Client:        Wrap(cli, metrics),
+		ClusterID:     clusterID,
+	}, nil
+}
+
+// Close releases resources in CDCEtcdClient
+func (c *CDCEtcdClientImpl) Close() error {
+	return c.Client.Close()
+}
+
+// ClearAllCDCInfo delete all keys created by CDC
+func (c *CDCEtcdClientImpl) ClearAllCDCInfo(ctx context.Context) error {
+	_, err := c.Client.Delete(ctx, clusterPrefix(c.ClusterID), clientv3.WithPrefix())
+	return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+}
+
+// GetClusterID gets CDC cluster ID.
+func (c *CDCEtcdClientImpl) GetClusterID() string {
+	return c.ClusterID
+}
+
+// GetEtcdClient gets Client.
+func (c *CDCEtcdClientImpl) GetEtcdClient() Client {
+	return c.Client
+}
+
+// GetAllCDCInfo get all keys created by CDC
+func (c *CDCEtcdClientImpl) GetAllCDCInfo(ctx context.Context) ([]*mvccpb.KeyValue, error) {
+	prefix := clusterPrefix(c.ClusterID)
+	resp, err := c.Client.Get(ctx, prefix, clientv3.WithPrefix())
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	return resp.Kvs, nil
+}
+
+// CheckMultipleCDCClusterExist checks if other cdc clusters exists,
+// and returns an error is so, and user should use --server instead
+func (c *CDCEtcdClientImpl) CheckMultipleCDCClusterExist(ctx context.Context) error {
+	resp, err := c.Client.Get(ctx, BaseKey(""),
+		clientv3.WithPrefix(),
+		clientv3.WithKeysOnly())
+	if err != nil {
+		return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	for _, kv := range resp.Kvs {
+		key := string(kv.Key)
+		if hasPathPrefix(key, BaseKey(DefaultCDCClusterID)) ||
+			hasPathPrefix(key, migrateBackupPrefix) {
+			continue
+		}
+		// skip the reserved cluster id
+		isReserved := false
+		for _, reserved := range config.ReservedClusterIDs {
+			if hasPathPrefix(key, BaseKey(reserved)) {
+				isReserved = true
+				break
+			}
+		}
+		if isReserved {
+			continue
+		}
+		return errors.ErrMultipleCDCClustersExist.GenWithStackByArgs()
+	}
+	return nil
+}
+
+// GetChangefeedInfoAndStatus returns kv revision and a map mapping from changefeedID to changefeed info and status
+func (c *CDCEtcdClientImpl) GetChangefeedInfoAndStatus(ctx context.Context) (revision int64, statusMap map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, infoMap map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, err error) {
+	allDataPrefix := clusterPrefix(c.ClusterID)
+	// TODO tenfyzhong 2025-09-30 17:00:57 We should obtain data by page
+	resp, err := c.Client.Get(ctx, allDataPrefix, clientv3.WithPrefix())
+	if err != nil {
+		return 0, nil, nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	revision = resp.Header.Revision
+	statusMap = make(map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, 0)
+	infoMap = make(map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, 0)
+	for _, kv := range resp.Kvs {
+		ks, cf, isStatus, isChangefeed := extractChangefeedKeySuffix(string(kv.Key))
+		if !isChangefeed {
+			continue
+		}
+		if isStatus {
+			statusMap[common.NewChangeFeedDisplayName(cf, ks)] = kv
+		} else {
+			infoMap[common.NewChangeFeedDisplayName(cf, ks)] = kv
+		}
+	}
+	return revision, statusMap, infoMap, nil
+}
+
+// GetChangeFeeds returns kv revision and a map mapping from changefeedID to changefeed detail mvccpb.KeyValue
+func (c *CDCEtcdClientImpl) GetChangeFeeds(ctx context.Context) (
+	int64,
+	map[common.ChangeFeedDisplayName]*mvccpb.KeyValue, error,
+) {
+	revision, _, detail, err := c.GetChangefeedInfoAndStatus(ctx)
+	return revision, detail, err
+}
+
+// GetAllChangeFeedInfo queries all changefeed information
+func (c *CDCEtcdClientImpl) GetAllChangeFeedInfo(ctx context.Context) (
+	map[common.ChangeFeedDisplayName]*config.ChangeFeedInfo, error,
+) {
+	_, details, err := c.GetChangeFeeds(ctx)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	allFeedInfo := make(map[common.ChangeFeedDisplayName]*config.ChangeFeedInfo, len(details))
+	for id, rawDetail := range details {
+		info := &config.ChangeFeedInfo{}
+		if err = info.Unmarshal(rawDetail.Value); err != nil {
+			return nil, errors.Trace(err)
+		}
+		allFeedInfo[id] = info
+	}
+
+	return allFeedInfo, nil
+}
+
+// GetChangeFeedInfo queries the config of a given changefeed
+func (c *CDCEtcdClientImpl) GetChangeFeedInfo(ctx context.Context,
+	id common.ChangeFeedDisplayName,
+) (*config.ChangeFeedInfo, error) {
+	key := GetEtcdKeyChangeFeedInfo(c.ClusterID, id)
+	resp, err := c.Client.Get(ctx, key)
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if resp.Count == 0 {
+		return nil, errors.ErrChangeFeedNotExists.GenWithStackByArgs(key)
+	}
+	detail := &config.ChangeFeedInfo{}
+	err = detail.Unmarshal(resp.Kvs[0].Value)
+	return detail, errors.Trace(err)
+}
+
+// DeleteChangeFeedInfo deletes a changefeed config from etcd
+func (c *CDCEtcdClientImpl) DeleteChangeFeedInfo(ctx context.Context,
+	id common.ChangeFeedID,
+) error {
+	key := GetEtcdKeyChangeFeedInfo(c.ClusterID, id.DisplayName)
+	_, err := c.Client.Delete(ctx, key)
+	return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+}
+
+// GetChangeFeedStatus queries the checkpointTs and resovledTs of a given changefeed
+func (c *CDCEtcdClientImpl) GetChangeFeedStatus(ctx context.Context,
+	id common.ChangeFeedID,
+) (*config.ChangeFeedStatus, int64, error) {
+	key := GetEtcdKeyJob(c.ClusterID, id.DisplayName)
+	resp, err := c.Client.Get(ctx, key)
+	if err != nil {
+		return nil, 0, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if resp.Count == 0 {
+		return nil, 0, errors.ErrChangeFeedNotExists.GenWithStackByArgs(key)
+	}
+	info := &config.ChangeFeedStatus{}
+	err = info.Unmarshal(resp.Kvs[0].Value)
+	return info, resp.Kvs[0].ModRevision, errors.Trace(err)
+}
+
+// GetCaptures returns kv revision and CaptureInfo list
+func (c *CDCEtcdClientImpl) GetCaptures(ctx context.Context) (int64, []*config.CaptureInfo, error) {
+	key := CaptureInfoKeyPrefix(c.ClusterID)
+
+	resp, err := c.Client.Get(ctx, key, clientv3.WithPrefix())
+	if err != nil {
+		return 0, nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	revision := resp.Header.Revision
+	infos := make([]*config.CaptureInfo, 0, resp.Count)
+	for _, kv := range resp.Kvs {
+		info := &config.CaptureInfo{}
+		err = info.Unmarshal(kv.Value)
+		if err != nil {
+			return 0, nil, errors.Trace(err)
+		}
+		infos = append(infos, info)
+	}
+	return revision, infos, nil
+}
+
+// GetCaptureInfo get capture info from etcd.
+// return ErrCaptureNotExist if the capture not exists.
+func (c *CDCEtcdClientImpl) GetCaptureInfo(
+	ctx context.Context, id string,
+) (info *config.CaptureInfo, err error) {
+	key := GetEtcdKeyCaptureInfo(c.ClusterID, id)
+
+	resp, err := c.Client.Get(ctx, key)
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+
+	if len(resp.Kvs) == 0 {
+		return nil, errors.ErrCaptureNotExist.GenWithStackByArgs(key)
+	}
+
+	info = new(config.CaptureInfo)
+	err = info.Unmarshal(resp.Kvs[0].Value)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	return info, err
+}
+
+// GetCaptureLeases returns a map mapping from capture ID to its lease
+func (c *CDCEtcdClientImpl) GetCaptureLeases(ctx context.Context) (map[string]int64, error) {
+	key := CaptureInfoKeyPrefix(c.ClusterID)
+
+	resp, err := c.Client.Get(ctx, key, clientv3.WithPrefix())
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	leases := make(map[string]int64, resp.Count)
+	for _, kv := range resp.Kvs {
+		captureID, err := extractKeySuffix(string(kv.Key))
+		if err != nil {
+			return nil, err
+		}
+		leases[captureID] = kv.Lease
+	}
+	return leases, nil
+}
+
+// RevokeAllLeases revokes all leases passed from parameter
+func (c *CDCEtcdClientImpl) RevokeAllLeases(ctx context.Context, leases map[string]int64) error {
+	for _, lease := range leases {
+		_, err := c.Client.Revoke(ctx, clientv3.LeaseID(lease))
+		if err == nil {
+			continue
+		} else if etcdErr := err.(rpctypes.EtcdError); etcdErr.Code() == codes.NotFound {
+			// it means the etcd lease is already expired or revoked
+			continue
+		}
+		return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	return nil
+}
+
+// CreateChangefeedInfo creates a change feed info into etcd and fails if it is already exists.
+func (c *CDCEtcdClientImpl) CreateChangefeedInfo(
+	ctx context.Context, upstreamInfo *config.UpstreamInfo, info *config.ChangeFeedInfo,
+) error {
+	return c.saveChangefeedAndUpstreamInfo(ctx, "Create", upstreamInfo, info)
+}
+
+// UpdateChangefeedAndUpstream updates the changefeed's info and its upstream info into etcd
+func (c *CDCEtcdClientImpl) UpdateChangefeedAndUpstream(
+	ctx context.Context, upstreamInfo *config.UpstreamInfo, changeFeedInfo *config.ChangeFeedInfo,
+) error {
+	return c.saveChangefeedAndUpstreamInfo(ctx, "Update", upstreamInfo, changeFeedInfo)
+}
+
+// saveChangefeedAndUpstreamInfo stores changefeed info and its upstream info into etcd
+func (c *CDCEtcdClientImpl) saveChangefeedAndUpstreamInfo(
+	ctx context.Context, operation string,
+	upstreamInfo *config.UpstreamInfo, info *config.ChangeFeedInfo,
+) error {
+	cmps := []clientv3.Cmp{}
+	opsThen := []clientv3.Op{}
+
+	if upstreamInfo != nil {
+		if info.UpstreamID != upstreamInfo.ID {
+			return errors.ErrUpstreamMissMatch.GenWithStackByArgs(info.UpstreamID, upstreamInfo.ID)
+		}
+		upstreamInfoKey := CDCKey{
+			Tp:         CDCKeyTypeUpStream,
+			ClusterID:  c.ClusterID,
+			UpstreamID: upstreamInfo.ID,
+			Keyspace:   info.ChangefeedID.Keyspace(),
+		}
+		upstreamEtcdKeyStr := upstreamInfoKey.String()
+		upstreamResp, err := c.Client.Get(ctx, upstreamEtcdKeyStr)
+		if err != nil {
+			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+		upstreamData, err := upstreamInfo.Marshal()
+		if err != nil {
+			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+
+		if len(upstreamResp.Kvs) == 0 {
+			cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(upstreamEtcdKeyStr), "=", 0))
+			opsThen = append(opsThen, clientv3.OpPut(upstreamEtcdKeyStr, string(upstreamData)))
+		} else {
+			cmps = append(cmps,
+				clientv3.Compare(clientv3.ModRevision(upstreamEtcdKeyStr), "=", upstreamResp.Kvs[0].ModRevision))
+			if !bytes.Equal(upstreamResp.Kvs[0].Value, upstreamData) {
+				opsThen = append(opsThen, clientv3.OpPut(upstreamEtcdKeyStr, string(upstreamData)))
+			}
+		}
+	}
+
+	changeFeedID := common.NewChangeFeedDisplayName(info.ChangefeedID.Name(), info.ChangefeedID.Keyspace())
+	infoKey := GetEtcdKeyChangeFeedInfo(c.ClusterID, changeFeedID)
+	jobKey := GetEtcdKeyJob(c.ClusterID, changeFeedID)
+	infoData, err := info.Marshal()
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	var infoModRevsion, jobModRevision int64
+	if operation == "Update" {
+		infoResp, err := c.Client.Get(ctx, infoKey)
+		if err != nil {
+			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+		if len(infoResp.Kvs) == 0 {
+			return errors.ErrChangeFeedNotExists.GenWithStackByArgs(infoKey)
+		}
+		infoModRevsion = infoResp.Kvs[0].ModRevision
+
+		jobResp, err := c.Client.Get(ctx, jobKey)
+		if err != nil {
+			return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+		}
+		if len(jobResp.Kvs) == 0 {
+			// Note that status may not exist, so we don't check it here.
+			log.Debug("job status not exists", zap.Stringer("changefeed", changeFeedID))
+		} else {
+			jobModRevision = jobResp.Kvs[0].ModRevision
+		}
+	}
+
+	cmps = append(cmps,
+		clientv3.Compare(clientv3.ModRevision(infoKey), "=", infoModRevsion),
+		clientv3.Compare(clientv3.ModRevision(jobKey), "=", jobModRevision),
+	)
+	opsThen = append(opsThen, clientv3.OpPut(infoKey, infoData))
+
+	resp, err := c.Client.Txn(ctx, cmps, opsThen, TxnEmptyOpsElse)
+	if err != nil {
+		return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if !resp.Succeeded {
+		log.Warn(fmt.Sprintf("unexpected etcd transaction failure, operation: %s", operation),
+			zap.String("keyspace", changeFeedID.Keyspace),
+			zap.String("changefeed", changeFeedID.Name))
+		errMsg := fmt.Sprintf("%s changefeed %s", operation, changeFeedID)
+		return errors.ErrMetaOpFailed.GenWithStackByArgs(errMsg)
+	}
+	return errors.Trace(err)
+}
+
+// SaveChangeFeedInfo stores change feed info into etcd
+// TODO: this should be called from outer system, such as from a TiDB client
+func (c *CDCEtcdClientImpl) SaveChangeFeedInfo(ctx context.Context,
+	info *config.ChangeFeedInfo,
+	changeFeedID common.ChangeFeedID,
+) error {
+	key := GetEtcdKeyChangeFeedInfo(c.ClusterID, changeFeedID.DisplayName)
+	value, err := info.Marshal()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	_, err = c.Client.Put(ctx, key, value)
+	return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+}
+
+// PutCaptureInfo put capture info into etcd,
+// this happens when the capture starts.
+func (c *CDCEtcdClientImpl) PutCaptureInfo(
+	ctx context.Context, info *config.CaptureInfo, leaseID clientv3.LeaseID,
+) error {
+	data, err := info.Marshal()
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	key := GetEtcdKeyCaptureInfo(c.ClusterID, info.ID)
+	_, err = c.Client.Put(ctx, key, string(data), clientv3.WithLease(leaseID))
+	return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+}
+
+// DeleteCaptureInfo delete all capture related info from etcd.
+func (c *CDCEtcdClientImpl) DeleteCaptureInfo(ctx context.Context, captureID string) error {
+	key := GetEtcdKeyCaptureInfo(c.ClusterID, captureID)
+	_, err := c.Client.Delete(ctx, key)
+	if err != nil {
+		return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	// we need to clean all task position related to this capture when the capture is offline
+	// otherwise the task positions may leak
+	// FIXME (dongmen 2022.9.28): find a way to use changefeed's keyspace
+	taskKey := TaskPositionKeyPrefix(c.ClusterID, common.DefaultKeyspaceName)
+	// the taskKey format is /tidb/cdc/{clusterID}/{keyspace}/task/position/{captureID}
+	taskKey = fmt.Sprintf("%s/%s", taskKey, captureID)
+	_, err = c.Client.Delete(ctx, taskKey, clientv3.WithPrefix())
+	if err != nil {
+		log.Warn("delete task position failed",
+			zap.String("clusterID", c.ClusterID),
+			zap.String("captureID", captureID),
+			zap.String("key", key), zap.Error(err))
+	}
+	return errors.WrapError(errors.ErrPDEtcdAPIError, err)
+}
+
+// GetOwnerID returns the owner id by querying etcd
+func (c *CDCEtcdClientImpl) GetOwnerID(ctx context.Context) (string, error) {
+	resp, err := c.Client.Get(ctx, CaptureOwnerKey(c.ClusterID),
+		clientv3.WithFirstCreate()...)
+	if err != nil {
+		return "", errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if len(resp.Kvs) == 0 {
+		return "", concurrency.ErrElectionNoLeader
+	}
+	return string(resp.Kvs[0].Value), nil
+}
+
+// GetOwnerRevision gets the Etcd revision for the elected owner.
+func (c *CDCEtcdClientImpl) GetOwnerRevision(
+	ctx context.Context, captureID string,
+) (rev int64, err error) {
+	resp, err := c.Client.Get(ctx, CaptureOwnerKey(c.ClusterID), clientv3.WithFirstCreate()...)
+	if err != nil {
+		return 0, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if len(resp.Kvs) == 0 {
+		return 0, errors.ErrOwnerNotFound.GenWithStackByArgs()
+	}
+	// Checks that the given capture is indeed the owner.
+	if string(resp.Kvs[0].Value) != captureID {
+		return 0, errors.ErrNotOwner.GenWithStackByArgs()
+	}
+	return resp.Kvs[0].ModRevision, nil
+}
+
+// GetLogCoordinatorRevision gets the Etcd revision for the elected log coordinator.
+func (c *CDCEtcdClientImpl) GetLogCoordinatorRevision(
+	ctx context.Context, captureID string,
+) (rev int64, err error) {
+	resp, err := c.Client.Get(ctx, LogCoordinatorKey(c.ClusterID), clientv3.WithFirstCreate()...)
+	if err != nil {
+		return 0, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if len(resp.Kvs) == 0 {
+		return 0, errors.ErrOwnerNotFound.GenWithStackByArgs()
+	}
+	// Checks that the given capture is indeed the log coordinator.
+	if string(resp.Kvs[0].Value) != captureID {
+		return 0, errors.ErrNotOwner.GenWithStackByArgs()
+	}
+	return resp.Kvs[0].ModRevision, nil
+}
+
+// GetGCServiceID returns the cdc gc service ID
+func (c *CDCEtcdClientImpl) GetGCServiceID() string {
+	return fmt.Sprintf("ticdc-%s-%d", c.ClusterID, c.etcdClusterID)
+}
+
+// GetEnsureGCServiceID return the prefix for the gc service id when changefeed is creating
+func (c *CDCEtcdClientImpl) GetEnsureGCServiceID(tag string) string {
+	return c.GetGCServiceID() + tag
+}
+
+// GetUpstreamInfo get a upstreamInfo from etcd server
+func (c *CDCEtcdClientImpl) GetUpstreamInfo(ctx context.Context,
+	upstreamID config.UpstreamID,
+	keyspace string,
+) (*config.UpstreamInfo, error) {
+	Key := CDCKey{
+		Tp:         CDCKeyTypeUpStream,
+		ClusterID:  c.ClusterID,
+		UpstreamID: upstreamID,
+		Keyspace:   keyspace,
+	}
+	KeyStr := Key.String()
+	resp, err := c.Client.Get(ctx, KeyStr)
+	if err != nil {
+		return nil, errors.WrapError(errors.ErrPDEtcdAPIError, err)
+	}
+	if resp.Count == 0 {
+		return nil, errors.ErrUpstreamNotFound.GenWithStackByArgs(KeyStr)
+	}
+	info := &config.UpstreamInfo{}
+	err = info.Unmarshal(resp.Kvs[0].Value)
+	return info, errors.Trace(err)
+}
+
+// extractChangefeedKeySuffix extracts the suffix of an changefeed key, such as extracting
+// "6a6c6dd290bc8732" from /tidb/cdc/cluster/keyspace/changefeed/info/6a6c6dd290bc8732
+// or from /tidb/cdc/cluster/keyspace/changefeed/status/6a6c6dd290bc8732
+func extractChangefeedKeySuffix(key string) (ks string, cf string, isStatus bool, isChangefeed bool) {
+	const keyspaceIndex = 4
+	const changefeedItemIndex = 5
+	const statusIndex = 6
+	const changefeedIDIndex = 7
+
+	subs := strings.Split(key, "/")
+	if len(subs) <= changefeedItemIndex || subs[changefeedItemIndex] != "changefeed" {
+		isChangefeed = false
+		return ks, cf, isStatus, isChangefeed
+	}
+	if len(subs) <= changefeedIDIndex {
+		isChangefeed = false
+		return ks, cf, isStatus, isChangefeed
+	}
+
+	ks = subs[keyspaceIndex]
+	cf = subs[changefeedIDIndex]
+	isStatus = subs[statusIndex] == "status"
+	isChangefeed = true
+	return ks, cf, isStatus, isChangefeed
+}
+
+// extractKeySuffix extracts the suffix of an etcd key, such as extracting
+// "6a6c6dd290bc8732" from /tidb/cdc/cluster/keyspace/changefeed/info/6a6c6dd290bc8732
+func extractKeySuffix(key string) (string, error) {
+	subs := strings.Split(key, "/")
+	if len(subs) < 2 {
+		return "", errors.ErrInvalidEtcdKey.GenWithStackByArgs(key)
+	}
+	return subs[len(subs)-1], nil
+}
+
+type Etcd interface{}

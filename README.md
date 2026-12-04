@@ -1,8 +1,10 @@
 # TiBridge CE
 
+简体中文 · [English](README.en.md)
+
 TiBridge CE 是 TiBridge DTS 的开源版，用于在 MySQL、Oracle、SQL Server、PostgreSQL 和 TiDB 数据库之间的结构迁移、全量数据并持续进行持续的增量同步。它支持表名和字段映射，可按映射创建目标表，先全量复制已有数据，再从对应位点接续同步新增、修改和删除，也支持只做一次全量迁移。用户可以在 Web 管理界面配置任务、查看每张表的进度、恢复中断的任务，并核对和修复两端的数据差异。
 
-[项目特点](#项目特点) · [快速开始](#快速开始) · [第一条同步任务](#第一条同步任务) · [数据库兼容性](#数据库兼容性) · [从源码构建](#从源码构建)
+[项目特点](#项目特点) · [快速开始](#快速开始) · [第一条同步任务](#第一条同步任务) · [数据库兼容性](engine/COMPATIBILITY.md) · [从源码构建](#从源码构建)
 
 ## 项目特点
 - **支持异构数据库之前的相互迁移。** 支持MySQL、Oracle、SQL Server、PostgreSQL 和 TiDB的数据之间的互相迁移，并且都支持表结构、全量、增量数据迁移。其中表结构包含字段、索引、主键、自增、注释和默认值等之间互相迁移。
@@ -48,6 +50,8 @@ curl -fsS http://127.0.0.1:8080/api/ready
 在目标架构的 Linux 主机运行 `make docker-image`，镜像包含 Web 和两个 Engine 程序。将 [docker-compose.yaml](deploy/docker/docker-compose.yaml) 放到部署目录，在同一目录创建权限为 `600` 的 `.env`。首次启动需设置管理员密码。
 
 ```dotenv
+# arm 64: registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0-arm64
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为至少8位且含大小写字母和数字的密码'
 WEB_HOST=127.0.0.1
@@ -116,7 +120,7 @@ DBNGINX_WEB_TICDC_DATA_DIR="$PWD/web/backend/ticdc-data" \
 ./web/dist/tibridge-web -ui-dir "$PWD/web/frontend/dist"
 ```
 
-这种启动方式默认使用内存保存管理账号和平台设置，供本机试用。登录方式与持久化配置见 [Web 说明](web/README.md)。
+这种启动方式默认使用内存保存管理账号和平台设置，供本机试用。登录方式与持久化配置见[安装与配置说明](deploy/package/README.md)。
 
 在目标架构的 Linux 主机上执行 `make package`，会在 `dist/` 生成 `.tar.gz` 安装包及 SHA-256 校验文件，支持 amd64 和 arm64。版本号来自 [VERSION](VERSION)，也可以用 `make package PACKAGE_VERSION=v1.0.1` 指定本次打包版本。
 

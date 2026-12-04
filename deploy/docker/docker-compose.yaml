@@ -1,0 +1,20 @@
+services:
+  tibridge:
+    image: "${TIBRIDGE_IMAGE:-tibridge-ce:v1.0.0}"
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 2m
+    ports:
+      - "${WEB_HOST:-127.0.0.1}:${WEB_PORT:-8080}:8080"
+    volumes:
+      - "${DATA_DIR:-./data}:/var/lib/tibridge"
+    environment:
+      TZ: "${TZ:-Asia/Shanghai}"
+      DBNGINX_WEB_INITIAL_ADMIN_USERNAME: "${INITIAL_ADMIN_USERNAME:-admin}"
+      DBNGINX_WEB_INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:Tensafe@123}"
+      DBNGINX_WEB_DB_DRIVER: "${DB_DRIVER:-sqlite}"
+      DBNGINX_WEB_DB_DSN: "${DB_DSN:-/var/lib/tibridge/metadata.db}"
+      DBNGINX_WEB_DISABLE_CAPTCHA: "${DISABLE_CAPTCHA:-false}"
+      DBNGINX_WEB_PROMETHEUS_URL: "${PROMETHEUS_URL:-}"
+      DBNGINX_WEB_TICDC_PROMETHEUS_URL: "${PROMETHEUS_URL:-}"
+      DBNGINX_WEB_PROMETHEUS_JOB: "${PROMETHEUS_JOB:-}"

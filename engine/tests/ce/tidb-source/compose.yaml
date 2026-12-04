@@ -1,0 +1,27 @@
+# Copyright 2026 TenSafe, Inc.
+# One network namespace lets both the host-built cdc and the database nodes
+# reach the exact loopback addresses advertised by PD and TiKV.
+services:
+  pd:
+    image: pingcap/pd:v8.5.8
+    command:
+      - --name=ce
+      - --client-urls=http://0.0.0.0:42379
+      - --advertise-client-urls=http://127.0.0.1:42379
+      - --peer-urls=http://127.0.0.1:42380
+      - --advertise-peer-urls=http://127.0.0.1:42380
+      - --initial-cluster=ce=http://127.0.0.1:42380
+      - --data-dir=/data/pd
+    ports:
+      - "127.0.0.1:42379:42379"
+      - "127.0.0.1:42160:42160"
+      - "127.0.0.1:44000:44000"
+  tikv:
+    image: pingcap/tikv:v8.5.8
+    network_mode: service:pd
+    command: ["--addr=0.0.0.0:42160", "--advertise-addr=127.0.0.1:42160", "--status-addr=127.0.0.1:42180", "--pd=127.0.0.1:42379", "--data-dir=/data/tikv", "--config=/lab/tikv.toml"]
+    volumes: ["./tikv.toml:/lab/tikv.toml:ro"]
+  tidb:
+    image: pingcap/tidb:v8.5.8
+    network_mode: service:pd
+    command: ["--store=tikv", "--path=127.0.0.1:42379", "--host=0.0.0.0", "--advertise-address=127.0.0.1", "-P=44000", "--status-host=127.0.0.1", "--status=44080"]

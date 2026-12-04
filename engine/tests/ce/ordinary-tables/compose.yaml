@@ -1,0 +1,47 @@
+# Copyright 2026 TenSafe, Inc.
+services:
+  pg:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ce
+      POSTGRES_PASSWORD: ${CE_LAB_PASSWORD:?set CE_LAB_PASSWORD}
+    command: ["postgres", "-c", "wal_level=logical"]
+    ports: ["127.0.0.1::5432"]
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: ${CE_LAB_PASSWORD:?set CE_LAB_PASSWORD}
+      MYSQL_ROOT_HOST: "%"
+    command: ["--server-id=143", "--binlog-row-image=FULL", "--binlog-row-metadata=FULL"]
+    ports: ["127.0.0.1::3306"]
+  tidb:
+    image: pingcap/tidb:v8.5.8
+    profiles: ["tidb"]
+    command: ["--store=unistore", "--path=/data/tidb", "--host=0.0.0.0"]
+    ports: ["127.0.0.1::4000"]
+  oracle:
+    image: gvenzl/oracle-free:23-slim
+    profiles: ["oracle"]
+    environment:
+      ORACLE_PASSWORD: ${CE_LAB_PASSWORD:?set CE_LAB_PASSWORD}
+    ports: ["127.0.0.1::1521"]
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    profiles: ["mssql"]
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_AGENT_ENABLED: "true"
+      MSSQL_SA_PASSWORD: ${CE_LAB_PASSWORD:?set CE_LAB_PASSWORD}
+    ports: ["127.0.0.1::1433"]
+    healthcheck:
+      test: ["CMD-SHELL", "SQLCMDPASSWORD=\"$$MSSQL_SA_PASSWORD\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q 'SELECT 1' > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 60

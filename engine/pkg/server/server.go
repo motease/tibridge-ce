@@ -1,0 +1,50 @@
+// Copyright 2024 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// TenSafe TiBridge CE includes downstream changes to this upstream file.
+
+package server
+
+import (
+	"context"
+
+	"github.com/pingcap/ticdc/maintainer"
+	"github.com/pingcap/ticdc/pkg/etcd"
+	"github.com/pingcap/ticdc/pkg/liveness"
+	"github.com/pingcap/ticdc/pkg/node"
+	pd "github.com/tikv/pd/client"
+)
+
+// Server represents a server, it monitors the changefeed
+// information in etcd and schedules Task on it.
+type Server interface {
+	Run(ctx context.Context) error
+	Close()
+
+	SelfInfo() (*node.Info, error)
+	Liveness() liveness.Liveness
+
+	GetCoordinator() (Coordinator, error)
+	IsCoordinator() bool
+
+	// GetCoordinatorInfo returns the coordinator server, it will be used when forward api request
+	GetCoordinatorInfo(ctx context.Context) (*node.Info, error)
+
+	GetPdClient() pd.Client
+	// GetPDEndpoints returns the PD endpoints of the upstream the server
+	// serves: those it was started with (--pd) and the members PD lists.
+	GetPDEndpoints() []string
+	GetEtcdClient() etcd.CDCEtcdClient
+
+	GetMaintainerManager() *maintainer.Manager
+}

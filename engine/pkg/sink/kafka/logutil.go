@@ -1,0 +1,88 @@
+// Copyright 2025 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package kafka
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+
+	codecCommon "github.com/pingcap/ticdc/pkg/sink/codec/common"
+)
+
+// DetermineEventType infers the event type based on MessageLogInfo content.
+func DetermineEventType(info *codecCommon.MessageLogInfo) string {
+	if info == nil {
+		return "unknown"
+	}
+	if info.DDL != nil {
+		return "ddl"
+	}
+	if info.Checkpoint != nil {
+		return "checkpoint"
+	}
+	if len(info.Rows) > 0 {
+		return "dml"
+	}
+	return "unknown"
+}
+
+// BuildEventLogContext builds a textual representation of the event carried by
+// a message. Callers log keyspace and changefeed as their own fields.
+func BuildEventLogContext(info *codecCommon.MessageLogInfo) string {
+	var sb strings.Builder
+	sb.WriteString("eventType=")
+	sb.WriteString(DetermineEventType(info))
+
+	if info == nil {
+		return sb.String()
+	}
+
+	if len(info.Rows) > 0 {
+		if rowsStr := formatDMLInfo(info.Rows); rowsStr != "" {
+			sb.WriteString(", dmlInfo=")
+			sb.WriteString(rowsStr)
+		}
+	}
+
+	if info.DDL != nil {
+		if info.DDL.Query != "" {
+			sb.WriteString(", ddlQuery=")
+			sb.WriteString(strconv.Quote(info.DDL.Query))
+		}
+		if info.DDL.StartTs != 0 {
+			sb.WriteString(", ddlStartTs=")
+			sb.WriteString(strconv.FormatUint(info.DDL.StartTs, 10))
+		}
+		if info.DDL.CommitTs != 0 {
+			sb.WriteString(", ddlCommitTs=")
+			sb.WriteString(strconv.FormatUint(info.DDL.CommitTs, 10))
+		}
+	}
+
+	if info.Checkpoint != nil && info.Checkpoint.CommitTs != 0 {
+		sb.WriteString(", checkpointTs=")
+		sb.WriteString(strconv.FormatUint(info.Checkpoint.CommitTs, 10))
+	}
+
+	return sb.String()
+}
+
+func formatDMLInfo(rows []codecCommon.RowLogInfo) string {
+	data, err := json.Marshal(rows)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}

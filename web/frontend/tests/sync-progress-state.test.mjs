@@ -1,0 +1,156 @@
+// Copyright 2026 TenSafe, Inc.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import vm from 'node:vm';
+import ts from 'typescript';
+
+const source = await readFile(new URL('../src/sync/progress-state.ts', import.meta.url), 'utf8');
+const javascript = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+const { activePipelineIncident, pipelineStatusLabel, currentProgressLabel, recentActivityLabel, telemetryFreshness, reportedSyncRate, workflowTableWrites, workflowTelemetrySince, workflowWorkerCutoff } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const drained = { phase: 'writing', written_snapshot_rows: 10012, written_change_rows: 0, inflight_txns: 0, incremental_ready: true, capture_started_at: '2026-10-07T14:12:16Z', recorded_at: '2026-10-07T14:12:19Z' };
+
+test('snapshot tail window is historical activity after capture starts and writes drain', () => {
+  assert.equal(currentProgressLabel(drained, 5), '增量监听');
+  assert.equal(currentProgressLabel(drained, 600), '增量监听');
+  assert.equal(recentActivityLabel(drained), '全量持久写入');
+});
+
+test('an earlier empty write report cannot prove streaming is waiting', () => {
+  assert.equal(currentProgressLabel({ ...drained, recorded_at: '2026-10-07T14:12:10Z' }, 20), '增量采集已启动，等待写入状态确认');
+  assert.equal(currentProgressLabel({ ...drained, incremental_ready: false }, 600), '运行中，等待状态确认');
+  assert.equal(currentProgressLabel({ ...drained, inflight_txns: undefined }, 600), '增量采集已启动，等待写入状态确认');
+});
+
+test('slow snapshots, pending writes, and held views are not mistaken for idle', () => {
+  assert.equal(currentProgressLabel({ phase: 'snapshot', snapshot_complete: false }, 600), '全量复制，等待进度更新');
+  assert.equal(currentProgressLabel({ ...drained, inflight_txns: 2 }, 5), '目标持久写入');
+  assert.equal(currentProgressLabel({ ...drained, inflight_txns: 2 }, 600), '等待在途写入状态确认');
+  assert.equal(currentProgressLabel({ ...drained, held_views: 3 }, 5), '视图变更积压');
+  assert.equal(currentProgressLabel({ ...drained, held_views: 3 }, 600), '等待视图积压状态确认');
+});
+
+test('explicit stop takes precedence over old streaming counters', () => {
+  assert.equal(currentProgressLabel({ ...drained, capture_stopped: true }, 5), '采集已停止，等待进程状态确认');
+  assert.equal(recentActivityLabel({ phase: 'writing', written_snapshot_rows: 10, written_change_rows: 2 }), '全量与增量持久写入');
+  assert.equal(recentActivityLabel({ phase: 'writing' }), '持久写入（全量/增量不可确定）');
+});
+
+
+test('pipeline incidents override liveness and old phases, but not deliberate pause', () => {
+  const incident = { status: 'blocked', retry_count: 6, duration_seconds: 600, last_error: 'SchemaDrift SCN 962049' };
+  const live = { state: 'running', pipeline_health: { table: { status: 'healthy' }, view: incident } };
+  assert.equal(pipelineStatusLabel(live), '采集受阻');
+  assert.equal(activePipelineIncident(live), incident);
+  assert.equal(pipelineStatusLabel({ ...live, state: 'paused' }), undefined);
+  assert.equal(pipelineStatusLabel({ state: 'running', pipeline_health: { view: { status: 'recovering' } } }), '恢复中');
+  assert.equal(pipelineStatusLabel({ state: 'running', pipeline_health: { view: { status: 'healthy' } } }), undefined);
+  assert.equal(pipelineStatusLabel({ state: 'running' }), undefined);
+});
+
+test('parallel snapshot label counts finished objects', () => {
+  assert.equal(currentProgressLabel({ phase: 'snapshot', objects_done: 4, objects: 6 }, 5), '全量复制 · 对象 4/6');
+  assert.equal(currentProgressLabel({ phase: 'snapshot' }, 5), '全量复制');
+});
+
+test('a snapshot of unknown rows shows its objects, not a percent', () => {
+  const label = currentProgressLabel({ phase: 'snapshot', objects: 2, objects_done: 1, objects_reading: 1, percent_unknown: true }, 5);
+  assert.equal(label, '全量复制 · 对象 1/2 · 正在读取 1 · 行进度未知');
+  assert.equal(currentProgressLabel({ phase: 'snapshot', objects: 2, objects_done: 1 }, 5), '全量复制 · 对象 1/2');
+});
+
+test('reported throughput preserves measured zero and does not invent a value for absent or stale writes', () => {
+  const now = Date.parse('2026-11-18T09:00:30Z');
+  const collected_at = '2026-11-18T09:00:25Z';
+  assert.equal(telemetryFreshness(undefined, now), 'missing');
+  assert.equal(telemetryFreshness(collected_at, now), 'recent');
+  assert.equal(telemetryFreshness(collected_at, now + 30000), 'stale');
+  const sample = { engine: 'mysql', state: 'running', collected_at, processes: { table: { up: true } }, phases: {} };
+  const write = { phase: 'writing', recorded_at: collected_at, written_rows_per_second: 12 };
+  assert.equal(reportedSyncRate(sample, now), undefined);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: { phase: 'incremental', recorded_at: collected_at } } }, now), undefined);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: { phase: 'writing', window_seconds: 5, recorded_at: collected_at } } }, now), 0);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: { phase: 'snapshot', window_rows_per_second: 0, recorded_at: collected_at } } }, now), 0);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: write } }, now), 12);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: write } }, now + 30000), undefined);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: { ...write, recorded_at: undefined } }, progress_age_seconds: { table: 28 } }, now), undefined);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: write }, processes: { table: { up: false } } }, now), undefined);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: write }, pipeline_health: { table: { status: 'blocked' } } }, now), undefined);
+  assert.equal(reportedSyncRate({ ...sample, phases: { table: write }, engine: 'tidb' }, now), undefined);
+});
+
+test('polling failure retains the last observation and out-of-order replies cannot replace it', async () => {
+  const panel = await readFile(new URL('../src/components/SyncPanel.vue', import.meta.url), 'utf8');
+  const script = panel.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
+  const ast = ts.createSourceFile('SyncPanel.ts', script, ts.ScriptTarget.Latest, true);
+  const loader = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'loadTaskTelemetry');
+  const requests = [];
+  const last = { task_id: 'orders', collected_at: '2026-11-18T09:00:25Z' };
+  const context = { telemetryRequestID: 0, telemetryClock: { value: 0 }, telemetryLoading: { value: false },
+    telemetryRefreshFailed: { value: false }, taskTelemetry: { value: [last] },
+    syncAPI: () => new Promise((resolve, reject) => requests.push({ resolve, reject })),
+  };
+  vm.createContext(context);
+  vm.runInContext(ts.transpileModule(loader.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, context);
+  const first = context.loadTaskTelemetry();
+  const latest = context.loadTaskTelemetry();
+  requests[1].reject(new Error('temporary failure'));
+  await latest;
+  assert.equal(context.telemetryRefreshFailed.value, true);
+  assert.equal(context.telemetryLoading.value, false);
+  assert.strictEqual(context.taskTelemetry.value[0], last);
+  requests[0].resolve([{ ...last, collected_at: '2026-11-18T09:00:15Z' }]);
+  await first;
+  assert.equal(context.telemetryRefreshFailed.value, true);
+  assert.strictEqual(context.taskTelemetry.value[0], last);
+  const recovery = context.loadTaskTelemetry();
+  const fresh = { ...last, collected_at: '2026-11-18T09:01:00Z' };
+  requests[2].resolve([fresh]);
+  await recovery;
+  assert.equal(context.telemetryRefreshFailed.value, false);
+  assert.strictEqual(context.taskTelemetry.value[0], fresh);
+});
+
+
+test('a fresh canvas response cannot attach old log phases or a resumed baseline to this worker', () => {
+  const run = '2026-11-18T04:00:00.604Z';
+  const resumed = '2026-11-18T04:02:10Z';
+  assert.equal(workflowWorkerCutoff(run, '2026-11-18T04:00:00Z'), Date.parse(run));
+  assert.equal(workflowWorkerCutoff(run, '2026-11-18T03:59:59Z'), undefined);
+  assert.equal(workflowWorkerCutoff(run), undefined);
+  const cutoff = workflowWorkerCutoff(run, resumed);
+  assert.equal(cutoff, Date.parse(resumed));
+  const previous = '2026-11-18T04:02:09.990Z';
+  const live = '2026-11-18T04:02:11Z';
+  const sample = {engine: 'mysql', state: 'running', collected_at: live, processes: {table:{up:true}},
+    phases: {table:{phase:'snapshot', objects:9, objects_done:8, recorded_at:previous, window_rows_per_second:80},
+      view:{phase:'writing', incremental_ready:true, inflight_txns:0, capture_started_at:resumed, recorded_at:live, written_rows_per_second:0},
+      missing:{phase:'snapshot', window_rows_per_second:100}},
+    progress_age_seconds: {table:1, missing:0},
+    pipeline_health: {table:{status:'blocked', since:previous, last_failure_at:previous}},
+    snapshot_watch: {table:{state:'preparing', recorded_at:previous}, view:{state:'copying',recorded_at:live}},
+    object_status:{enabled:true, updated_at:previous},
+    checkpoints:[{updated_at:previous, sync_lag_seconds:95}, {updated_at:live, sync_lag_seconds:0}]};
+  const filtered = workflowTelemetrySince(sample, cutoff);
+  assert.deepEqual(Object.keys(filtered.phases), ['view']);
+  assert.deepEqual(Object.keys(filtered.snapshot_watch), ['view']);
+  assert.equal(activePipelineIncident(filtered), undefined);
+  assert.equal(filtered.object_status, undefined);
+  assert.deepEqual(filtered.checkpoints, [{updated_at:live, sync_lag_seconds:0}]);
+  assert.equal(currentProgressLabel(filtered.phases.view, 0), '增量监听');
+  assert.equal(reportedSyncRate(filtered, Date.parse(live)), 0);
+  assert.deepEqual(workflowTelemetrySince({...sample, checkpoints:null}, cutoff).checkpoints, []);
+  assert.ok(sample.phases.table, 'the task-detail sample still retains history');
+  assert.equal(workflowTelemetrySince({...sample, state:'paused'}, cutoff), undefined);
+  assert.equal(workflowTelemetrySince({...sample, collected_at:previous}, cutoff), undefined);
+});
+
+test('canvas reports cumulative table writes, preserves measured zero and omits unknown totals', () => {
+  const table = { phase: 'writing', written_snapshot_rows: 1, written_change_rows: 1,
+    total_snapshot_rows_written: 2, total_change_rows_written: 9 };
+  const view = { ...table, total_snapshot_rows_written: 70, total_change_rows_written: 80 };
+  assert.deepEqual(workflowTableWrites({ table, view }), { snapshot: 2, changes: 9 });
+  assert.deepEqual(workflowTableWrites({ table: { phase: 'writing', total_change_rows_written: 0 } }), { snapshot: undefined, changes: 0 });
+  assert.equal(workflowTableWrites({ table: { phase: 'writing', written_change_rows: 1 }, view }), undefined);
+  assert.equal(workflowTableWrites({ view }), undefined);
+});

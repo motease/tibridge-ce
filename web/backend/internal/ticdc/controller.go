@@ -1,0 +1,797 @@
+// Copyright 2026 TenSafe, Inc.
+
+package ticdc
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Controller owns sync task state and invokes the external cdc binary.
+type Controller struct {
+	workflowMu sync.Mutex
+	controllerEdition
+	qualityMu          sync.Mutex
+	qualityTaskOpenDB  func(context.Context, string, Endpoint, time.Duration) (*sql.DB, error)
+	store              *store
+	dataSources        *dataSourceStore
+	dataSourceRefMu    sync.Mutex
+	captureMu          sync.Mutex
+	runner             *runner
+	ownership          *dataDirOwnership
+	prometheus         string
+	metricsMu          sync.RWMutex
+	metricsConfigMu    sync.Mutex
+	statisticsMu       sync.Mutex
+	writeCountersMu    sync.Mutex
+	statisticsSlots    chan struct{}
+	statisticsFailures map[string]int
+	statisticsRetryAt  map[string]time.Time
+	statisticsRun      map[string]chan struct{}
+	statistics         map[string]TaskStatistics
+	statisticsAt       map[string]time.Time
+	statisticsEpoch    map[string]uint64
+	statisticsFn       func(context.Context, Task) TaskStatistics
+	statisticsNow      func() time.Time
+	historyMu          sync.Mutex
+	historyNow         func() time.Time
+	client             *http.Client
+	oracleMetrics      Endpoint
+	resyncMu           sync.Mutex
+	resyncChallenges   map[string]resyncChallenge
+	resyncNow          func() time.Time
+	resyncReset        func(context.Context, Task) error
+	baselineProbe      func(context.Context, Task) (baselineEvidence, error)
+}
+
+func NewController(binary, dir, prometheus string) (*Controller, error) {
+	if binary == "" {
+		return nil, errors.New("TiCDC binary is not configured")
+	}
+	absoluteBinary, err := filepath.Abs(binary)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := os.Stat(absoluteBinary); err != nil || info.IsDir() || info.Mode()&0111 == 0 {
+		return nil, errors.New("TiCDC binary is not executable")
+	}
+	absoluteDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	ownership, err := acquireDataDirOwnership(absoluteDir)
+	if err != nil {
+		return nil, err
+	}
+	owned := true
+	defer func() {
+		if owned {
+			_ = ownership.close()
+		}
+	}()
+	s, err := newStore(absoluteDir)
+	if err != nil {
+		return nil, err
+	}
+	dataSources, err := newDataSourceStore(absoluteDir)
+	if err != nil {
+		return nil, err
+	}
+	dataSourcesOwned := true
+	defer func() {
+		if dataSourcesOwned {
+			_ = dataSources.close()
+		}
+	}()
+	configuredURL, err := validatePrometheusURL(prometheus)
+	if err != nil {
+		return nil, err
+	}
+	if data, err := os.ReadFile(filepath.Join(absoluteDir, "metrics.json")); err == nil {
+		var saved struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(data, &saved); err != nil {
+			return nil, err
+		}
+		configuredURL, err = validatePrometheusURL(saved.URL)
+		if err != nil {
+			return nil, err
+		}
+	}
+	oracleMetrics, err := loadOracleMetricsEndpointFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	c := &Controller{store: s, dataSources: dataSources, runner: newRunner(s, absoluteBinary), ownership: ownership, prometheus: configuredURL, oracleMetrics: oracleMetrics, statisticsRun: make(map[string]chan struct{}), statistics: make(map[string]TaskStatistics), statisticsAt: make(map[string]time.Time), client: &http.Client{Timeout: 8 * time.Second, Transport: prometheusTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, resyncChallenges: make(map[string]resyncChallenge), resyncNow: time.Now}
+	s.initializeCheckpoint = initializeTaskCheckpoint
+	c.resyncReset = c.resetTargetForFullSync
+	c.runner.configureSharedCapture(c)
+
+	if err := c.initializeEditionRuntime(absoluteDir); err != nil {
+		return nil, err
+	}
+	owned = false
+	dataSourcesOwned = false
+	return c, nil
+}
+
+func (c *Controller) Schedule(ctx context.Context) {
+	var workers sync.WaitGroup
+	workers.Add(4)
+	go func() {
+		defer workers.Done()
+		// Old, never-started tasks may have an uninitialized target.
+		for _, t := range c.store.list() {
+			if ctx.Err() != nil {
+				return
+			}
+			if t.LastStartedAt == "" && t.State == "stopped" && usesMySQLCheckpointTable(t) {
+				if err := c.runner.prepareTaskCheckpoint(ctx, t); err != nil {
+					log.Printf("task %s: %v", t.ID, err)
+				}
+			}
+		}
+	}()
+	go func() {
+		defer workers.Done()
+		c.runner.schedule(ctx)
+	}()
+	go func() {
+		defer workers.Done()
+		c.scheduleMetricHistory(ctx)
+	}()
+	go func() {
+		defer workers.Done()
+		c.scheduleMSSQLCaptures(ctx)
+	}()
+	c.scheduleEditionRuntime(ctx, &workers)
+	workers.Wait()
+}
+func (c *Controller) Close() error {
+	if c.dataSources != nil {
+		_ = c.dataSources.close()
+	}
+	return c.ownership.close()
+}
+func (c *Controller) List() []Task {
+	tasks := c.store.list()
+	for i := range tasks {
+		tasks[i].CanRemoveFailedTable = canReduceFailedScope(tasks[i])
+		tasks[i].Error = c.redactTaskSecrets(tasks[i].ID, tasks[i].Error)
+		tasks[i].LastExitReason = c.redactTaskSecrets(tasks[i].ID, tasks[i].LastExitReason)
+		tasks[i].Compare = c.redactTaskSecrets(tasks[i].ID, tasks[i].Compare)
+	}
+	return tasks
+}
+func (c *Controller) Get(id string) (Task, bool) {
+	t, ok := c.store.get(id)
+	if ok {
+		t.CanRemoveFailedTable = canReduceFailedScope(t)
+		t.Error = c.redactTaskSecrets(id, t.Error)
+		t.LastExitReason = c.redactTaskSecrets(id, t.LastExitReason)
+		t.Compare = c.redactTaskSecrets(id, t.Compare)
+	}
+	return t, ok
+}
+func (c *Controller) Create(t Task) (Task, error) {
+	c.dataSourceRefMu.Lock()
+	defer c.dataSourceRefMu.Unlock()
+	var err error
+	if t.SourceDataSourceID != "" {
+		t.Source, err = c.resolveDataSourceEndpoint(t.SourceDataSourceID, t.Engine, t.Source, t.SourceOverrideFields)
+		if err != nil {
+			return Task{}, fmt.Errorf("源库数据源: %w", err)
+		}
+	}
+	if t.TargetDataSourceID != "" {
+		t.Target, err = c.resolveDataSourceEndpoint(t.TargetDataSourceID, targetEngine(t), t.Target, t.TargetOverrideFields)
+		if err != nil {
+			return Task{}, fmt.Errorf("目标库数据源: %w", err)
+		}
+	}
+	t.SourceOverrideFields, t.TargetOverrideFields = nil, nil
+	return c.store.create(t)
+}
+func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Task, error) {
+	c.dataSourceRefMu.Lock()
+	defer c.dataSourceRefMu.Unlock()
+	source, ok := c.store.get(sourceID)
+	if !ok {
+		return Task{}, os.ErrNotExist
+	}
+	if err := c.validateTaskDataSourceReferences(source); err != nil {
+		return Task{}, err
+	}
+	sourcePassword, err := os.ReadFile(c.store.path(sourceID, "source.pwd"))
+	if err != nil {
+		return Task{}, err
+	}
+	targetPassword, err := os.ReadFile(c.store.path(sourceID, "target.pwd"))
+	if err != nil {
+		return Task{}, err
+	}
+	clone := Task{
+
+		ID: config.ID, Name: strings.TrimSpace(config.Name), Engine: source.Engine,
+		SourceDataSourceID: source.SourceDataSourceID, TargetDataSourceID: source.TargetDataSourceID,
+		Source: source.Source, Target: source.Target, TestOnly: true,
+		CompareIntervalMinutes: 0, ExactNumbers: source.ExactNumbers,
+		ErrorStuckMinutes: source.ErrorStuckMinutes, SnapshotSpeed: source.SnapshotSpeed, SnapshotConcurrency: source.SnapshotConcurrency, SnapshotSliceRows: source.SnapshotSliceRows, SchemaRecovery: source.SchemaRecovery,
+		SchemaRecoveryTarget: source.SchemaRecoveryTarget, SchemaRecoveryFallback: source.SchemaRecoveryFallback, SelfHealIntervalMin: source.SelfHealIntervalMin, SelfHealMode: source.SelfHealMode,
+		MSSQLRetireOwnedCDC: source.MSSQLRetireOwnedCDC, MSSQLAddedColumns: source.MSSQLAddedColumns,
+		TargetTableMode: TargetTableModeAuto,
+		LogMinerDuty:    source.LogMinerDuty, LogMinerMaxDelaySec: source.LogMinerMaxDelaySec,
+		LogMinerLagSec: source.LogMinerLagSec, LogMinerContinuous: source.LogMinerContinuous,
+		OracleQueryTimeoutMin: source.OracleQueryTimeoutMin,
+		OracleReadTimeoutMin:  source.OracleReadTimeoutMin,
+		PreflightTimeoutMin:   source.PreflightTimeoutMin,
+	}
+	clone.Source.Password = string(sourcePassword)
+	clone.Target.Password = string(targetPassword)
+	clone.Objects = make([]Object, len(source.Objects))
+	for index, object := range source.Objects {
+		clone.Objects[index] = object
+		clone.Objects[index].ExchangeType = cloneExchangeType(object.ExchangeType)
+		clone.Objects[index].TargetSchema = config.TargetSchema
+		clone.Objects[index].Key = append([]string(nil), object.Key...)
+		clone.Objects[index].IgnoreColumns = append([]string(nil), object.IgnoreColumns...)
+		clone.Objects[index].IgnoreTargetColumns = append([]string(nil), object.IgnoreTargetColumns...)
+
+		clone.Objects[index].Columns = cloneLabels(object.Columns)
+		clone.Objects[index].ColumnTypes = cloneLabels(object.ColumnTypes)
+	}
+	return c.store.create(clone)
+}
+
+func (c *Controller) CloneTask(sourceID string, config CloneTaskConfig) (Task, error) {
+	c.dataSourceRefMu.Lock()
+	defer c.dataSourceRefMu.Unlock()
+	source, ok := c.store.get(sourceID)
+	if !ok {
+		return Task{}, os.ErrNotExist
+	}
+	if err := c.validateTaskDataSourceReferences(source); err != nil {
+		return Task{}, err
+	}
+	sourcePassword, err := os.ReadFile(c.store.path(sourceID, "source.pwd"))
+	if err != nil {
+		return Task{}, err
+	}
+	targetPassword, err := os.ReadFile(c.store.path(sourceID, "target.pwd"))
+	if err != nil {
+		return Task{}, err
+	}
+	clone := source
+	clone.SCNSync = nil
+	clone.ExchangeTypeResnapshot = false
+	clone.ID = config.ID
+	clone.Name = strings.TrimSpace(config.Name)
+	clone.State, clone.Error, clone.Compare = "", "", ""
+	clone.PID, clone.PIDs, clone.ChaosProxies = 0, nil, nil
+	clone.CreatedAt, clone.LastStartedAt, clone.LastRestartAt, clone.LastExitReason, clone.NextRestartAt = "", "", "", "", ""
+	clone.RestartCount, clone.RestartStreak = 0, 0
+	clone.CompareStartedAt, clone.CompareCurrentKind, clone.CompareCompletedKinds, clone.CompareTotalKinds = "", "", 0, 0
+	clone.LastComparedAt, clone.LastCompareTrigger, clone.NextCompareAt = "", "", ""
+	clone.CompareObjects, clone.LastCompareObjects = nil, nil
+	clone.TestOnly = source.TestOnly
+	clone.AutoResume = false
+	clone.PprofKind, clone.PprofAddr = "", ""
+	clone.Source.Password = string(sourcePassword)
+	clone.Target.Password = string(targetPassword)
+	objects := source.Objects
+	configurationChanged := len(config.Objects) > 0
+	if len(config.Objects) > 0 {
+		objects = config.Objects
+	}
+	clone.Objects = make([]Object, len(objects))
+	for index, object := range objects {
+		clone.Objects[index] = object
+		clone.Objects[index].ExchangeType = cloneExchangeType(object.ExchangeType)
+		if strings.TrimSpace(config.TargetSchema) != "" {
+			if !strings.EqualFold(object.TargetSchema, strings.TrimSpace(config.TargetSchema)) {
+				configurationChanged = true
+			}
+			clone.Objects[index].TargetSchema = strings.TrimSpace(config.TargetSchema)
+		}
+		clone.Objects[index].Key = append([]string(nil), object.Key...)
+		clone.Objects[index].IgnoreColumns = append([]string(nil), object.IgnoreColumns...)
+		clone.Objects[index].IgnoreTargetColumns = append([]string(nil), object.IgnoreTargetColumns...)
+
+		clone.Objects[index].Columns = cloneLabels(object.Columns)
+		clone.Objects[index].ColumnTypes = cloneLabels(object.ColumnTypes)
+	}
+	if configurationChanged && clone.TargetTableMode == TargetTableModeManaged {
+		clone.TargetTableMode = TargetTableModeAuto
+		clone.TargetTableDDL = ""
+	}
+	return c.store.create(clone)
+}
+
+func (c *Controller) validateTaskDataSourceReferences(task Task) error {
+	if task.SourceDataSourceID != "" {
+		if _, err := c.resolveDataSourceEndpoint(task.SourceDataSourceID, task.Engine, Endpoint{}, nil); err != nil {
+			return fmt.Errorf("源库数据源: %w", err)
+		}
+	}
+	if task.TargetDataSourceID != "" {
+		if _, err := c.resolveDataSourceEndpoint(task.TargetDataSourceID, targetEngine(task), Endpoint{}, nil); err != nil {
+			return fmt.Errorf("目标库数据源: %w", err)
+		}
+	}
+	return nil
+}
+
+// SetStartGuard must be called before Schedule or any task starts. The same
+// admission check applies to user actions and background checkpoint recovery.
+func (c *Controller) SetStartGuard(guard func() error) { c.runner.startGuard = guard }
+
+func (c *Controller) Start(id string) error {
+	if handled, err := c.setCompletedSCNSchedule(id, true); handled {
+		return err
+	}
+	return c.runner.start(id)
+}
+func (c *Controller) Stop(id string) error { return c.runner.stop(id) }
+func (c *Controller) Pause(id string) error {
+	if handled, err := c.setCompletedSCNSchedule(id, false); handled {
+		return err
+	}
+	return c.runner.pause(id)
+}
+func (c *Controller) Resume(id string) error { return c.Start(id) }
+func (c *Controller) Delete(id string) error {
+	task, ok := c.store.get(id)
+	if !ok {
+		return os.ErrNotExist
+	}
+	if nativeTiDBTask(task) {
+		return c.runner.deleteWithCleanup(id, func(current Task) error {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			return deleteTiDBFeed(ctx, current, c.store.path(id, "tidb-native.json"))
+		})
+	}
+	if task.Engine != "mssql" || !mssqlReadsChangeTables(task) {
+		return c.runner.delete(id)
+	}
+	c.captureMu.Lock()
+	defer c.captureMu.Unlock()
+	var candidates []mssqlDeletedCapture
+	var source Task
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	if err := c.runner.deleteWithCleanup(id, func(current Task) error {
+		secret, err := os.ReadFile(c.store.path(id, "source.pwd"))
+		if err != nil {
+			return err
+		}
+		source = current
+		source.Source.Password = string(secret)
+		candidates, err = c.removeMSSQLCaptureTaskRows(ctx, current)
+		return err
+	}); err != nil {
+		return err
+	}
+	for _, candidate := range candidates {
+		group := c.mssqlSourceTasks(source)
+		if err := c.retireMSSQLCapture(ctx, source, group, candidate.mssqlCaptureCandidate, "task deleted; no managed consumer remains", candidate.StartLSN); err != nil {
+			_ = c.auditMSSQLCapture("task.delete.retire_failed", mssqlSourceKey(source), candidate.SourceTable, candidate.Instance, err.Error())
+		}
+	}
+	return nil
+}
+func (c *Controller) Compare(id string) error { return c.runner.compare(id) }
+func (c *Controller) CompareSelected(id string, objects []CompareObjectRef) error {
+	return c.runner.compareSelected(id, objects)
+}
+func (c *Controller) Repair(id string) error { return c.runner.repair(id) }
+func (c *Controller) UpdateCompareSchedule(id string, config CompareScheduleConfig) (Task, error) {
+	return c.runner.updateCompareSchedule(id, config)
+}
+func (c *Controller) UpdateRecovery(id string, config RecoveryConfig) (Task, error) {
+	return c.runner.updateRecovery(id, config)
+}
+func (c *Controller) UpdateTiDBTimeZone(id string, config TiDBTimeZoneConfig) (Task, error) {
+	return c.runner.updateTiDBTimeZone(id, config)
+}
+func (c *Controller) UpdatePerformance(id string, config PerformanceConfig) (Task, error) {
+	return c.runner.updatePerformance(id, config)
+}
+func (c *Controller) UpdateWatermarkHandoff(id string, config WatermarkHandoffConfig) (Task, error) {
+	return c.runner.updateWatermarkHandoff(id, config)
+}
+func (c *Controller) UpdateSnapshotSpeed(id string, config SnapshotSpeedConfig) (Task, error) {
+	return c.runner.updateSnapshotSpeed(id, config)
+}
+func (c *Controller) UpdateTargetTables(id string, config TargetTableConfig) (Task, error) {
+	return c.runner.updateTargetTables(id, config)
+}
+func (c *Controller) PrepareTargetTables(ctx context.Context, id string) error {
+	return c.runner.applyTargetTables(ctx, id)
+}
+func (c *Controller) RepairTargetStructure(id string) error {
+	return c.runner.repairTargetStructure(id)
+}
+func (c *Controller) UpdateObjects(ctx context.Context, id string, config TaskObjectsConfig) (Task, error) {
+	task, err := c.runner.updateObjects(ctx, id, config)
+	if err == nil {
+		task.CanRemoveFailedTable = canReduceFailedScope(task)
+		c.invalidateTaskStatistics(id)
+	}
+	return task, err
+}
+func (c *Controller) DiffFiles(id string) ([]string, error) {
+	return c.runner.diffFiles(id)
+}
+
+func (c *Controller) Catalog(ctx context.Context, engine string, source Endpoint) ([]CatalogObject, error) {
+	if engine == "dameng" || engine == "yashandb" || engine == "oceanbase" {
+		return c.relayCatalog(ctx, engine, source)
+	}
+	if err := validateEngine(engine); err != nil {
+		return nil, err
+	}
+	if err := validateEndpoint(source, engine, true); err != nil {
+		return nil, err
+	}
+	objects, err := catalog(ctx, engine, source)
+	return objects, redactDBError(err, source.Password)
+}
+
+func (c *Controller) CaptureCatalog(ctx context.Context, engine string, source Endpoint, mode string) ([]CatalogObject, error) {
+	if mode != CaptureModeSnapshot || engine != "oracle" || source.PDB == "" || source.PDBService == "" {
+		return c.Catalog(ctx, engine, source)
+	}
+	pdb := source.PDB
+	source.Service, source.PDB = source.PDBService, ""
+	objects, err := c.Catalog(ctx, engine, source)
+	for i := range objects {
+		objects[i].Name = pdb + "." + objects[i].Name
+	}
+	return objects, err
+}
+
+func (c *Controller) TaskCatalog(ctx context.Context, id string) ([]CatalogObject, error) {
+	task, ok := c.store.get(id)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	password, err := os.ReadFile(c.store.path(id, "source.pwd"))
+	if err != nil {
+		return nil, err
+	}
+	source := task.Source
+	source.Password = string(password)
+	return c.CaptureCatalog(ctx, task.Engine, source, task.CaptureMode)
+}
+
+func (c *Controller) Preflight(ctx context.Context, engine string, source Endpoint) Preflight {
+	if err := validateEngine(engine); err != nil {
+		return Preflight{Checks: []Check{{Name: "源库类型", OK: false, Detail: err.Error()}}, Advice: []string{}}
+	}
+	if err := validateEndpoint(source, engine, true); err != nil {
+		return Preflight{Checks: []Check{{Name: "源库配置", OK: false, Detail: err.Error()}}, Advice: []string{}}
+	}
+	result := preflight(ctx, engine, source)
+	for i := range result.Checks {
+		result.Checks[i].Detail = redactDBError(errors.New(result.Checks[i].Detail), source.Password).Error()
+	}
+	return result
+}
+
+// PreflightCapture checks a source for a capture mode: a watermark task
+// needs no change log.
+func (c *Controller) PreflightCapture(ctx context.Context, engine, mode string, source Endpoint) Preflight {
+	if mode != CaptureModeWatermark && mode != CaptureModeSnapshot {
+		return c.Preflight(ctx, engine, source)
+	}
+	if !supportsWatermark(engine) && !(mode == CaptureModeSnapshot && engine == "tidb") {
+		return Preflight{Checks: []Check{{Name: "采集方式", OK: false, Detail: engineLabel(engine) + " 不支持水位轮询采集"}}, Advice: []string{}}
+	}
+	if err := validateEndpoint(source, engine, true); err != nil {
+		return Preflight{Checks: []Check{{Name: "源库配置", OK: false, Detail: err.Error()}}, Advice: []string{}}
+	}
+	result := directReadPreflight(ctx, engine, source, mode == CaptureModeSnapshot)
+	redactChecks(result.Checks, source.Password)
+	return result
+}
+
+func (c *Controller) TaskPreflight(ctx context.Context, id string) (Preflight, error) {
+	_, ok := c.store.get(id)
+	if !ok {
+		return Preflight{}, os.ErrNotExist
+	}
+	return c.runner.readPreflight(id)
+}
+
+func (c *Controller) OraclePDBs(ctx context.Context, source Endpoint) ([]OraclePDB, error) {
+	if err := validateEndpoint(source, "oracle", true); err != nil {
+		return nil, err
+	}
+	pdbs, err := oraclePDBs(ctx, source)
+	return pdbs, redactDBError(err, source.Password)
+}
+
+func (c *Controller) Progress(ctx context.Context, id string) (map[string]interface{}, error) {
+	t, ok := c.store.get(id)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	pw, err := os.ReadFile(c.store.path(id, "target.pwd"))
+	if err != nil {
+		return nil, err
+	}
+	var ck []Checkpoint
+	var ckErr error
+	ck, ckErr = monitoringCheckpoints(ctx, t, string(pw), c.store.path(t.ID, "tidb-native.json"))
+	message := ""
+	if ckErr != nil {
+		message = c.redactTaskSecrets(id, ckErr.Error())
+	}
+	last := make(map[string]string)
+	phases := make(map[string]SyncProgress)
+	watches := make(map[string]SnapshotWatch)
+	var handoff *HandoffStatus
+	for _, kind := range kinds(t) {
+		text, _ := tail(c.store.path(id, kind+".log"), 50000)
+		lines := normalizedSyncLogLines(text)
+		if phase, ok := latestSyncProgress(lines); ok {
+			phases[kind] = phase
+		}
+		if watch, ok := latestSnapshotWatch(lines); ok {
+			watches[kind] = watch
+		}
+		if taskWatermark(t) && watermarkHandoff(t) {
+			if status, ok := latestHandoff(lines); ok {
+				status.Detail = c.redactTaskSecrets(id, status.Detail)
+				handoff = &status
+			}
+		}
+		for i := len(lines) - 1; i >= 0; i-- {
+			if _, ok := parseSyncProgress(lines[i]); ok {
+				last[kind] = c.redactTaskSecrets(id, lines[i])
+				break
+			}
+		}
+
+	}
+	var native nativeState
+	if nativeTiDBTask(t) {
+		native, _ = readNativeState(c.store.path(id, "tidb-native.json"))
+	}
+	stages := taskStageProgress(t, c.taskLogStatistics(t), phases, native)
+	secrets := taskSecrets(c.store, id)
+	for source, result := range stages.Results {
+		result.Reason = RedactPublicText(result.Reason, secrets...)
+		for i, reason := range result.Warnings {
+			result.Warnings[i] = RedactPublicText(reason, secrets...)
+		}
+		stages.Results[source] = result
+	}
+	return map[string]interface{}{"stages": stages, "state": t.State, "checkpoints": ck, "last_progress": last, "phases": phases, "snapshot_watch": watches, "checkpoint_error": message, "object_status": objectRuntimeReport(c.store, t), "handoff": handoff}, nil
+}
+
+func (c *Controller) Logs(id string) (string, error) {
+	t, ok := c.store.get(id)
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	var b strings.Builder
+	for _, kind := range kinds(t) {
+		text, _ := tail(c.store.path(id, kind+".log"), 64000)
+		b.WriteString("[" + kind + "]\n" + text + "\n")
+		if t.SCNSync != nil {
+			if scn, err := tail(c.store.path(id, "scn-"+kind+".log"), 32000); err == nil {
+				b.WriteString("[SCN " + kind + "]\n" + scn + "\n")
+			}
+		}
+	}
+	return c.redactTaskSecrets(id, b.String()), nil
+}
+
+func (c *Controller) redactTaskSecrets(id, value string) string {
+	return RedactPublicText(value, taskSecrets(c.store, id)...)
+}
+
+func (c *Controller) Diff(id string) (map[string]interface{}, error) {
+	t, ok := c.store.get(id)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	files, err := c.runner.diffFiles(id)
+	if err != nil {
+		return nil, err
+	}
+	var b strings.Builder
+	var runtimeProgress *compareRuntimeProgress
+	for _, kind := range kinds(t) {
+		text, _ := tail(c.store.path(id, "compare-"+kind+".log"), 30000)
+		b.WriteString("[" + kind + "]\n" + text + "\n")
+		if kind == t.CompareCurrentKind {
+			runtimeProgress = latestCompareRuntimeProgress(text)
+		}
+	}
+
+	result := map[string]interface{}{
+		"files":           files,
+		"log":             c.redactTaskSecrets(id, b.String()),
+		"status":          t.Compare,
+		"trigger":         t.LastCompareTrigger,
+		"started_at":      t.CompareStartedAt,
+		"finished_at":     t.LastComparedAt,
+		"current_kind":    t.CompareCurrentKind,
+		"completed_kinds": t.CompareCompletedKinds,
+		"total_kinds":     t.CompareTotalKinds,
+		"objects":         t.LastCompareObjects,
+
+		"runtime_progress": runtimeProgress,
+	}
+	if t.Compare == "running" || t.Compare == "repairing" {
+		result["objects"] = t.CompareObjects
+	}
+	return result, nil
+}
+
+func (c *Controller) DiffFile(id, name string) (string, error) {
+	if _, ok := c.store.get(id); !ok {
+		return "", os.ErrNotExist
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) != 2 || (parts[0] != "diff-table" && parts[0] != "diff-view") || parts[1] == "" || parts[1] == "." || parts[1] == ".." || strings.ContainsAny(parts[1], "\\\x00") {
+		return "", errors.New("invalid diff filename")
+	}
+	files, err := c.runner.diffFiles(id)
+	if err != nil {
+		return "", err
+	}
+	found := false
+	for _, file := range files {
+		if file == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", errors.New("diff artifact not found")
+	}
+	value, err := tail(c.store.path(id, name), 100000)
+	return c.redactTaskSecrets(id, value), err
+}
+
+func (c *Controller) Metrics(ctx context.Context, id string) map[string]interface{} {
+	t, ok := c.store.get(id)
+	if !ok {
+		return nil
+	}
+	source := interface{}(c.hostMetrics(ctx, t.Source))
+	if t.Engine == "oracle" {
+		endpoint := t.Source
+		if password, err := os.ReadFile(c.store.path(t.ID, "source.pwd")); err == nil {
+			endpoint.Password = string(password)
+			source = oracleSQLHostMetric(ctx, endpoint)
+		}
+	}
+	telemetry, _ := c.TaskTelemetry(ctx, id)
+	return map[string]interface{}{"source": source, "target": c.hostMetrics(ctx, t.Target), "ticdc": telemetry}
+}
+
+func (c *Controller) hostMetrics(ctx context.Context, e Endpoint) map[string]string {
+	instance := e.Instance
+	if instance == "" {
+		u, err := url.Parse("tcp://" + e.Address)
+		if err != nil {
+			return nil
+		}
+		instance = u.Hostname() + ":9100"
+	}
+	out := map[string]string{"instance": instance, "cpu": "—", "memory": "—", "io": "—"}
+	if c.metricsURL() == "" {
+		return out
+	}
+	label := strconv.Quote(instance)
+	queries := map[string]string{
+		"cpu":    "100 * (1 - avg(rate(node_cpu_seconds_total{mode=\"idle\",instance=" + label + "}[5m])))",
+		"memory": "100 * (1 - node_memory_MemAvailable_bytes{instance=" + label + "} / node_memory_MemTotal_bytes{instance=" + label + "})",
+		"io":     "sum(rate(node_disk_read_bytes_total{instance=" + label + "}[5m]) + rate(node_disk_written_bytes_total{instance=" + label + "}[5m]))",
+	}
+	for name, query := range queries {
+		if value, ok := c.promValue(ctx, query); ok {
+			if name == "io" {
+				out[name] = strconv.FormatFloat(value/1048576, 'f', 1, 64) + " MiB/s"
+			} else {
+				out[name] = strconv.FormatFloat(value, 'f', 1, 64) + "%"
+			}
+		}
+	}
+	return out
+}
+
+func (c *Controller) promValue(ctx context.Context, query string) (float64, bool) {
+	u, err := url.Parse(c.metricsURL() + "/api/v1/query")
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return 0, false
+	}
+	q := u.Query()
+	q.Set("query", query)
+	u.RawQuery = q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return 0, false
+	}
+	res, err := c.client.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return 0, false
+	}
+	var body struct {
+		Data struct {
+			Result []struct {
+				Value []interface{} `json:"value"`
+			} `json:"result"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&body) != nil || len(body.Data.Result) == 0 || len(body.Data.Result[0].Value) < 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(toString(body.Data.Result[0].Value[1]), 64)
+	return v, err == nil
+}
+
+func toString(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return ""
+}
+
+func tail(path string, n int64) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	truncated := st.Size() > n
+	if truncated {
+		if _, err := f.Seek(-n, io.SeekEnd); err != nil {
+			return "", err
+		}
+	}
+	b, err := io.ReadAll(io.LimitReader(f, n))
+	if truncated {
+		// A byte-based tail can start in the middle of a very long SQL log
+		// entry. Drop that fragment so the UI starts at a complete event.
+		if lineEnd := bytes.IndexByte(b, '\n'); lineEnd >= 0 {
+			b = b[lineEnd+1:]
+		}
+	}
+	return string(b), err
+}
+
+func validateEngine(engine string) error {
+	if engine != "mysql" && engine != "postgres" && engine != "oracle" && engine != "mssql" && engine != "tidb" {
+		return errors.New("unsupported source engine")
+	}
+	return nil
+}

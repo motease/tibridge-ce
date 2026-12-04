@@ -1,0 +1,11 @@
+TiBridge Engine CE
+Copyright 2026 TenSafe, Inc. for TiBridge contributions and modifications.
+
+This product includes software from PingCAP's TiCDC project:
+https://github.com/pingcap/ticdc
+
+Applicable notices for TiCDC and other upstream and third-party code
+accompany the relevant files. See AUTHORS and ThirdPartyNotices.txt
+for additional attribution.
+
+This notice provides attribution for the software distributed with it.

@@ -1,0 +1,115 @@
+# Copyright 2026 TenSafe, Inc.
+name: Web CE cold public build
+
+"on":
+  push:
+    branches: [main]
+    tags: ['ce-review-*', 'v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: web
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Go baseline
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: '1.24.6'
+          cache: false
+
+      - name: Install the Node baseline
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '20.18.1'
+          package-manager-cache: false
+
+      - name: Verify tracked source and public lock inputs
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+
+          manifest_path = 'SOURCE-MANIFEST.sha256'
+          names = set()
+          entries = Path(manifest_path).read_text(encoding='utf-8').splitlines()
+          for entry in entries:
+              match = re.fullmatch(r'[a-f0-9]{64}  (.+)', entry)
+              if not match:
+                  raise SystemExit(f'Invalid source manifest entry: {entry!r}')
+              path = match[1]
+              if path in names or Path(path).is_symlink():
+                  raise SystemExit(f'Duplicate entry or symlink: {path}')
+              names.add(path)
+          tracked = set(subprocess.check_output(['git', 'ls-files', '-z'], text=True).rstrip('\0').split('\0'))
+          tracked.remove(manifest_path)
+          if names != tracked:
+              raise SystemExit(f'Manifest mismatch: missing={sorted(tracked - names)}, extra={sorted(names - tracked)}')
+          print(f'Manifest lists all {len(names)} tracked payload files')
+          PY
+          sha256sum --check --quiet SOURCE-MANIFEST.sha256
+          git rev-parse HEAD
+          sha256sum SOURCE-MANIFEST.sha256 frontend/package-lock.json backend/go.mod backend/go.sum
+          test ! -e .npmrc
+          test ! -e frontend/.npmrc
+          test ! -e go.work
+          test ! -e backend/go.work
+          node --input-type=module <<'JS'
+          import {readFileSync} from 'node:fs';
+
+          const lock = JSON.parse(readFileSync('frontend/package-lock.json', 'utf8'));
+          if (lock.lockfileVersion !== 3) throw new Error('Expected npm lockfile version 3');
+          for (const [name, entry] of Object.entries(lock.packages)) {
+            if (!name) continue;
+            if (entry.link || !entry.resolved?.startsWith('https://registry.npmjs.org/') || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(entry.integrity ?? '')) {
+              throw new Error(`Expected public npm URL and SHA-512 for ${name}`);
+            }
+          }
+          console.log(`Public npm lock entries: ${Object.keys(lock.packages).length - 1}`);
+          JS
+          (
+            cd backend
+            env -i PATH="$PATH" GOENV=off GOWORK=off GOTOOLCHAIN=local go mod edit -json |
+              python3 -c 'import json, sys; sys.exit("go.mod has a replace directive" if json.load(sys.stdin).get("Replace") else 0)'
+          )
+
+      - name: Build and test with empty public dependency caches
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/tibridge-ce-web.XXXXXX")
+          mkdir "$scratch/npm-cache" "$scratch/go-mod" "$scratch/go-build" "$scratch/go-tmp"
+          touch "$scratch/npm-userconfig" "$scratch/npm-globalconfig"
+
+          run_clean() {
+            env -i PATH="$PATH" \
+              npm_config_userconfig="$scratch/npm-userconfig" \
+              npm_config_globalconfig="$scratch/npm-globalconfig" \
+              npm_config_cache="$scratch/npm-cache" \
+              npm_config_registry=https://registry.npmjs.org \
+              GOENV=off GOWORK=off GOTOOLCHAIN=local CGO_ENABLED=0 \
+              GOMODCACHE="$scratch/go-mod" GOCACHE="$scratch/go-build" GOTMPDIR="$scratch/go-tmp" \
+              GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
+              GONOPROXY=none GONOSUMDB=none GOVCS='*:off' "$@"
+          }
+
+          test "$(run_clean go version | awk '{print $3}')" = go1.24.6
+          test "$(run_clean node --version)" = v20.18.1
+          test "$(run_clean npm --version)" = 10.8.2
+          run_clean make -C .. web test-web
+          test -x dist/tibridge-web
+          run_clean go version -m dist/tibridge-web
+          sha256sum dist/tibridge-web
+          git diff --exit-code

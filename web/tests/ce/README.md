@@ -1,6 +1,6 @@
 # Web CE 连接 Engine 的普通表冒烟
 
-按[工程构建说明](../../../README.md)构建 Web 与 Engine 二进制，或使用同一候选的运行包。用例需 Linux、Python 3.11+、可连接 MySQL 8.4 的本机 `mysql` 客户端、procps 提供的 `ps` 与可读的 `/proc`。
+按[工程构建说明](../../../README.zh.md)构建 Web 与 Engine 二进制，或使用同一候选的运行包。用例需 Linux、Python 3.11+、可连接 MySQL 8.4 的本机 `mysql` 客户端、procps 提供的 `ps` 与可读的 `/proc`。
 
 在隔离宿主上运行 Engine `tests/ce/ordinary-tables/compose.yaml` 的 MySQL 与 TiDB 服务，启用 `tidb` profile 并等待两端可查询。TiDB 夹具使用无密码 root，MySQL 读取专用 Compose 项目的 `CE_LAB_PASSWORD`。在权限为 0700 的 `$lab` 保存 MySQL 实验密码至 `password`，并保存空 Web 实例的内置管理员密码 `admin123` 至 `admin-password`。两份密码文件权限使用 0600。脚本读取密码登录空 Web 实例，进程使用临时回环端口并关闭验证码以运行生命周期用例。
 

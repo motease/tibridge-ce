@@ -1,6 +1,6 @@
 # 参与 TiBridge Web CE 开发
 
-安装[根目录构建说明](../README.md)中的 Go 和 Node 工具链，在工程根目录执行 `make web` 和 `make test-web`。实库联测使用已记录匹配版本的 `cdc` 与 `cdc-source`。[Web 普通表夹具](tests/ce/README.md)
+安装[根目录构建说明](../README.zh.md)中的 Go 和 Node 工具链，在工程根目录执行 `make web` 和 `make test-web`。实库联测使用已记录匹配版本的 `cdc` 与 `cdc-source`。[Web 普通表夹具](tests/ce/README.md)
 
 修改任务、连接、认证或持久状态时，验证普通表路径和读取既有数据。需要分版装配时保留两版的共用实现及适用测试。提交行为变化、实际命令和脱敏结果。
 

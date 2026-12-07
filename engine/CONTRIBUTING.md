@@ -2,7 +2,7 @@
 
 <!-- Copyright 2026 TenSafe, Inc. -->
 
-从[根目录构建说明](../README.md)安装 `engine/go.mod` 指定的工具链。在工程根目录执行 `make engine` 构建、`make test-engine` 运行定向测试；Linux ARM64 的干净检出可执行 `bash engine/scripts/ce-ci.sh`。
+从[根目录构建说明](../README.zh.md)安装 `engine/go.mod` 指定的工具链。在工程根目录执行 `make engine` 构建、`make test-engine` 运行定向测试；Linux ARM64 的干净检出可执行 `bash engine/scripts/ce-ci.sh`。
 
 提交改动时注明普通表入口、数据库版本及源目标。检查快照与日志的交接、持久位点推进以及失败恢复。实库用合成数据，附独立比较结果。涉及原生 TiCDC 共用路径时，覆盖对应的原生入口。
 

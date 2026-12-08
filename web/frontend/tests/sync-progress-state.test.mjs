@@ -53,6 +53,13 @@ test('parallel snapshot label counts finished objects', () => {
   assert.equal(currentProgressLabel({ phase: 'snapshot' }, 5), '全量复制');
 });
 
+test('Oracle snapshot preparation remains the task phase after LogMiner starts', () => {
+  const phase = { phase: 'snapshot_preparing' };
+  assert.equal(currentProgressLabel(phase, 5), '全量准备中');
+  assert.equal(currentProgressLabel({ ...phase, incremental_ready: true, inflight_txns: 0 }, 60), '全量准备中 · 日志采集已启动');
+  assert.equal(recentActivityLabel(phase), '全量准备');
+});
+
 test('a snapshot of unknown rows shows its objects, not a percent', () => {
   const label = currentProgressLabel({ phase: 'snapshot', objects: 2, objects_done: 1, objects_reading: 1, percent_unknown: true }, 5);
   assert.equal(label, '全量复制 · 对象 1/2 · 正在读取 1 · 行进度未知');

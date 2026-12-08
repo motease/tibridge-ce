@@ -1,6 +1,6 @@
 // Copyright 2026 TenSafe, Inc.
 export interface ProgressActivity {
-  phase: 'snapshot' | 'incremental' | 'view_refresh' | 'writing';
+  phase: 'snapshot_preparing' | 'snapshot' | 'incremental' | 'view_refresh' | 'writing';
   snapshot_complete?: boolean;
   objects_done?: number;
   objects?: number;
@@ -130,6 +130,7 @@ export function pipelineStatusLabel(item?: { state: string; pipeline_health?: Re
 
 // Historical report labels must not assert that the activity is still running.
 export function recentActivityLabel(phase: ProgressActivity): string {
+  if (phase.phase === 'snapshot_preparing') return '全量准备';
   if (phase.phase === 'snapshot') return phase.snapshot_complete ? '全量完成' : '全量复制';
   if (phase.phase === 'view_refresh') return '视图刷新';
   if (phase.phase === 'incremental') return '增量采集启动';
@@ -144,6 +145,7 @@ export function currentProgressLabel(phase: ProgressActivity, ageSeconds?: numbe
   const stale = ageSeconds === undefined || ageSeconds > 30;
   if (phase.capture_stopped) return '采集已停止，等待进程状态确认';
   if ((phase.held_views || 0) > 0) return stale ? '等待视图积压状态确认' : '视图变更积压';
+  if (phase.phase === 'snapshot_preparing') return phase.incremental_ready ? '全量准备中 · 日志采集已启动' : '全量准备中';
   if (phase.phase === 'snapshot' && !phase.snapshot_complete) {
     let objects = (phase.objects || 0) > 0 ? ` · 对象 ${phase.objects_done || 0}/${phase.objects}` : '';
     if (objects && (phase.objects_reading || 0) > 0) objects += ` · 正在读取 ${phase.objects_reading}`;

@@ -105,6 +105,13 @@ func parseSyncProgress(line string) (SyncProgress, bool) {
 		}
 	}
 	switch {
+	case strings.Contains(line, `["oracle fusion starts fixed SCN capture without watermark polling"]`) && strings.Contains(line, "[snapshot=true]"):
+		result.Phase = "snapshot_preparing"
+		return result, true
+	case strings.Contains(line, `["oracle fusion snapshot is durable and buffered log replay begins"]`):
+		result.Phase = "incremental"
+		result.SnapshotComplete = true
+		return result, true
 	case strings.Contains(line, "tidb native checkpoint"):
 		result.Phase = "incremental"
 	case strings.Contains(line, "snapshot progress"), strings.Contains(line, "datafile load progress"):
@@ -261,7 +268,7 @@ func latestSyncProgress(lines []string) (SyncProgress, bool) {
 	// Retain the current run's explicit source streaming signal separately.
 	ready, stopped, captureAt := false, false, ""
 	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.Contains(lines[i], "applier started") || strings.Contains(lines[i], "Welcome to") {
+		if strings.Contains(lines[i], "applier started") || strings.Contains(lines[i], "Welcome to") || strings.Contains(lines[i], workerLaunchMarker) {
 			break
 		}
 		if strings.Contains(lines[i], "logminer capture stopped") || strings.Contains(lines[i], "binlog streaming stopped") || strings.Contains(lines[i], "cdc streaming stopped") || strings.Contains(lines[i], "logical replication stopped") {
@@ -276,17 +283,19 @@ func latestSyncProgress(lines []string) (SyncProgress, bool) {
 		}
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.Contains(lines[i], "applier started") || strings.Contains(lines[i], "Welcome to") {
+		if strings.Contains(lines[i], "applier started") || strings.Contains(lines[i], "Welcome to") || strings.Contains(lines[i], workerLaunchMarker) {
 			break
 		}
 		if p, ok := parseSyncProgress(lines[i]); ok && p.Scope != "view" {
 			p.IncrementalReady = !stopped && (ready || p.WrittenChangeRows != nil && *p.WrittenChangeRows > 0 || p.TotalChangeRowsWritten != nil && *p.TotalChangeRowsWritten > 0)
 			p.CaptureStopped = stopped
 			p.CaptureStartedAt = captureAt
-			if p.Phase == "writing" && p.WrittenSnapshotRows != nil && *p.WrittenSnapshotRows > 0 && p.WrittenChangeRows != nil && *p.WrittenChangeRows == 0 {
+			snapshotWrites := p.WrittenSnapshotRows != nil && *p.WrittenSnapshotRows > 0
+			snapshotCheckpoint := strings.HasPrefix(p.CheckpointPosition, "snapshot:")
+			if p.Phase == "writing" && (snapshotWrites || snapshotCheckpoint) && p.WrittenChangeRows != nil && *p.WrittenChangeRows == 0 {
 				completed := map[string]int64{}
 				for j := i - 1; j >= 0; j-- {
-					if strings.Contains(lines[j], "applier started") || strings.Contains(lines[j], "Welcome to") {
+					if strings.Contains(lines[j], "applier started") || strings.Contains(lines[j], "Welcome to") || strings.Contains(lines[j], workerLaunchMarker) {
 						break
 					}
 					if strings.Contains(lines[j], "snapshot copied a table") || strings.Contains(lines[j], "datafile load copied a table") {
@@ -295,7 +304,15 @@ func latestSyncProgress(lines []string) (SyncProgress, bool) {
 							completed[fields["table"]] = rows
 						}
 					}
-					if source, ok := parseSyncProgress(lines[j]); ok && source.Phase == "snapshot" {
+					source, ok := parseSyncProgress(lines[j])
+					if ok && source.SnapshotComplete {
+						break
+					}
+					if ok && source.Phase == "snapshot_preparing" {
+						p.Phase = source.Phase
+						break
+					}
+					if ok && source.Phase == "snapshot" {
 						p.Phase = "snapshot"
 						p.Table = source.Table
 						p.RowsRead = source.RowsRead

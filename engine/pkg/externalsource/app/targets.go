@@ -37,8 +37,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// createTargetTables creates the missing target tables of the mapping rules
-// from an Oracle-family dictionary; existing tables are left as they are.
+// createTargetTables prepares mapped targets from the Oracle-family dictionary
+// and checks existing definitions against the same source attributes.
 func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 	mapping *externalsource.MappingConfig, router *externalsource.Router, options *Options, refiner ExactNumberTargetColumnRefiner,
 ) (err error) {
@@ -159,7 +159,11 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		if err != nil {
 			return err
 		}
-		if err := prepareInitialMySQL(ctx, options.target(), target, rule, ddl, allowCreate, attrs, false); err != nil {
+		opts := mysqlInitialOptions{
+			fillMissingTableComment: options.BaseTablesOnly && options.Source == SourceLogMiner &&
+				options.CreateTargetTables && attrs.MySQLDefaults == initialddl.TiDBDefaults,
+		}
+		if err := prepareInitialMySQL(ctx, options.target(), target, rule, ddl, allowCreate, attrs, opts); err != nil {
 			return err
 		}
 		return nil

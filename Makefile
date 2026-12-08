@@ -47,15 +47,15 @@ web/frontend/node_modules/.package-lock.json: web/frontend/package.json web/fron
 test: test-engine test-web
 
 test-engine:
-	$(ENGINE_TEST) -run '^TestInitial(DDL|CatalogSequenceBinding)' ./pkg/externalsource/app ./pkg/externalsource/initialddl ./pkg/externalsource/postgreslogical ./pkg/sink/sqltarget ./pkg/sink/sqltarget/postgres
-	$(ENGINE_TEST) ./cmd/cdc/source ./cmd/tibridge-tables ./pkg/externalsource/mysqlbinlog ./pkg/externalsource/parallelsnapshot ./pkg/damengdriver
+	$(ENGINE_TEST) -run '^TestInitial(DDL|CatalogSequenceBinding)' ./pkg/externalsource/app ./pkg/externalsource/initialddl ./pkg/sink/sqltarget ./pkg/sink/sqltarget/postgres
+	$(ENGINE_TEST) ./cmd/cdc/source ./cmd/tibridge-tables ./pkg/externalsource/mysqlbinlog ./pkg/externalsource/postgreslogical ./pkg/externalsource/parallelsnapshot ./pkg/damengdriver
 	$(ENGINE_TEST) ./pkg/externalsource -run '^TestLoadMappingConfig'
 	$(ENGINE_TEST) \
 		-run '^Test(CompareSourceObjectAdmission|OracleCompareSourceAdmission|TableIsolationChildArguments)$$' \
 		./pkg/externalsource/mysqldiff ./pkg/externalsource/postgresdiff ./pkg/externalsource/mssqldiff \
 		./pkg/externalsource/oraclediff ./pkg/externalsource/app
 	$(ENGINE_TEST) \
-		-run '^Test(ReadManagedOracleDictionaryIdentity|ManagedOracleDictionaryIdentity(RetriesTransport|StopsOnPermissionError)|OracleDictionary(LoadDoesNotCreateTargetState|OrdinaryAdmission|BindRefusesBareLegacyProgress|BindReadsBackImmutableRegistration|BindValidatesExistingCheckpointOwner)|ValidateManagedOracleDictionary|BindFusionSource(RestartsAfterTransportFailure|StopsOnInvalidIdentityOrHistory)|FusionRecoversRollbackAndCommitAtSameSCN|FusionDefersOrdinaryTableEmptyCommits)$$' \
+		-run '^Test(ReadManagedOracleDictionaryIdentity|ManagedOracleDictionaryIdentity(RetriesTransport|StopsOnPermissionError)|OracleDictionary(LoadDoesNotCreateTargetState|OrdinaryAdmission|BindRefusesBareLegacyProgress|BindReadsBackImmutableRegistration|BindValidatesExistingCheckpointOwner)|ValidateManagedOracleDictionary|BindFusionSource(RestartsAfterTransportFailure|StopsOnInvalidIdentityOrHistory)|FusionRecoversRollbackAndCommitAtSameSCN|FusionDefersOrdinaryTableEmptyCommits|FusionOversizedCommit(ProductionLimit)?|FusionReadsLegacyRecord)$$' \
 		./pkg/externalsource/app ./pkg/externalsource/oraclelogminer
 	$(ENGINE_TEST) \
 		-run '^Test(ConcurrentSnapshotProgress|WritableTiDBClusterID|ProtectTiDBSnapshotTable(ChecksLayoutAfterOpeningTable|RejectsIncompleteCatalogVisibility)|TiDBBootstrapRejectsChangedTargetBeforeCatalog)$$' \

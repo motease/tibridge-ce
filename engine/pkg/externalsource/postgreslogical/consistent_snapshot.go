@@ -14,11 +14,7 @@
 package postgreslogical
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
-	"encoding/gob"
-	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -33,125 +29,6 @@ const (
 	consistentSnapshotFile = "snapshot-consistent"
 	snapshotSpoolLimit     = 4 << 30
 )
-
-// snapshotQueue is a transient spool, not a durable acknowledgement. WAL stays
-// in the permanent slot until the real sink persists its streaming checkpoint.
-// Both disk space and individual decoded transactions are bounded.
-type snapshotQueue struct {
-	mu                 sync.Mutex
-	file               *os.File
-	read, write        int64
-	durable, watermark externalsource.Checkpoint
-	ready              chan struct{}
-}
-
-func (q *snapshotQueue) Apply(ctx context.Context, txn *externalsource.Txn) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	var buffer bytes.Buffer
-	err := gob.NewEncoder(&buffer).Encode(txn)
-	data := buffer.Bytes()
-	if err != nil {
-		return false, errors.WrapError(errors.ErrExternalSourceFeed, err, "encode PostgreSQL snapshot spool")
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.write+8+int64(len(data)) > snapshotSpoolLimit && q.read > 0 {
-		if err := q.compact(); err != nil {
-			return false, err
-		}
-	}
-	if q.write+8+int64(len(data)) > snapshotSpoolLimit {
-		return false, errUnsupported("PostgreSQL snapshot spool exceeds 4 GiB; reduce the backlog and resume from the durable checkpoint; an incomplete snapshot requires target and checkpoint reset")
-	}
-	var header [8]byte
-	binary.BigEndian.PutUint64(header[:], uint64(len(data)))
-	if _, err = q.file.WriteAt(header[:], q.write); err == nil {
-		_, err = q.file.WriteAt(data, q.write+8)
-	}
-	if err != nil {
-		return false, errors.WrapError(errors.ErrExternalSourceFeed, err, "write PostgreSQL snapshot spool")
-	}
-	q.write += 8 + int64(len(data))
-	select {
-	case q.ready <- struct{}{}:
-	default:
-	}
-	return true, nil
-}
-
-// compact reclaims consumed records without requiring the queue to become
-// empty. The caller holds mu; forward copying safely handles overlapping ranges.
-func (q *snapshotQueue) compact() error {
-	unread := q.write - q.read
-	buffer := make([]byte, 64<<10)
-	for offset := int64(0); offset < unread; {
-		n := min(int64(len(buffer)), unread-offset)
-		if _, err := q.file.ReadAt(buffer[:n], q.read+offset); err != nil {
-			return errors.WrapError(errors.ErrExternalSourceFeed, err, "read PostgreSQL spool compaction")
-		}
-		if _, err := q.file.WriteAt(buffer[:n], offset); err != nil {
-			return errors.WrapError(errors.ErrExternalSourceFeed, err, "write PostgreSQL spool compaction")
-		}
-		offset += n
-	}
-	if err := q.file.Truncate(unread); err != nil {
-		return errors.WrapError(errors.ErrExternalSourceFeed, err, "truncate PostgreSQL spool compaction")
-	}
-	q.read, q.write = 0, unread
-	return nil
-}
-
-func (q *snapshotQueue) Persisted() externalsource.Checkpoint {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.durable
-}
-
-func (q *snapshotQueue) Watermark() externalsource.Checkpoint {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.watermark
-}
-
-func (q *snapshotQueue) update(sink externalsource.TxnSink, durable persisted) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.watermark, q.durable = sink.Watermark(), durable.Persisted()
-}
-
-func (q *snapshotQueue) next() (*externalsource.Txn, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if q.read == q.write {
-		return nil, nil
-	}
-	var header [8]byte
-	if _, err := q.file.ReadAt(header[:], q.read); err != nil {
-		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "read PostgreSQL spool header")
-	}
-	size := int64(binary.BigEndian.Uint64(header[:]))
-	if size < 0 || size > q.write-q.read-8 {
-		return nil, errUnsupported("invalid PostgreSQL spool record length")
-	}
-	data := make([]byte, int(size))
-	if _, err := q.file.ReadAt(data, q.read+8); err != nil {
-		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "read PostgreSQL spool")
-	}
-	var txn externalsource.Txn
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&txn); err != nil {
-		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "decode PostgreSQL spool")
-	}
-	q.read += 8 + size
-	if q.read == q.write {
-		if err := q.file.Truncate(0); err != nil {
-			return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "truncate PostgreSQL spool")
-		}
-		q.read, q.write = 0, 0
-	}
-	return &txn, nil
-}
 
 func runConsistentSnapshot(ctx context.Context, cfg Config, conn *pgconn.PgConn, baseTypes map[uint32]uint32,
 	start externalsource.Checkpoint, sink externalsource.TxnSink, durable persisted,
@@ -257,23 +134,15 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, conn *pgconn.PgConn,
 	established = true
 	stopStart()
 	_ = guard.Close(context.WithoutCancel(ctx))
-	file, err := os.CreateTemp("", "ticdc-pg-snapshot-*")
+	spool, err := newSnapshotWAL()
 	if err != nil {
-		return errors.WrapError(errors.ErrExternalSourceFeed, err, "create PostgreSQL snapshot spool")
+		return err
 	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	q := &snapshotQueue{file: file, ready: make(chan struct{}, 1), durable: start, watermark: start}
+	defer spool.close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	finished := make(chan error, 1)
 	cfg.gates = &gates{m: map[string]pglogrepl.LSN{}}
-	if cfg.CompleteTxnBytes == 0 {
-		cfg.CompleteTxnBytes = 64 << 20
-	}
-	if cfg.MaxTxnRows == 0 {
-		cfg.MaxTxnRows = 100000
-	}
 	cfg.consistentRead = true
 	// Persist the new boundary before capture can confirm even its starting
 	// LSN. A crash here must retain an explicit incomplete-snapshot marker.
@@ -291,7 +160,7 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, conn *pgconn.PgConn,
 	go func() {
 		catalog, e := pgconn.ConnectConfig(ctx, cfg.Conn)
 		if e == nil {
-			e = stream(ctx, cfg, catalog, baseTypes, lsn, q, q)
+			e = stream(ctx, cfg, catalog, baseTypes, lsn, sink, durable, spool)
 			catalog.Close(context.WithoutCancel(ctx))
 		}
 		finished <- e
@@ -320,42 +189,17 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, conn *pgconn.PgConn,
 	if _, err := conn.Exec(ctx, "COMMIT").ReadAll(); err != nil {
 		return errors.WrapError(errors.ErrExternalSourceFeed, err, "finish PostgreSQL consistent snapshot")
 	}
-	completion := lsnPosition(lsn)
-	if _, err := sink.Apply(ctx, &externalsource.Txn{CommitSeq: uint64(lsn), Position: completion}); err != nil {
+	if _, err := sink.Apply(ctx, &externalsource.Txn{CommitSeq: uint64(lsn), Position: lsnPosition(lsn)}); err != nil {
 		return err
 	}
-	// The queued WAL can reach the target before the next checkpoint flush.
-	// Make the snapshot completion durable before sending any of that WAL.
-	if err := waitSnapshotMarker(ctx, durable, completion, uint64(lsn)); err != nil {
+	// Apply may only enqueue the boundary. Transfer exclusive sink ownership
+	// to the replication reader once the checkpoint can survive a restart.
+	if err := waitSnapshotMarker(ctx, durable, lsnPosition(lsn), uint64(lsn)); err != nil {
 		return err
 	}
-	q.update(sink, durable)
-	// Apply can return before the target checkpoint is durable. Keep the
-	// capture's cached feedback current even when no more WAL wakes this queue.
-	feedback := time.NewTicker(100 * time.Millisecond)
-	defer feedback.Stop()
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		txn, err := q.next()
-		if err != nil {
-			return err
-		}
-		if txn == nil {
-			select {
-			case <-ctx.Done():
-			case <-q.ready:
-			case <-feedback.C:
-				q.update(sink, durable)
-			}
-			continue
-		}
-		if _, err := sink.Apply(ctx, txn); err != nil {
-			return err
-		}
-		q.update(sink, durable)
-	}
+	close(spool.ready)
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // copyConsistent keeps the imported transaction open across all cursors;

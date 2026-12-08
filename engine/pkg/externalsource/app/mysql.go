@@ -121,7 +121,7 @@ func (o *MySQLOptions) registerFlags(fs *flag.FlagSet) {
 	fs.IntVar(&o.SnapshotChunkRows, "mysql-snapshot-chunk-rows", 1000, "rows the snapshot reads and applies at once")
 	fs.IntVar(&o.MaxTxnRows, "mysql-max-txn-rows", 20000,
 		"rows of one source transaction held in memory; a larger transaction is applied in parts, and its target rows "+
-			"are not atomic until its end; 0 disables the row limit. Consistent snapshot mode never splits transactions: exceeding the row limit or 64 MiB stops capture")
+			"are not atomic until its end; 0 disables the row limit. Ordinary consistent snapshot tasks spill rows above this limit or 64 MiB and deliver at commit")
 }
 
 func (o *MySQLOptions) complete(snapshotMode string) error {
@@ -483,6 +483,7 @@ func prepareMySQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 		Progress:             o.ProgressInterval,
 		SnapshotPacer:        o.snapshotPacer(),
 	}
+	cfg.SpillLargeTransactions = o.BaseTablesOnly && cfg.ConsistentSnapshot && !o.OracleBidirectional.Enabled && capture.Wrap == nil
 	names := make([]string, len(tables))
 	for i, t := range tables {
 		names[i] = t.String()
@@ -716,7 +717,7 @@ func createMySQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 		if err != nil {
 			return err
 		}
-		if err := prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, false); err != nil {
+		if err := prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, mysqlInitialOptions{}); err != nil {
 			return err
 		}
 		return nil

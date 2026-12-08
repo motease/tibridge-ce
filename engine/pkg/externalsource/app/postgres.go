@@ -583,7 +583,7 @@ func createPostgresTargetTables(ctx context.Context, target *sql.DB, connCfg *pg
 		if err != nil {
 			return err
 		}
-		if err := prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, false, partial); err != nil {
+		if err := prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, mysqlInitialOptions{}, partial); err != nil {
 			return err
 		}
 		return nil

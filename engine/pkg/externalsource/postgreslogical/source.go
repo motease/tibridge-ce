@@ -293,7 +293,7 @@ func Run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 		conn.Close(context.WithoutCancel(ctx))
 		return cfg.Stream(ctx, externalsource.Checkpoint{Position: lsnPosition(startLSN), CommitSeq: uint64(startLSN)}, sink)
 	}
-	return stream(ctx, cfg, conn, baseTypes, startLSN, sink, durable)
+	return stream(ctx, cfg, conn, baseTypes, startLSN, sink, durable, nil)
 }
 
 // tableCheckInterval is how often streaming checks that the captured tables
@@ -303,7 +303,7 @@ const tableCheckInterval = 30 * time.Second
 // stream replicates from startLSN. catalog is a regular connection to the
 // database.
 func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes map[uint32]uint32, startLSN pglogrepl.LSN,
-	sink externalsource.TxnSink, durable persisted,
+	sink externalsource.TxnSink, durable persisted, spool *snapshotWAL,
 ) error {
 	replCfg := cfg.Conn.Copy()
 	replCfg.RuntimeParams["replication"] = "database"
@@ -337,6 +337,33 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 	}
 	log.Info("postgres logical replication started", zap.String("slot", cfg.Slot), zap.String("publication", cfg.Publication),
 		zap.Stringer("startLSN", startLSN), zap.Strings("tables", names))
+
+	receive := conn.ReceiveMessage
+	if spool != nil {
+		retained, err := spool.capture(ctx, conn, catalog, cfg, startLSN)
+		if err != nil {
+			return err
+		}
+		if retained {
+			// The permanent slot still owns all WAL after the snapshot. Reopen
+			// at its durable boundary if the bounded local spool filled up.
+			conn.Close(context.WithoutCancel(ctx))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-spool.ready:
+				return stream(ctx, cfg, catalog, baseTypes, startLSN, sink, durable, nil)
+			}
+		}
+		log.Info("postgres snapshot checkpoint persisted, replaying buffered WAL before live replication",
+			zap.String("slot", cfg.Slot), zap.Stringer("startLSN", startLSN), zap.Int64("spoolBytes", spool.remaining))
+		receive = func(ctx context.Context) (pgproto3.BackendMessage, error) {
+			if spool.remaining > 0 {
+				return spool.next()
+			}
+			return conn.ReceiveMessage(ctx)
+		}
+	}
 
 	asm := newAssembler(cfg.Database, cfg.Tables, baseTypes, startLSN)
 	asm.expected, asm.maxRows, asm.maxBytes = cfg.CommonRelations, cfg.MaxTxnRows, cfg.MaxTxnBytes
@@ -405,11 +432,7 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 			}
 		}
 		if !time.Now().Before(nextCheck) {
-			if cfg.DDLPrefix != "" {
-				if err := cfg.VerifyDDL(ctx); err != nil {
-					return err
-				}
-			} else if err := checkTables(ctx, catalog, cfg); err != nil {
+			if err := verifyStreamingTables(ctx, catalog, cfg); err != nil {
 				return err
 			}
 			nextCheck = time.Now().Add(tableCheckInterval)
@@ -428,7 +451,7 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 			continue
 		}
 		rctx, cancel := context.WithDeadline(ctx, deadline)
-		raw, err := conn.ReceiveMessage(rctx)
+		raw, err := receive(rctx)
 		cancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -532,6 +555,13 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 // lets it apply them: counted from the first it holds, however many more
 // come.
 const flushDelay = 200 * time.Millisecond
+
+func verifyStreamingTables(ctx context.Context, catalog *pgconn.PgConn, cfg Config) error {
+	if cfg.DDLPrefix != "" {
+		return cfg.VerifyDDL(ctx)
+	}
+	return checkTables(ctx, catalog, cfg)
+}
 
 // checkTables fails when a captured table left the publication: it was
 // dropped, which logical replication does not send, or removed from the

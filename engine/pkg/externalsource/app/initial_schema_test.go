@@ -149,7 +149,7 @@ func TestInitialDDLExistingTarget(t *testing.T) {
 		}
 		m.ExpectQuery("SELECT COUNT").WithArgs("s", "t").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 		m.ExpectQuery("SHOW CREATE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name", "ddl"}).AddRow("t", "CREATE TABLE t("+tc.ddl+")"))
-		err = prepareInitialMySQL(context.Background(), mysqlTarget{}, db, &externalsource.ResolvedRule{TargetSchema: "s", TargetTable: "t"}, expected, false, initialddl.Attributes{}, false)
+		err = prepareInitialMySQL(context.Background(), mysqlTarget{}, db, &externalsource.ResolvedRule{TargetSchema: "s", TargetTable: "t"}, expected, false, initialddl.Attributes{}, mysqlInitialOptions{})
 		if (err == nil) != tc.valid {
 			t.Fatalf("%s: %v", tc.ddl, err)
 		}
@@ -157,6 +157,64 @@ func TestInitialDDLExistingTarget(t *testing.T) {
 			t.Fatal(err)
 		}
 		db.Close()
+	}
+}
+
+func TestInitialDDLFillOracleTableComment(t *testing.T) {
+	const base = "CREATE TABLE t(id INT NOT NULL PRIMARY KEY COMMENT 'Ledger entry identifier')"
+	const comment = "Owner's ledger \\ 账户"
+	const table = "`ledger`.`ac``counts`"
+	rule := &externalsource.ResolvedRule{Source: "APP.ACCOUNTS", TargetSchema: "ledger", TargetTable: "ac`counts"}
+	for _, tc := range []struct {
+		name, existingComment, otherChange string
+		auto, fill, expectAlter            bool
+		readback, wantError                string
+	}{
+		{name: "fill and read back", auto: true, fill: true, expectAlter: true, readback: comment},
+		{name: "second preparation", existingComment: comment, auto: true, fill: true},
+		{name: "retain target comment", existingComment: "Local ledger", auto: true, fill: true, wantError: "table comment differs"},
+		{name: "precreated table", fill: true},
+		{name: "other automatic route", auto: true, wantError: "table comment differs"},
+		{name: "other definition mismatch", auto: true, fill: true, otherChange: "Different column comment", wantError: "column id comment differs"},
+		{name: "unsuccessful readback", auto: true, fill: true, expectAlter: true, wantError: "table comment differs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, sqlMode := range []string{"", "NO_BACKSLASH_ESCAPES"} {
+				db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				attrs := initialddl.Attributes{Comment: comment, Columns: map[string]initialddl.ColumnAttributes{}, NoBackslashEscapes: sqlMode != ""}
+				ddl := func(c string) string {
+					return base + " COMMENT=" + initialddl.MySQLLiteral(c, attrs.NoBackslashEscapes)
+				}
+				show := func(def string) {
+					mock.ExpectQuery("SHOW CREATE TABLE " + table).WillReturnRows(sqlmock.NewRows([]string{"name", "ddl"}).AddRow(rule.TargetTable, def))
+				}
+				mock.ExpectQuery("SELECT @@SESSION.sql_mode").WillReturnRows(sqlmock.NewRows([]string{"mode"}).AddRow(sqlMode))
+				mock.ExpectQuery("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?").
+					WithArgs(rule.TargetSchema, rule.TargetTable).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+				existingDDL := ddl(tc.existingComment)
+				if tc.otherChange != "" {
+					existingDDL = strings.Replace(existingDDL, "Ledger entry identifier", tc.otherChange, 1)
+				}
+				show(existingDDL)
+				if tc.expectAlter {
+					mock.ExpectExec("ALTER TABLE " + table + " COMMENT=" + initialddl.MySQLLiteral(comment, attrs.NoBackslashEscapes)).
+						WillReturnResult(sqlmock.NewResult(0, 0))
+					show(ddl(tc.readback))
+				}
+				opts := mysqlInitialOptions{fillMissingTableComment: tc.fill}
+				err = prepareInitialMySQL(t.Context(), mysqlTarget{}, db, rule, ddl(comment), tc.auto, attrs, opts)
+				if (err == nil) != (tc.wantError == "") || err != nil && !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("mode %q: got %v, want %q", sqlMode, err, tc.wantError)
+				}
+				if err := mock.ExpectationsWereMet(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
@@ -183,7 +241,7 @@ func TestInitialDDLBatchRejectsPartialTargets(t *testing.T) {
 	}
 	err = walkInitialStructures(context.Background(), rules, "prepare", func(i int, rule externalsource.TableRule) error {
 		target := externalsource.ResolvedRule{Source: rule.Source, TargetSchema: "dst", TargetTable: strings.TrimPrefix(rule.Source, "s.")}
-		return prepareInitialMySQL(context.Background(), mysqlTarget{}, db, &target, "CREATE TABLE t(id int not null primary key)", false, initialddl.Attributes{}, false)
+		return prepareInitialMySQL(context.Background(), mysqlTarget{}, db, &target, "CREATE TABLE t(id int not null primary key)", false, initialddl.Attributes{}, mysqlInitialOptions{})
 	})
 	if !externalsource.IsFatal(err) || !strings.Contains(err.Error(), "missing mapped column id") || !strings.Contains(err.Error(), "missing precreated target dst.missing") || strings.Contains(err.Error(), "s.ok") {
 		t.Fatalf("unexpected classification or report: %v", err)

@@ -206,6 +206,9 @@ type Config struct {
 
 	// CompleteTxnBytes disables partial publication and bounds whole shared transactions; zero keeps legacy splitting.
 	CompleteTxnBytes int
+	// SpillLargeTransactions keeps ordinary consistent capture commit-aligned
+	// when an open transaction exceeds its in-memory row or byte budget.
+	SpillLargeTransactions bool
 	// completeGTIDs emits every complete transaction, including uncaptured
 	// tables, for the internal read-only watermark protocol. Not a CLI mode.
 	completeGTIDs bool
@@ -528,6 +531,11 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		cfg.Tables = tables
 	}
 	asm := newAssembler(cfg, file, pos, seq)
+	defer func() {
+		if asm.group != nil {
+			asm.group.closeSpill()
+		}
+	}()
 	if prefix != nil {
 		asm.prefix, asm.endSeal, asm.reportedSeal = prefix, cfg.startSeal, cfg.startSeal
 		if err := asm.setFormat(prefix.formatRaw); err != nil {

@@ -31,8 +31,8 @@ import (
 )
 
 // prepareTargetTablesOnly creates missing target tables from the source
-// catalog without reading or writing a capture checkpoint. Existing target
-// tables are deliberately kept unchanged.
+// catalog and checks existing tables without reading or writing a capture
+// checkpoint. Automatic preparation can complete supported missing attributes.
 func prepareTargetTablesOnly(ctx context.Context, o *Options, mapping *externalsource.MappingConfig,
 	router *externalsource.Router, ext Extension,
 ) error {

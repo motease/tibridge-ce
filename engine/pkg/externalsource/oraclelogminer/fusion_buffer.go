@@ -8,8 +8,8 @@ package oraclelogminer
 import (
 	"bytes"
 	"context"
-	"encoding/gob"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -159,6 +159,9 @@ func (q *fusionBuffer) Watermark() externalsource.Checkpoint { return *q.last.Lo
 func (q *fusionBuffer) Persisted() externalsource.Checkpoint { return q.Watermark() }
 
 func (q *fusionBuffer) Apply(ctx context.Context, txn *externalsource.Txn) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if txn.CommitSeq <= q.Watermark().CommitSeq {
 		return false, nil
 	}
@@ -171,14 +174,12 @@ func (q *fusionBuffer) Apply(ctx context.Context, txn *externalsource.Txn) (bool
 		return false, nil
 	}
 	encoded := q.progress.encode.start()
-	data, err := marshalFusionTxn(txn)
+	blocks, n, err := externalsource.EncodeBufferedTxn(txn)
 	encoded()
 	if err != nil {
 		return false, errors.WrapError(errors.ErrExternalSourceCheckpoint, err, "encode fusion transaction")
 	}
-	if uint64(len(data)) > q.limit {
-		return false, errUnsupported("one transaction exceeds the fusion buffer budget")
-	}
+	recordBytes := uint64(n)
 	last := externalsource.Checkpoint{Position: txn.Position, CommitSeq: txn.CommitSeq, SourceCommitID: txn.SourceCommitID, CommitTime: txn.CommitTime}
 	position, err := json.Marshal(last)
 	if err != nil {
@@ -193,15 +194,17 @@ func (q *fusionBuffer) Apply(ctx context.Context, txn *externalsource.Txn) (bool
 		err = q.db.Update(func(tx *bbolt.Tx) error {
 			meta := tx.Bucket(fusionMeta)
 			size := decodeUint64(meta.Get(fusionBytes))
-			if size+uint64(len(data)) > q.limit {
+			// An oversized commit owns the empty queue until the target
+			// acknowledges it. An existing backlog must drain first.
+			if size != 0 && (size >= q.limit || recordBytes > q.limit-size) {
 				// Roll back the read-only attempt. Returning nil would commit
 				// metadata and fsync every 100 ms while the target is stalled.
 				return errFusionBufferFull
 			}
-			if err := tx.Bucket(fusionRecords).Put(encodeUint64(txn.CommitSeq), data); err != nil {
+			if err := putFusionRecord(tx.Bucket(fusionRecords), encodeUint64(txn.CommitSeq), blocks); err != nil {
 				return err
 			}
-			if err := meta.Put(fusionBytes, encodeUint64(size+uint64(len(data)))); err != nil {
+			if err := meta.Put(fusionBytes, encodeUint64(size+recordBytes)); err != nil {
 				return err
 			}
 			if err := meta.Put(fusionPosition, position); err != nil {
@@ -233,7 +236,8 @@ func (q *fusionBuffer) next(after uint64) (*externalsource.Txn, error) {
 	defer read()
 	var out *externalsource.Txn
 	err := q.db.View(func(tx *bbolt.Tx) error {
-		c := tx.Bucket(fusionRecords).Cursor()
+		records := tx.Bucket(fusionRecords)
+		c := records.Cursor()
 		k, v := c.Seek(encodeUint64(after))
 		if k != nil && decodeUint64(k) == after {
 			k, v = c.Next()
@@ -242,7 +246,14 @@ func (q *fusionBuffer) next(after uint64) (*externalsource.Txn, error) {
 			return nil
 		}
 		var err error
-		out, err = unmarshalFusionTxn(v)
+		if v != nil {
+			out, err = externalsource.DecodeBufferedTxn(bytes.NewReader(v))
+		} else {
+			out, err = readFusionBlocks(records.Bucket(k))
+		}
+		if err == nil && out.CommitSeq != decodeUint64(k) {
+			return errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("fusion record sequence differs from its key")
+		}
 		return err
 	})
 	if err != nil {
@@ -261,15 +272,28 @@ func (q *fusionBuffer) reclaim(ack uint64) error {
 			return externalsource.RecoveryRequired(errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("fusion target checkpoint is behind reclaimed records; restore matching target and buffer state"))
 		}
 		size := decodeUint64(meta.Get(fusionBytes))
-		c := tx.Bucket(fusionRecords).Cursor()
-		for k, v := c.First(); k != nil && decodeUint64(k) <= ack; k, v = c.Next() {
-			if uint64(len(v)) > size {
-				return externalsource.RecoveryRequired(errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("fusion buffer byte count is corrupt"))
-			}
-			size -= uint64(len(v))
-			if err := c.Delete(); err != nil {
+		records := tx.Bucket(fusionRecords)
+		c := records.Cursor()
+		for k, v := c.First(); k != nil && decodeUint64(k) <= ack; k, v = c.First() {
+			n := uint64(len(v))
+			if v == nil {
+				blocks := records.Bucket(k)
+				if err := blocks.ForEach(func(_, block []byte) error {
+					n += uint64(len(block))
+					return nil
+				}); err != nil {
+					return err
+				}
+				if err := records.DeleteBucket(k); err != nil {
+					return err
+				}
+			} else if err := c.Delete(); err != nil {
 				return err
 			}
+			if n > size {
+				return externalsource.RecoveryRequired(errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("fusion buffer byte count is corrupt"))
+			}
+			size -= n
 		}
 		if err := meta.Put(fusionBytes, encodeUint64(size)); err != nil {
 			return err
@@ -287,18 +311,38 @@ func (q *fusionBuffer) reclaim(ack uint64) error {
 	return nil
 }
 
-// Raw BLOB columns contain arbitrary bytes in a Go string. JSON would replace
-// invalid UTF-8, so the buffer uses a lossless typed encoding for every image.
-func marshalFusionTxn(txn *externalsource.Txn) ([]byte, error) {
-	var b bytes.Buffer
-	err := gob.NewEncoder(&b).Encode(txn)
-	return b.Bytes(), err
+// Keep small records in the existing format. Larger transactions use ordered
+// values in a bucket so one commit does not need one enormous bbolt value.
+func putFusionRecord(records *bbolt.Bucket, key []byte, blocks [][]byte) error {
+	if len(blocks) == 1 {
+		return records.Put(key, blocks[0])
+	}
+	b, err := records.CreateBucket(key)
+	if err != nil {
+		return err
+	}
+	for i, block := range blocks {
+		if err := b.Put(encodeUint64(uint64(i)), block); err != nil {
+			return err
+		}
+	}
+	return b.SetSequence(uint64(len(blocks)))
 }
 
-func unmarshalFusionTxn(data []byte) (*externalsource.Txn, error) {
-	var txn externalsource.Txn
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&txn); err != nil {
+func readFusionBlocks(b *bbolt.Bucket) (*externalsource.Txn, error) {
+	var readers []io.Reader
+	err := b.ForEach(func(key, value []byte) error {
+		if len(key) != 8 || decodeUint64(key) != uint64(len(readers)) || len(value) == 0 {
+			return errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("invalid fusion transaction block")
+		}
+		readers = append(readers, bytes.NewReader(value))
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return &txn, nil
+	if len(readers) == 0 || uint64(len(readers)) != b.Sequence() {
+		return nil, errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("incomplete fusion transaction")
+	}
+	return externalsource.DecodeBufferedTxn(io.MultiReader(readers...))
 }

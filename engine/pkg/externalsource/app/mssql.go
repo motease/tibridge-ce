@@ -683,7 +683,8 @@ func createMSSQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 		if m.table != nil {
 			return prepareInitialPortable(ctx, ts, target, m.rule, "SQL Server", *m.table, m.indexes, m.attrs, allowCreate)
 		}
-		return prepareInitialMySQL(ctx, ts, target, m.rule, m.ddl, allowCreate, m.attrs, targetEnv.defaultSupport() == initialddl.TiDBDefaults)
+		opts := mysqlInitialOptions{mssqlToTiDB: targetEnv.defaultSupport() == initialddl.TiDBDefaults}
+		return prepareInitialMySQL(ctx, ts, target, m.rule, m.ddl, allowCreate, m.attrs, opts)
 	})
 }
 

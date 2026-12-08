@@ -228,7 +228,7 @@ func collectReadOnlySnapshot(ctx context.Context, cfg Config, limits ReadOnlySna
 	if err := os.Remove(file.Name()); err != nil {
 		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "unlink transient read-only snapshot spool")
 	}
-	queue := &snapshotQueue{file: file, ready: make(chan struct{}, 1)}
+	queue := &snapshotQueue{file: file, ready: make(chan struct{}, 1), limit: mysqlSnapshotSpoolLimit}
 	frontier, err := newReadOnlySnapshotFrontier(queue, boundary, cfg.ServerUUID)
 	if err != nil {
 		return nil, err

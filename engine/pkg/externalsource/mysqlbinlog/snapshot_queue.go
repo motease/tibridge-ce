@@ -4,10 +4,9 @@
 package mysqlbinlog
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
-	"encoding/gob"
+	"io"
 	"os"
 	"sync"
 
@@ -25,42 +24,60 @@ type snapshotQueue struct {
 	mu          sync.Mutex
 	file        *os.File
 	read, write int64
+	limit       int64
 	watermark   externalsource.Checkpoint
 	ready       chan struct{}
+	// space is enabled for ordinary tables. An empty queue can accept a
+	// single commit of any size; other writers wait for the reader to drain it.
+	space chan struct{}
 }
 
 func (q *snapshotQueue) Apply(ctx context.Context, txn *externalsource.Txn) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	var buffer bytes.Buffer
-	err := gob.NewEncoder(&buffer).Encode(txn)
-	data := buffer.Bytes()
+	blocks, size, err := externalsource.EncodeBufferedTxn(txn)
 	if err != nil {
 		return false, errors.WrapError(errors.ErrExternalSourceFeed, err, "encode MySQL snapshot spool")
 	}
-	if len(data) > 128<<20 {
+	if q.space == nil && size > 128<<20 {
 		return false, errUnsupported("MySQL snapshot spool record exceeds 128 MiB")
 	}
-	q.mu.Lock()
+	for {
+		q.mu.Lock()
+		unread := q.write - q.read
+		if unread+8+size <= q.limit || q.space != nil && unread == 0 {
+			break
+		}
+		q.mu.Unlock()
+		if q.space == nil {
+			return false, errUnsupported("MySQL snapshot spool exceeds 4 GiB; reduce the backlog; resume from a completed durable checkpoint or reconcile an incomplete snapshot")
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-q.space:
+		}
+	}
 	defer q.mu.Unlock()
-	if q.write+8+int64(len(data)) > mysqlSnapshotSpoolLimit && q.read > 0 {
+	if q.write+8+size > q.limit && q.read > 0 {
 		if err := q.compact(); err != nil {
 			return false, err
 		}
 	}
-	if q.write+8+int64(len(data)) > mysqlSnapshotSpoolLimit {
-		return false, errUnsupported("MySQL snapshot spool exceeds 4 GiB; reduce the backlog; resume from a completed durable checkpoint or reconcile an incomplete snapshot")
-	}
 	var header [8]byte
-	binary.BigEndian.PutUint64(header[:], uint64(len(data)))
-	if _, err = q.file.WriteAt(header[:], q.write); err == nil {
-		_, err = q.file.WriteAt(data, q.write+8)
-	}
-	if err != nil {
+	binary.BigEndian.PutUint64(header[:], uint64(size))
+	if _, err = q.file.WriteAt(header[:], q.write); err != nil {
 		return false, errors.WrapError(errors.ErrExternalSourceFeed, err, "write MySQL snapshot spool")
 	}
-	q.write += 8 + int64(len(data))
+	offset := q.write + 8
+	for _, block := range blocks {
+		if _, err = q.file.WriteAt(block, offset); err != nil {
+			return false, errors.WrapError(errors.ErrExternalSourceFeed, err, "write MySQL snapshot spool")
+		}
+		offset += int64(len(block))
+	}
+	q.write = offset
 	q.watermark = externalsource.Checkpoint{Position: txn.Position, CommitSeq: txn.CommitSeq}
 	select {
 	case q.ready <- struct{}{}:
@@ -108,16 +125,16 @@ func (q *snapshotQueue) next() (*externalsource.Txn, error) {
 		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "read MySQL spool header")
 	}
 	size := int64(binary.BigEndian.Uint64(header[:]))
-	if size < 0 || size > 128<<20 || size > q.write-q.read-8 {
+	if size <= 0 || q.space == nil && size > 128<<20 || size > q.write-q.read-8 {
 		return nil, errUnsupported("invalid MySQL spool record length")
 	}
-	data := make([]byte, int(size))
-	if _, err := q.file.ReadAt(data, q.read+8); err != nil {
-		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "read MySQL spool")
-	}
-	var txn externalsource.Txn
-	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&txn); err != nil {
+	record := &io.LimitedReader{R: io.NewSectionReader(q.file, q.read+8, size), N: size}
+	txn, err := externalsource.DecodeBufferedTxn(record)
+	if err != nil {
 		return nil, errors.WrapError(errors.ErrExternalSourceFeed, err, "decode MySQL spool")
+	}
+	if record.N != 0 {
+		return nil, errUnsupported("truncated MySQL spool record")
 	}
 	q.read += 8 + size
 	if q.read == q.write {
@@ -126,5 +143,9 @@ func (q *snapshotQueue) next() (*externalsource.Txn, error) {
 		}
 		q.read, q.write = 0, 0
 	}
-	return &txn, nil
+	select {
+	case q.space <- struct{}{}:
+	default:
+	}
+	return txn, nil
 }

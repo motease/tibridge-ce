@@ -63,6 +63,7 @@ type assembler struct {
 	loc                     *time.Location
 	maxRows                 int
 	completeBytes           int
+	spillLarge              bool
 	completeGTIDs           bool
 	strictViews             bool // A sealed read-only task cannot cross any watched View DDL.
 	originTable, originSite string
@@ -103,6 +104,7 @@ type group struct {
 	flushed bool
 	parts   int
 	origin  bool
+	spill   *binlogRowSpill
 }
 
 func newAssembler(cfg *Config, file string, pos uint32, seq uint64) *assembler {
@@ -118,6 +120,7 @@ func newAssembler(cfg *Config, file string, pos uint32, seq uint64) *assembler {
 		originTable: cfg.OriginTable, originSite: cfg.OriginSite,
 		originSites:   append([]string(nil), cfg.OriginSites...),
 		completeBytes: cfg.CompleteTxnBytes,
+		spillLarge:    cfg.SpillLargeTransactions && cfg.OriginTable == "" && !cfg.completeGTIDs,
 		completeGTIDs: cfg.completeGTIDs,
 		strictViews:   cfg.readOnlyPoint != nil,
 		seq:           seq,
@@ -305,7 +308,7 @@ func (a *assembler) query(e *replication.QueryEvent, start, end uint32) ([]*exte
 			if g == nil {
 				g = &group{start: start}
 			}
-			if g.begun || len(g.rows) != 0 || g.flushed {
+			if g.begun || len(g.rows) != 0 || g.spill != nil || g.flushed {
 				return nil, errSchema("DDL must have an exclusive source transaction")
 			}
 			txn := a.txn(g, end)
@@ -498,6 +501,11 @@ func (a *assembler) finish(end uint32) ([]*externalsource.Txn, error) {
 	if a.completeGTIDs && (g == nil || g.gtid == "" || g.flushed) {
 		return nil, errUnsupported("complete GTID coverage found an incomplete transaction boundary")
 	}
+	if g != nil && g.spill != nil {
+		if err := g.restoreSpill(); err != nil {
+			return nil, err
+		}
+	}
 	a.group = nil
 	a.end = end
 	if a.prefix != nil {
@@ -526,7 +534,8 @@ func (a *assembler) xaPrepared(end uint32) error {
 		a.endSeal = a.prefix.sum()
 	}
 	clear(a.decoders)
-	if g != nil && (len(g.rows) > 0 || g.flushed) {
+	if g != nil && (len(g.rows) > 0 || g.flushed || g.spill != nil) {
+		g.closeSpill()
 		return errUnsupported(fmt.Sprintf("the XA transaction at %s:%d changes captured tables; XA transactions are not supported", a.file, g.start))
 	}
 	return nil
@@ -588,7 +597,7 @@ func gtidString(sid []byte, tag string, gno int64) string {
 	return s
 }
 
-// accountSharedRow fails before decoding further rows of an oversized group.
+// Enforce the in-memory budget after each decoded row, even within one event.
 func (a *assembler) accountSharedRow() error {
 	if a.completeBytes <= 0 {
 		return nil
@@ -596,6 +605,9 @@ func (a *assembler) accountSharedRow() error {
 	r := a.group.rows[len(a.group.rows)-1]
 	a.group.size += valuesSize(r.Before) + valuesSize(r.After)
 	if a.group.size+256*len(a.group.rows) > a.completeBytes || a.maxRows > 0 && len(a.group.rows) > a.maxRows {
+		if a.spillLarge {
+			return a.group.spillRows()
+		}
 		return errUnsupported(fmt.Sprintf("MySQL transaction exceeds complete transaction budget (%d bytes, %d rows); no partial transaction was published", a.completeBytes, a.maxRows))
 	}
 	return nil

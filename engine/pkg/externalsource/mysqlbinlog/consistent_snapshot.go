@@ -66,7 +66,10 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, start externalsource
 	}
 	defer os.Remove(file.Name())
 	defer file.Close()
-	q := &snapshotQueue{file: file, ready: make(chan struct{}, 1)}
+	q := &snapshotQueue{file: file, ready: make(chan struct{}, 1), limit: mysqlSnapshotSpoolLimit}
+	if cfg.SpillLargeTransactions {
+		q.space = make(chan struct{}, 1)
+	}
 	pos.file, pos.pos, pos.seal = boundary.file, boundary.pos, boundary.seal
 	pos.snapshot.table, pos.snapshot.key = 0, ""
 	marker := pos.encode()

@@ -71,6 +71,10 @@ func compareMySQLOptions(want, got initialShape, mssqlToTiDB bool) error {
 	if want.tableComment != "" && want.tableComment != got.tableComment {
 		return fmt.Errorf("table comment differs")
 	}
+	return compareMySQLColumnAndIndexOptions(want, got, mssqlToTiDB)
+}
+
+func compareMySQLColumnAndIndexOptions(want, got initialShape, mssqlToTiDB bool) error {
 	for _, column := range want.columns {
 		name := column.Name
 		w := want.options[name]
@@ -363,7 +367,12 @@ func allKeyParts(key, parts []string) bool {
 	return true
 }
 
-func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *externalsource.ResolvedRule, ddl string, allowCreate bool, attrs initialddl.Attributes, mssqlToTiDB bool, partials ...pgPartialPlan) error {
+type mysqlInitialOptions struct {
+	mssqlToTiDB             bool
+	fillMissingTableComment bool
+}
+
+func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *externalsource.ResolvedRule, ddl string, allowCreate bool, attrs initialddl.Attributes, opts mysqlInitialOptions, partials ...pgPartialPlan) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -413,31 +422,51 @@ func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *exter
 			return err
 		}
 	}
-	// Read back even after IF NOT EXISTS: another creator may have won the race.
-	var name, actual string
-	if err := conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+ts.quote(r.TargetSchema, r.TargetTable)).Scan(&name, &actual); err != nil {
-		return err
-	}
-	if attrs.Columns == nil && strings.ContainsAny(actual, `\"`) {
-		mode, err = externalsource.CreateSQLSessionMode(ctx, conn)
-		if err != nil {
-			return err
+	table := ts.quote(r.TargetSchema, r.TargetTable)
+	readShape := func() (initialShape, error) {
+		var name, actual string
+		if err := conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+table).Scan(&name, &actual); err != nil {
+			return initialShape{}, err
 		}
-	}
-	got, err := mysqlInitialShape(actual, mode, attrs.IgnoreIndexDirection)
-	if err != nil {
-		return err
+		readMode := mode
+		if attrs.Columns == nil && strings.ContainsAny(actual, `\"`) {
+			var err error
+			readMode, err = externalsource.CreateSQLSessionMode(ctx, conn)
+			if err != nil {
+				return initialShape{}, err
+			}
+		}
+		return mysqlInitialShape(actual, readMode, attrs.IgnoreIndexDirection)
 	}
 	for _, p := range partials {
 		p.validateUniqueShape(&want)
 	}
-	if err := validateInitialShape(want, got, mssqlToTiDB); err != nil {
-		return fmt.Errorf("target %s.%s: %w", r.TargetSchema, r.TargetTable, err)
-	}
-	if allowCreate && attrs.Columns != nil {
-		if err := compareMySQLOptions(want, got, mssqlToTiDB); err != nil {
+	fillComment := exists && opts.fillMissingTableComment
+	var got initialShape
+	for {
+		got, err = readShape()
+		if err != nil {
+			return err
+		}
+		if err := validateInitialShape(want, got, opts.mssqlToTiDB); err != nil {
 			return fmt.Errorf("target %s.%s: %w", r.TargetSchema, r.TargetTable, err)
 		}
+		if !allowCreate || attrs.Columns == nil {
+			break
+		}
+		if !fillComment || got.tableComment != "" || want.tableComment == "" {
+			if err := compareMySQLOptions(want, got, opts.mssqlToTiDB); err != nil {
+				return fmt.Errorf("target %s.%s: %w", r.TargetSchema, r.TargetTable, err)
+			}
+			break
+		}
+		if err := compareMySQLColumnAndIndexOptions(want, got, opts.mssqlToTiDB); err != nil {
+			return fmt.Errorf("target %s.%s: %w", r.TargetSchema, r.TargetTable, err)
+		}
+		if _, err := conn.ExecContext(ctx, "ALTER TABLE "+table+" COMMENT="+initialddl.MySQLLiteral(want.tableComment, attrs.NoBackslashEscapes)); err != nil {
+			return fmt.Errorf("set missing table comment on %s: %w", table, err)
+		}
+		fillComment = false // Verify the ALTER with the same readback as a new table.
 	}
 	if gen != nil && gen.Next != "" {
 		floor, err := strconv.ParseUint(gen.Next, 10, 64)
@@ -448,10 +477,7 @@ func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *exter
 			if _, err := conn.ExecContext(ctx, "ALTER TABLE "+ts.quote(r.TargetSchema, r.TargetTable)+" AUTO_INCREMENT="+strconv.FormatUint(floor, 10)); err != nil {
 				return err
 			}
-			if err := conn.QueryRowContext(ctx, "SHOW CREATE TABLE "+ts.quote(r.TargetSchema, r.TargetTable)).Scan(&name, &actual); err != nil {
-				return err
-			}
-			updated, err := mysqlInitialShape(actual, mode, attrs.IgnoreIndexDirection)
+			updated, err := readShape()
 			if err != nil {
 				return err
 			}

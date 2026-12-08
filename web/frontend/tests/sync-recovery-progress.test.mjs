@@ -94,3 +94,14 @@ test('structure failures retain every reason without an active progress or retry
   assert.match(snapshot.detail, /db.large.*400 行/);
   assert.equal(snapshot.progress, undefined);
 });
+
+test('CDC readiness takes precedence over generic startup and surfaces the Agent error', () => {
+  const task = { state: 'starting' };
+  const waiting = { status: 'waiting', source_cdc: true, capture_instance: 'capture_test', retry_count: 0 };
+  const telemetry = { pipeline_health: { table: waiting } };
+  assert.match(recoveryProgress(task, telemetry).detail, /capture_test.*LSN/);
+  const blocked = { ...waiting, status: 'blocked', last_error: 'error 217' };
+  const failure = recoveryProgress(task, { pipeline_health: { table: blocked } });
+  assert.equal(failure.title, '源端 CDC 作业报错');
+  assert.equal(failure.detail, 'error 217');
+});

@@ -1646,7 +1646,7 @@ function secondsSinceTaskStart(task: Task | undefined) {
   return Number.isFinite(started) ? Math.max(0, (Date.now() - started) / 1000) : null;
 }
 function telemetryInitializing(item: TaskTelemetry | undefined) {
-  if (item?.object_status?.enabled && item.object_status.running > 0) return false;
+  if (activePipelineIncident(item) || (item?.object_status?.enabled && item.object_status.running > 0)) return false;
   return item?.state === 'running' && Object.values(item.processes || {}).some(process => process.up)
     && !Object.keys(item.phases || {}).length && !item.checkpoints?.length;
 }
@@ -1701,7 +1701,9 @@ function processStatusClass(item: TaskTelemetry | undefined) {
 function keepAliveSummary(item: TaskTelemetry | undefined) {
   if (!item) return '等待运行数据';
   if (item.state === 'failed' && !item.auto_resume) return '已停止自动恢复';
-  if (activePipelineIncident(item)) return '进程保活 · 管道恢复尚未确认';
+  const incident = activePipelineIncident(item);
+  if (incident?.source_cdc) return '进程保活 · ' + pipelineStatusLabel(item);
+  if (incident) return '进程保活 · 管道恢复尚未确认';
   if (item.state === 'paused') return '人工暂停';
   if (item.state === 'stopped') return '已停止';
   if (item.auto_resume && ['failed', 'interrupted'].includes(item.state)) return item.next_restart_at ? `等待自动恢复 · 历史 ${item.restart_count} 次` : '等待恢复调度';
@@ -1714,7 +1716,7 @@ function telemetryRate(item: TaskTelemetry | undefined, fallback?: Record<string
   if (item && item.state !== 'running') return 0;
   const phases = Object.keys(item?.phases || {}).length ? item!.phases : fallback || {};
   return Object.entries(phases).reduce((sum, [kind, phase]) => {
-    if (['recovering', 'blocked'].includes(item?.pipeline_health?.[kind]?.status || '')) return sum;
+    if (['recovering', 'blocked', 'waiting'].includes(item?.pipeline_health?.[kind]?.status || '')) return sum;
     if ((item?.progress_age_seconds?.[kind] ?? item?.log_age_seconds[kind] ?? 0) > 30 || (item?.processes[kind] && !item.processes[kind].up)) return sum;
     return sum + (phase.phase === 'snapshot' ? phase.window_rows_per_second || 0 : phase.phase === 'view_refresh' ? 0 : phase.written_rows_per_second || 0);
   }, 0);
@@ -3217,7 +3219,7 @@ onUnmounted(() => {
             <article><small>恢复点距今</small><strong>{{ durationSeconds(monitorCheckpointAge) }}</strong><small v-if="monitoringIntentionallyInactive">暂停或停止期间仍会增长</small></article>
           </div>
           <p v-if="telemetryRefreshFailed || monitorTelemetryFreshness === 'stale'" class="sync-note warn" role="status">{{ telemetryRefreshFailed ? '自动采集未刷新。' : '最近采集已超过 30 秒。' }}请刷新状态，确认当前运行情况。</p>
-          <p v-else-if="activePipelineIncident(selectedTelemetry)" class="sync-note warn" role="status">采集或写入管道尚未恢复。查看日志中的最近报错，再判断是否需要介入。</p>
+          <p v-else-if="activePipelineIncident(selectedTelemetry) && !activePipelineIncident(selectedTelemetry)?.source_cdc" class="sync-note warn" role="status">采集或写入管道尚未恢复。查看日志中的最近报错，再判断是否需要介入。</p>
           <p v-else-if="monitorSnapshotBlock.startsWith('全量堵点')" class="sync-note warn" role="status">全量暂未推进。查看任务进度中的对象和等待原因。</p>
           <p v-else-if="selectedTelemetry && ['failed', 'interrupted'].includes(selectedTelemetry.state)" class="sync-note warn" role="status">进程已退出。{{ selectedTelemetry.last_exit_reason ? publicMessage(selectedTelemetry.last_exit_reason) : '查看运行日志以确认原因。' }}</p>
           <p v-else-if="telemetryInitializing(selectedTelemetry)" class="sync-caption">进程已启动，尚未报告首次同步进度。可查看运行日志了解初始化情况。</p>

@@ -12,6 +12,8 @@ import (
 // Health is independent of PID liveness and of checkpoint age. An idle stream
 // is healthy; only explicit failure/recovery events open an incident.
 type PipelineHealth struct {
+	SourceCDC       bool    `json:"source_cdc,omitempty"`
+	CaptureInstance string  `json:"capture_instance,omitempty"`
 	Status          string  `json:"status"`
 	Since           string  `json:"since,omitempty"`
 	LastFailureAt   string  `json:"last_failure_at,omitempty"`
@@ -42,6 +44,9 @@ func (h PipelineHealth) affected() bool {
 const quietRecovery = 5 * time.Minute
 
 func (h *PipelineHealth) observe(line string) {
+	if h.observeMSSQLCDC(line) {
+		return
+	}
 	if strings.Contains(line, "oracle logminer watermarks") {
 		h.observeWatermarks(line)
 		return
@@ -56,8 +61,8 @@ func (h *PipelineHealth) observe(line string) {
 		strings.Contains(line, "external source schema recovery copies the affected targets again") ||
 		strings.Contains(line, "external source schema recovery prepared a new snapshot")
 	if failure || recovery {
-		if !h.affected() {
-			h.Status = "recovering"
+		if !h.affected() || h.SourceCDC {
+			*h = PipelineHealth{Status: "recovering", Checkpoint: h.Checkpoint}
 			if !at.IsZero() {
 				h.Since = at.UTC().Format(time.RFC3339Nano)
 			}
@@ -67,11 +72,8 @@ func (h *PipelineHealth) observe(line string) {
 			if !at.IsZero() {
 				h.LastFailureAt = at.UTC().Format(time.RFC3339Nano)
 			}
-			if match := pipelineErrorField.FindStringSubmatch(line); len(match) == 2 {
-				h.LastError = match[1]
-				if value, err := strconv.Unquote(match[1]); err == nil {
-					h.LastError = value
-				}
+			if detail := pipelineLogError(line); detail != "" {
+				h.LastError = detail
 			}
 			if h.RetryCount >= 2 {
 				h.Status = "blocked"
@@ -86,7 +88,7 @@ func (h *PipelineHealth) observe(line string) {
 	loaded := strings.Contains(line, "applier loaded checkpoint")
 	loadedPosition := fields["position"]
 	completed := strings.Contains(line, "external source schema recovery copied the affected targets again")
-	if completed || progress && durablePositionAdvanced(h.Checkpoint, position) || loaded && durablePositionAdvanced(h.Checkpoint, loadedPosition) {
+	if !h.SourceCDC && (completed || progress && durablePositionAdvanced(h.Checkpoint, position) || loaded && durablePositionAdvanced(h.Checkpoint, loadedPosition)) {
 		if loaded {
 			position = loadedPosition
 		}
@@ -110,6 +112,65 @@ func (h *PipelineHealth) observe(line string) {
 	if h.Status == "" {
 		h.Status = "healthy"
 	}
+}
+
+func pipelineLogError(line string) string {
+	if match := pipelineErrorField.FindStringSubmatch(line); len(match) == 2 {
+		if value, err := strconv.Unquote(match[1]); err == nil {
+			return value
+		}
+		return match[1]
+	}
+	return ""
+}
+
+func (h *PipelineHealth) observeMSSQLCDC(line string) bool {
+	message := strings.Contains(line, "mssql cdc")
+	if !message && !(h.SourceCDC && (strings.Contains(line, workerLaunchMarker) || strings.Contains(line, "mssql applier stopped"))) {
+		return false
+	}
+	switch logMessageName(line) {
+	case "mssql cdc waiting for LSN":
+		if !h.SourceCDC {
+			*h = PipelineHealth{SourceCDC: true, Status: "waiting", Checkpoint: h.Checkpoint}
+			h.Since = utcLogTime(line)
+		}
+		h.CaptureInstance = logFields(line)["captureInstance"]
+	case "mssql cdc capture job error":
+		if !h.SourceCDC {
+			*h = PipelineHealth{SourceCDC: true, Checkpoint: h.Checkpoint}
+		}
+		h.Status, h.LastError = "blocked", pipelineLogError(line)
+		h.LastFailureAt = utcLogTime(line)
+		if h.Since == "" {
+			h.Since = h.LastFailureAt
+		}
+	case "mssql cdc capture job recovered":
+		if h.SourceCDC && h.Status == "blocked" {
+			*h = PipelineHealth{Status: "healthy", Checkpoint: h.Checkpoint}
+		}
+	case "mssql cdc LSN ready", "task worker launch", "mssql applier stopped":
+		if h.SourceCDC {
+			*h = PipelineHealth{Status: "healthy", Checkpoint: h.Checkpoint}
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func logMessageName(line string) string {
+	if match := ticdcLogMessage.FindStringSubmatch(line); len(match) == 2 {
+		return match[1]
+	}
+	return ""
+}
+
+func utcLogTime(line string) string {
+	if at := logRecordedTime(line); !at.IsZero() {
+		return at.UTC().Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 // observeWatermarks clears a failure incident of an idle source: the applier
@@ -158,7 +219,7 @@ func (c *Controller) pipelineAffected(task Task) bool {
 }
 
 func (h PipelineHealth) at(now time.Time) PipelineHealth {
-	if since, err := time.Parse(time.RFC3339Nano, h.Since); err == nil && h.affected() {
+	if since, err := time.Parse(time.RFC3339Nano, h.Since); err == nil && (h.affected() || h.Status == "waiting") {
 		h.DurationSeconds = nonNegative(now.Sub(since).Seconds())
 	}
 	return h

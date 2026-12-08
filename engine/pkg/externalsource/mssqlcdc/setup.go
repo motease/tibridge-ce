@@ -133,7 +133,7 @@ func EnsureCaptureNamed(ctx context.Context, db *sql.DB, tables []*Table, create
 		return false, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("retiring CDC needs an applier name")
 	}
 	for _, t := range tables {
-		instances, err := captureInstances(ctx, db, t.ObjectID)
+		instances, err := readCaptureInstances(ctx, db, t.ObjectID, true)
 		if err != nil {
 			return created, err
 		}
@@ -178,7 +178,7 @@ func EnsureCaptureNamed(ctx context.Context, db *sql.DB, tables []*Table, create
 			}
 			log.Warn("mssql applier retired its old CDC capture instance to follow a schema change",
 				zap.Stringer("table", t), zap.String("captureInstance", old))
-			instances, err = captureInstances(ctx, db, t.ObjectID)
+			instances, err = readCaptureInstances(ctx, db, t.ObjectID, true)
 			if err != nil {
 				return created, err
 			}
@@ -215,7 +215,7 @@ func EnsureCaptureNamed(ctx context.Context, db *sql.DB, tables []*Table, create
 				fmt.Sprintf("cannot enable Change Data Capture on %s, which needs db_owner", t))
 		}
 		created = true
-		instances, err = captureInstances(ctx, db, t.ObjectID)
+		instances, err = readCaptureInstances(ctx, db, t.ObjectID, true)
 		if err != nil {
 			return created, err
 		}
@@ -238,7 +238,7 @@ func oldestOwnedCaptureInstance(applier string, objectID int64, instances []capt
 	var oldest *captureInstance
 	for i := range instances {
 		in := &instances[i]
-		if in.name != first && in.name != second {
+		if in.startLSN.IsZero() || (in.name != first && in.name != second) {
 			continue
 		}
 		if oldest == nil || in.startLSN.Compare(oldest.startLSN) < 0 {
@@ -270,6 +270,12 @@ type captureInstance struct {
 }
 
 func captureInstances(ctx context.Context, db *sql.DB, objectID int64) ([]captureInstance, error) {
+	return readCaptureInstances(ctx, db, objectID, false)
+}
+
+// Startup binds instances before the Agent has necessarily published their
+// minimum LSN. A zero position is pending and cannot be used for a switch.
+func readCaptureInstances(ctx context.Context, db *sql.DB, objectID int64, allowPending bool) ([]captureInstance, error) {
 	rows, err := db.QueryContext(ctx, `SELECT ct.capture_instance, ct.start_lsn, cc.column_name
  FROM cdc.change_tables ct JOIN cdc.captured_columns cc ON cc.object_id = ct.object_id
  WHERE ct.source_object_id = @p1 ORDER BY ct.capture_instance`, objectID)
@@ -285,9 +291,12 @@ func captureInstances(ctx context.Context, db *sql.DB, objectID int64) ([]captur
 			return nil, err
 		}
 		if len(instances) == 0 || instances[len(instances)-1].name != name {
-			start, err := LSNFromBytes(lsn)
-			if err != nil {
-				return nil, err
+			var start LSN
+			if len(lsn) != 0 || !allowPending {
+				start, err = LSNFromBytes(lsn)
+				if err != nil {
+					return nil, err
+				}
 			}
 			instances = append(instances, captureInstance{name: name, startLSN: start, columns: map[string]bool{}})
 		}
@@ -338,25 +347,18 @@ func MaxLSN(ctx context.Context, db *sql.DB) (LSN, error) {
 
 // WaitMaxLSN waits until the capture job has harvested anything, which
 // proves the SQL Server Agent runs it.
-func WaitMaxLSN(ctx context.Context, db *sql.DB, timeout time.Duration) (LSN, error) {
-	deadline := time.Now().Add(timeout)
-	warned := false
+func WaitMaxLSN(ctx context.Context, db *sql.DB) (LSN, error) {
+	var readiness captureReadiness
 	for {
 		lsn, err := MaxLSN(ctx, db)
-		if err != nil || !lsn.IsZero() {
-			return lsn, ClassifyError(err)
+		if err != nil {
+			return LSN{}, ClassifyError(err)
 		}
-		if !warned {
-			log.Warn("mssql applier waits for the CDC capture job to harvest the log for the first time; " +
-				"the SQL Server Agent service must be running")
-			warned = true
+		if !lsn.IsZero() {
+			readiness.ready()
+			return lsn, nil
 		}
-		if time.Now().After(deadline) {
-			return LSN{}, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf(
-				"the CDC capture job harvested nothing within %s: start the SQL Server Agent service on Windows, "+
-					"or set MSSQL_AGENT_ENABLED=true and restart the server on Linux; if Agent is running, "+
-					"inspect the capture job with EXEC sys.sp_cdc_help_jobs and msdb.dbo.cdc_jobs", timeout))
-		}
+		readiness.wait(ctx, db, "")
 		select {
 		case <-ctx.Done():
 			return LSN{}, context.Cause(ctx)
@@ -403,21 +405,21 @@ func SnapshotStart(ctx context.Context, db *sql.DB, tables []*Table, enabledBefo
 	// The position covers the harvested log and the start of every capture
 	// instance: instance validity begins there, and everything committed
 	// before the later reads of the copy is visible to them.
-	lsn, err := WaitMaxLSN(ctx, db, wait)
+	lsn, err := WaitMaxLSN(ctx, db)
 	if err != nil {
 		return LSN{}, err
 	}
+	var readiness captureReadiness
 	for _, t := range tables {
-		instances, err := captureInstances(ctx, db, t.ObjectID)
+		start, err := readiness.minimum(ctx, db, t)
 		if err != nil {
 			return LSN{}, err
 		}
-		for _, in := range instances {
-			if in.name == t.CaptureInstance && lsn.Compare(in.startLSN) < 0 {
-				lsn = in.startLSN
-			}
+		if lsn.Compare(start) < 0 {
+			lsn = start
 		}
 	}
+	readiness.ready()
 	return lsn, nil
 }
 
@@ -426,34 +428,9 @@ func SnapshotStart(ctx context.Context, db *sql.DB, tables []*Table, enabledBefo
 // was created after it.
 func checkValidity(ctx context.Context, db *sql.DB, tables []*Table, from LSN) (err error) {
 	defer func() { err = ClassifyError(err) }()
+	var readiness captureReadiness
 	for _, t := range tables {
-		var b []byte
-		deadline := time.Now().Add(30 * time.Second)
-		for {
-			var exists bool
-			if err := db.QueryRowContext(ctx, `SELECT sys.fn_cdc_get_min_lsn(@p1),
- CAST(CASE WHEN EXISTS (SELECT 1 FROM cdc.change_tables WHERE capture_instance = @p1) THEN 1 ELSE 0 END AS bit)`,
-				t.CaptureInstance).Scan(&b, &exists); err != nil {
-				return err
-			}
-			if len(b) != 0 {
-				break
-			}
-			if !exists {
-				return errSchema(fmt.Sprintf("capture instance %s of table %s has no minimum LSN; "+
-					"it may have been dropped. Delete the checkpoint to take a new snapshot", t.CaptureInstance, t))
-			}
-			if time.Now().After(deadline) {
-				return errors.ErrExternalSourceCapture.GenWithStackByArgs(fmt.Sprintf(
-					"capture instance %s of table %s did not publish its minimum LSN within 30s", t.CaptureInstance, t))
-			}
-			select {
-			case <-ctx.Done():
-				return context.Cause(ctx)
-			case <-time.After(200 * time.Millisecond):
-			}
-		}
-		minLSN, err := LSNFromBytes(b)
+		minLSN, err := readiness.minimum(ctx, db, t)
 		if err != nil {
 			return err
 		}
@@ -464,6 +441,7 @@ func checkValidity(ctx context.Context, db *sql.DB, tables []*Table, from LSN) (
 				"sync an added table with its own applier", t, minLSN, from))
 		}
 	}
+	readiness.ready()
 	return nil
 }
 

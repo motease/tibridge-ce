@@ -57,11 +57,13 @@ func stream(ctx context.Context, cfg *Config, from LSN, seq uint64, f *flow) err
 	lastChecked, lastBeat := time.Now(), time.Now()
 	wait := cfg.PollInterval
 	var pendingDDL LSN // the last DDL checkPendingDDL checked
+	var job captureJobWatch
 	for {
 		to, err := MaxLSN(ctx, cfg.DB)
 		if err != nil {
 			return err
 		}
+		job.poll(ctx, cfg.DB)
 		if to.Compare(from) > 0 {
 			wait = min(quickPoll, cfg.PollInterval)
 		} else {

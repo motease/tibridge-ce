@@ -154,6 +154,11 @@ func analyzeTiCDCLogs(task Task, logs map[string]string) LogAnalysis {
 		for _, line := range strings.Split(logs[kind], "\n") {
 			severity, code, advice, message := "", "", "", ""
 			view, reason := "", ""
+			if logMessageName(line) == "mssql cdc capture job error" {
+				severity, code = "error", "mssql_cdc_job_error"
+				message = pipelineLogError(line)
+				advice = "检查源端 SQL Server Agent 的 CDC 捕获作业历史。源端恢复后，同步会继续使用已有检查点。"
+			}
 			if strings.Contains(line, "[WARN]") && strings.Contains(line, "replaced soft deleted conflicting rows") {
 				severity, code = "warning", "soft_delete_unique_replaced"
 				view = logField(line, "table")

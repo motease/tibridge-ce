@@ -71,7 +71,7 @@ func (o *MSSQLOptions) registerFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.TLSCA, "mssql-tls-ca", "", "PEM file of the CA that verifies the server certificate; implies --mssql-tls=verify")
 	fs.DurationVar(&o.PollInterval, "mssql-poll-interval", time.Second, "how often to ask for newly harvested changes")
 	fs.DurationVar(&o.SnapshotWait, "mssql-snapshot-wait", time.Minute,
-		"how long a new snapshot waits for the capture job's first harvest and for transactions older than the capture instances")
+		"how long a new snapshot waits for transactions older than the capture instances")
 	fs.StringVar(&o.StartLSN, "mssql-start-lsn", "",
 		"with --snapshot=none and no checkpoint: LSN (20 hex digits) to stream from; the newest harvested LSN by default")
 	fs.IntVar(&o.SnapshotChunkRows, "mssql-snapshot-chunk-rows", 1000, "rows the snapshot reads and applies at once")

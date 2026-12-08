@@ -154,3 +154,12 @@ test('canvas reports cumulative table writes, preserves measured zero and omits 
   assert.equal(workflowTableWrites({ table: { phase: 'writing', written_change_rows: 1 }, view }), undefined);
   assert.equal(workflowTableWrites({ view }), undefined);
 });
+
+test('SQL Server CDC readiness remains visible while the process is alive', () => {
+  const waiting = { source_cdc: true, status: 'waiting', capture_instance: 'capture_test', retry_count: 0, duration_seconds: 35 };
+  const sample = { state: 'starting', pipeline_health: { table: waiting } };
+  assert.equal(activePipelineIncident(sample), waiting);
+  assert.equal(pipelineStatusLabel(sample), '等待源端 CDC 就绪');
+  assert.equal(pipelineStatusLabel({ ...sample, pipeline_health: { table: { ...waiting, status: 'blocked', last_error: 'error 217' } } }), '源端 CDC 作业报错');
+  assert.equal(pipelineStatusLabel({ ...sample, state: 'stopped' }), undefined);
+});

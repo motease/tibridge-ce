@@ -298,10 +298,23 @@ func capturedBy(t *Table, in *captureInstance) ([]int, bool) {
 // one now. With RetireOwned, instances named for this applier that a newer one
 // replaced before p are disabled.
 func resumeSwitches(ctx context.Context, cfg *Config, p LSN, switching bool) error {
+	var readiness captureReadiness
 	for _, t := range cfg.Tables {
-		instances, err := captureInstances(ctx, cfg.DB, t.ObjectID)
+		instances, err := readCaptureInstances(ctx, cfg.DB, t.ObjectID, true)
 		if err != nil {
 			return err
+		}
+		for i := range instances {
+			in := &instances[i]
+			if !in.startLSN.IsZero() {
+				continue
+			}
+			pending := *t
+			pending.CaptureInstance = in.name
+			in.startLSN, err = readiness.minimum(ctx, cfg.DB, &pending)
+			if err != nil {
+				return err
+			}
 		}
 		if switching {
 			if moved, err := resumeSwitchAt(t, instances, p); err != nil || moved {
@@ -388,6 +401,7 @@ func resumeSwitches(ctx context.Context, cfg *Config, p LSN, switching bool) err
 			return err
 		}
 	}
+	readiness.ready()
 	return nil
 }
 

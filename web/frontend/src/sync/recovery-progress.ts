@@ -8,7 +8,7 @@ export interface RecoveryTask {
 }
 export interface RecoveryTelemetry {
   processes?: Record<string, { up: boolean }>;
-  pipeline_health?: Record<string, { status: string; since?: string; last_error?: string; retry_count: number }>;
+  pipeline_health?: Record<string, { status: string; since?: string; last_error?: string; retry_count: number; source_cdc?: boolean; capture_instance?: string }>;
   phases?: Record<string, { phase: string; table?: string; snapshot_complete?: boolean; rows_read?: number; total_rows?: number; estimated_rows?: number; rows_per_second?: number; recorded_at?: string }>;
   collected_at?: string;
 }
@@ -55,6 +55,12 @@ export function recoveryProgress(task: RecoveryTask, telemetry?: RecoveryTelemet
     return { ...base, active, title: active ? '正在准备重新全量' : '重新全量准备中断', detail: active ? p?.detail || '正在准备目标表和新的全量基线' : task.error || '准备未完成，请重新发起重新全量同步', next: active ? '清理旧断点 → 启动预检 → 全量复制 → 持续采集' : '处理失败原因后，继续重新全量；不能直接使用旧断点', since: p?.started_at, updated: p?.updated_at, progress: active && p?.stage === 'targets' && p.total > 0 ? Math.min(100, p.completed / p.total * 100) : undefined };
   }
   if (['paused', 'stopped', 'completed', 'stopping', 'pausing'].includes(task.state)) return null;
+  if (['starting', 'running'].includes(task.state)) {
+    const sources = Object.values(telemetry?.pipeline_health || {}).filter(p => p.source_cdc);
+    const cdc = sources.find(p => p.status === 'blocked') || sources.find(p => p.status === 'waiting');
+    if (cdc?.status === 'blocked') return { ...base, active: false, title: '源端 CDC 作业报错', detail: cdc.last_error || '查看 SQL Server Agent 作业历史', next: '源端恢复后从现有检查点继续', since: cdc.since };
+    if (cdc) return { ...base, title: '等待源端 CDC 就绪', detail: cdc.capture_instance ? '捕获实例 ' + cdc.capture_instance + ' 尚未发布起始 LSN' : '捕获作业尚未发布可读的 LSN', next: '位点就绪后自动继续同步', since: cdc.since };
+  }
   if (task.state === 'starting') {
     const checks = preflight?.status === 'running' ? preflight.checks : [];
     return { ...base, title: preflight?.status === 'running' ? '正在执行启动预检' : '正在启动采集进程', detail: checks.length ? `已完成 ${checks.length} 项检查；最近：${checks[checks.length - 1].name}` : '正在检查源库、目标库和任务配置', next: '预检通过后加载断点并继续采集', updated: preflight?.checked_at || base.updated };

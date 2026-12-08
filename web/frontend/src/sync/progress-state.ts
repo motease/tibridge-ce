@@ -20,7 +20,9 @@ export interface ProgressActivity {
 }
 
 export interface PipelineHealth {
-  status: 'healthy' | 'recovering' | 'blocked';
+  status: 'healthy' | 'recovering' | 'blocked' | 'waiting';
+  source_cdc?: boolean;
+  capture_instance?: string;
   since?: string;
   last_failure_at?: string;
   last_error?: string;
@@ -114,13 +116,16 @@ export function reportedSyncRate(item: {
 
 export function activePipelineIncident(item?: { state: string; pipeline_health?: Record<string, PipelineHealth> }): PipelineHealth | undefined {
   if (!item || !['running', 'starting'].includes(item.state)) return undefined;
-  const incidents = Object.values(item.pipeline_health || {}).filter(health => health.status === 'blocked' || health.status === 'recovering');
-  return incidents.find(health => health.status === 'blocked') || incidents[0];
+  const incidents = Object.values(item.pipeline_health || {}).filter(health => health.status === 'blocked' || health.status === 'recovering' || health.status === 'waiting');
+  return incidents.find(health => health.status === 'blocked') || incidents.find(health => health.status === 'recovering') || incidents[0];
 }
 
 export function pipelineStatusLabel(item?: { state: string; pipeline_health?: Record<string, PipelineHealth> }): string | undefined {
   const incident = activePipelineIncident(item);
-  return incident ? incident.status === 'blocked' ? '采集受阻' : '恢复中' : undefined;
+  if (!incident) return undefined;
+  if (incident.status === 'waiting') return '等待源端 CDC 就绪';
+  if (incident.status === 'blocked') return incident.source_cdc ? '源端 CDC 作业报错' : '采集受阻';
+  return '恢复中';
 }
 
 // Historical report labels must not assert that the activity is still running.

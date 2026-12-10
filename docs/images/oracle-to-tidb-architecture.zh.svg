@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="530" viewBox="0 0 1120 530" role="img" aria-labelledby="title desc">
+  <title id="title">Oracle 到 TiDB：全量复制与增量接续</title>
+  <desc id="desc">Web 下发任务。Engine 用 Flashback 读取固定 SCN 的订单表，再通过 LogMiner 接续已提交的事务。两条路径写入同一张 TiDB 表。任务状态与事务缓冲在部署主机上，已确认的写入位点保存在 TiDB。</desc>
+  <defs>
+    <marker id="teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1L9 5L1 9Z" fill="#007971"/></marker>
+    <marker id="blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1L9 5L1 9Z" fill="#4262b4"/></marker>
+    <marker id="slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1L9 5L1 9Z" fill="#688091"/></marker>
+    <style>
+      text { font-family: "Segoe UI","Microsoft YaHei","Noto Sans CJK SC","PingFang SC",sans-serif; fill: #172e3e }
+      .heading { font-size: 34px; font-weight: 700 }
+      .system { font-size: 26px; font-weight: 700 }
+      .name { font-size: 20px; font-weight: 650 }
+      .note { font-size: 16px; fill: #465d6b }
+      .mono { font-family: Consolas,"Liberation Mono",monospace; font-size: 18px }
+      .data { fill: none; stroke-width: 3 }
+      .control { fill: none; stroke: #688091; stroke-width: 1.8; stroke-dasharray: 5 4 }
+    </style>
+  </defs>
+  <rect width="1120" height="530" rx="16" fill="#fff"/>
+  <text x="32" y="49" class="heading">全量复制与增量接续</text>
+  <g transform="translate(858,38)" class="note">
+    <path d="M0 0h28" stroke="#007971" stroke-width="3"/>
+    <text x="37" y="5" class="note">数据流</text>
+    <path d="M110 0h28" class="control"/>
+    <text x="148" y="5" class="note">任务与状态</text>
+  </g>
+
+  <!-- The three column boundaries identify where each component runs. -->
+  <rect x="28" y="76" width="254" height="425" rx="14" fill="#f7fafb" stroke="#d9e2e6"/>
+  <rect x="320" y="76" width="456" height="425" rx="14" fill="#f5f9fa" stroke="#cfdde0"/>
+  <rect x="814" y="76" width="278" height="425" rx="14" fill="#f7fafb" stroke="#d9e2e6"/>
+  <text x="49" y="117" class="system">Oracle</text>
+  <text x="49" y="146" class="note">源库 · FREEPDB1</text>
+  <text x="343" y="117" class="system">TiBridge CE</text>
+  <text x="835" y="117" class="system">TiDB</text>
+  <text x="835" y="146" class="note">目标库 · sales_mig</text>
+
+  <!-- Control plane and execution boundary -->
+  <rect x="344" y="137" width="408" height="49" rx="7" fill="#fff" stroke="#c9d8dc"/>
+  <text x="360" y="168" class="name">Web 管理端</text>
+  <text x="494" y="167" class="note">配置表映射，启动或恢复任务</text>
+  <path d="M548 186v19" class="control" marker-end="url(#slate)"/>
+  <rect x="344" y="207" width="408" height="192" rx="10" fill="#fff" stroke="#a9bec5"/>
+  <text x="363" y="237" class="name">Engine</text>
+
+  <!-- Snapshot and committed redo are applied to the same target. -->
+  <rect x="48" y="258" width="211" height="57" rx="7" fill="#fff" stroke="#d0dedf"/>
+  <text x="61" y="282" class="name">业务表</text>
+  <text x="61" y="304" class="mono">TBC1201E7A4.ORDERS</text>
+  <rect x="48" y="334" width="211" height="57" rx="7" fill="#fff" stroke="#d0dedf"/>
+  <text x="61" y="368" class="name">在线及归档 redo</text>
+
+  <rect x="362" y="258" width="372" height="57" rx="7" fill="#e4f5f1"/>
+  <text x="376" y="282" class="name" style="fill:#005c56">全量复制 · Flashback</text>
+  <text x="376" y="305" class="note">按同一个 SCN 读取所选表</text>
+  <rect x="362" y="334" width="372" height="57" rx="7" fill="#ecf0fc"/>
+  <text x="376" y="358" class="name" style="fill:#304b96">增量接续 · LogMiner</text>
+  <text x="376" y="381" class="note">从快照切点接续，按事务应用增删改</text>
+
+  <rect x="834" y="258" width="237" height="133" rx="9" fill="#fff" stroke="#b8cdd1"/>
+  <g transform="translate(851,275)" fill="none" stroke="#59757e" stroke-width="2">
+    <rect width="23" height="20" rx="2"/><path d="M0 6h23M0 13h23M8 6v14"/>
+  </g>
+  <text x="850" y="328" class="name">目标业务表</text>
+  <text x="850" y="356" class="mono">sales_mig.orders</text>
+  <path d="M259 287h98" class="data" stroke="#007971" marker-end="url(#teal)"/>
+  <path d="M734 287h95" class="data" stroke="#007971" marker-end="url(#teal)"/>
+  <path d="M259 363h98" class="data" stroke="#4262b4" marker-end="url(#blue)"/>
+  <path d="M734 363h95" class="data" stroke="#4262b4" marker-end="url(#blue)"/>
+
+  <!-- Recovery data stays in two different stores. -->
+  <path d="M548 399v31" class="control" marker-end="url(#slate)"/>
+  <path d="M702 399v16h250v15" class="control" marker-end="url(#slate)"/>
+  <rect x="344" y="433" width="408" height="52" rx="7" fill="#e9eff1"/>
+  <text x="359" y="465" class="name">本地任务目录</text>
+  <text x="505" y="464" class="note">任务状态、事务缓冲</text>
+  <rect x="834" y="433" width="237" height="52" rx="7" fill="#e9eff1"/>
+  <text x="848" y="455" class="name">任务检查点</text>
+  <text x="848" y="476" class="note">记录已确认写入的位点</text>
+</svg>

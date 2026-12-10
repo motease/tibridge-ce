@@ -409,6 +409,7 @@ type ExternalWriteOptions struct {
 
 type DMLEvent struct {
 	ExternalWrite *ExternalWriteOptions `json:"-"`
+	CommitCounter *CommitCounter        `json:"-"`
 	// Version is the version of the DMLEvent struct.
 	Version         int                 `json:"version"`
 	DispatcherID    common.DispatcherID `json:"dispatcher_id"`
@@ -471,6 +472,12 @@ type DMLEvent struct {
 	// and TiCDC set the integrity check level to the correctness.
 	Checksum       []*integrity.Checksum `json:"-"`
 	checksumOffset int                   `json:"-"`
+}
+
+// CommitCounter tags external-source rows for counting in the target DML transaction.
+type CommitCounter struct {
+	Schema, Applier string
+	Snapshot        bool
 }
 
 // NewDMLEvent creates a new DMLEvent with the given parameters

@@ -73,3 +73,16 @@ test('a View row measures the lag of its own commit time', () => {
   // a source clock ahead of the browser is not negative
   assert.equal(behindSeconds('2026-10-14 12:00:05', now), 0);
 });
+
+test('an estimated SCN timestamp has its own age and preserves actual commit time precedence', () => {
+  const positionTime = new Date(now - 42000).toISOString();
+  const checkpoint = { kind: 'table', position_file: 'scn', position_offset: 65435177, source_position_time: positionTime, updated_at: new Date(now - 5000).toISOString() };
+  const estimated = taskScnPoints('t1', [checkpoint], now).slowest;
+  assert.equal(estimated.commitTime, undefined);
+  assert.equal(estimated.behindSeconds, undefined);
+  assert.equal(estimated.positionTime, positionTime);
+  assert.equal(estimated.positionAgeSeconds, 42);
+  const committed = taskScnPoints('t1', [{ ...checkpoint, source_commit_time: new Date(now - 6000).toISOString() }], now).slowest;
+  assert.equal(committed.positionTime, undefined);
+  assert.equal(committed.behindSeconds, 6);
+});

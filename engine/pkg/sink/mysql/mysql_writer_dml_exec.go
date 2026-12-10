@@ -28,13 +28,14 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/retry"
+	"github.com/pingcap/ticdc/pkg/sink/writecounter"
 	"github.com/pingcap/ticdc/pkg/util"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"go.uber.org/zap"
 )
 
 // execDMLWithMaxRetries executes prepared DMLs with retry/backoff handling.
-func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Context, *sql.Tx) error) error {
+func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Context, *sql.Tx) error, counters []writecounter.Statement) error {
 	if len(dmls.sqls) != len(dmls.values) || len(dmls.sqls) != len(dmls.rowTypes) {
 		return errors.ErrUnexpected.FastGen(
 			"unexpected number of sqls and values or rowTypes, sqls is %s, values is %s, row types is %s",
@@ -82,6 +83,15 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Co
 					if err != nil {
 						return err
 					}
+					for _, counter := range counters {
+						ctx, cancel := context.WithTimeout(w.ctx, writeTimeout)
+						_, err := tx.ExecContext(ctx, counter.SQL, counter.Args...)
+						cancel()
+						if err != nil {
+							_ = tx.Rollback()
+							return err
+						}
+					}
 
 					if err = tx.Commit(); err != nil {
 						return err
@@ -98,7 +108,7 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Co
 				}
 
 				// use multi stmt way to execute the dmls
-				if err := w.multiStmtExecute(conn, dmls, writeTimeout); err != nil {
+				if err := w.multiStmtExecute(conn, dmls, writeTimeout, counters); err != nil {
 					log.Warn("multiStmtExecute failed, fallback to sequence way",
 						zap.Error(err),
 						zap.Any("sql", dmls.LogWithoutValues()),
@@ -215,12 +225,17 @@ func (w *Writer) sequenceExecute(
 func (w *Writer) multiStmtExecute(
 	conn *sql.Conn,
 	dmls *preparedDMLs, writeTimeout time.Duration,
+	counters []writecounter.Statement,
 ) error {
 	var multiStmtArgs []any
 	for _, value := range dmls.values {
 		multiStmtArgs = append(multiStmtArgs, value...)
 	}
 	multiStmtSQL := strings.Join(dmls.sqls, ";")
+	for _, counter := range counters {
+		multiStmtSQL += ";" + counter.SQL
+		multiStmtArgs = append(multiStmtArgs, counter.Args...)
+	}
 	// we use BEGIN and COMMIT to ensure the transaction is atomic.
 	multiStmtSQLWithTxn := "BEGIN;" + multiStmtSQL + ";COMMIT;"
 

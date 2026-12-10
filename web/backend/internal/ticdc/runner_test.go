@@ -696,6 +696,30 @@ func TestOracleCommandsUseLogMinerAndPDBService(t *testing.T) {
 	}
 }
 
+func TestCommittedWriteCounterArgsUseFirstStartOnlyForNewTask(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a shell fixture")
+	}
+	binary := filepath.Join(t.TempDir(), "cdc")
+	const help = "#!/bin/sh\nprintf '%s\\n' '  -committed-write-counters-file string' '  -committed-write-counters-since string'\n"
+	if err := os.WriteFile(binary, []byte(help), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s := newTestStore(t)
+	r := newRunner(s, binary)
+	task := newTestTask("committed_start")
+	task.FirstStartedAt = "2026-12-09T08:39:15Z"
+	args := r.committedWriteCounterArgs(task, "table", task.Engine, "sync")
+	if len(args) != 4 || args[1] != s.path(task.ID, "table-committed-write-counters.json") ||
+		args[2] != "--committed-write-counters-since" || args[3] != task.FirstStartedAt {
+		t.Fatalf("first launch did not carry its timestamp: %v", args)
+	}
+	task.LastStartedAt = task.FirstStartedAt
+	if args := r.committedWriteCounterArgs(task, "table", task.Engine, "sync"); len(args) != 2 {
+		t.Fatalf("resume should reuse the durable timestamp: %v", args)
+	}
+}
+
 func TestValidatePerformanceConfig(t *testing.T) {
 	task := newTestTask("performance_validation")
 	normalizePerformanceConfig(&task)

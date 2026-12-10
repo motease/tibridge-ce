@@ -62,6 +62,8 @@ func TestOracleTableSourceHelp(t *testing.T) {
 	var out, diagnostics bytes.Buffer
 	require.Zero(t, run(t.Context(), []string{"oracle", "sync", "--help"}, &out, &diagnostics))
 	require.Contains(t, diagnostics.String(), "Oracle capture source (required: logminer)")
+	require.Contains(t, diagnostics.String(), "-committed-write-counters-file")
+	require.Contains(t, diagnostics.String(), "-committed-write-counters-since")
 	require.NotContains(t, diagnostics.String(), "shared-logminer")
 	require.NotContains(t, diagnostics.String(), `default "ogg"`)
 	require.NotContains(t, diagnostics.String(), "datafile")
@@ -74,6 +76,8 @@ func TestTableSnapshotCommands(t *testing.T) {
 		require.Contains(t, diagnostics.String(), "-create-target-tables")
 		require.Contains(t, diagnostics.String(), "-validate-target-tables-only")
 		require.Contains(t, diagnostics.String(), "-txn-split-rows")
+		require.Contains(t, diagnostics.String(), "-committed-write-counters-file")
+		require.Contains(t, diagnostics.String(), "-committed-write-counters-since")
 		if driver == "postgres" {
 			require.Contains(t, diagnostics.String(), "-pg-snapshot-workers")
 		}

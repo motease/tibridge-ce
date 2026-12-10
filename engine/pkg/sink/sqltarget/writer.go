@@ -27,6 +27,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/metrics"
+	"github.com/pingcap/ticdc/pkg/sink/writecounter"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"go.uber.org/zap"
 )
@@ -117,6 +118,9 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, replace bool) error {
 	stmts, rows, size, err := w.prepare(events, replace)
 	if err != nil || len(stmts) == 0 {
 		return err
+	}
+	for _, counter := range writecounter.Statements(events, false, 0) {
+		stmts = append(stmts, statement{sql: counter.SQL, args: counter.Args})
 	}
 	return w.stats.RecordBatchExecution(func() (int, int64, error) {
 		return rows, size, w.execWithRetry(stmts)

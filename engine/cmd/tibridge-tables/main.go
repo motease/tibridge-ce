@@ -34,7 +34,7 @@ const usage = "TiBridge CE tables: cdc-source {oracle|postgres|mysql|mssql} {syn
 const tableFlags = `
 mapping tables create-target-tables prepare-target-tables-only validate-target-tables-only applier-name source-id
 snapshot snapshot-concurrency snapshot-batch-pause snapshot-object-pause
-checkpoint-schema checkpoint-interval progress-interval error-stuck-duration max-inflight-bytes
+checkpoint-schema checkpoint-interval progress-interval committed-write-counters-file committed-write-counters-since error-stuck-duration max-inflight-bytes
 txn-split-rows txn-split-bytes max-row-bytes max-inflight-txns
 object-failure-policy object-state-file object-retry-file pprof-addr
 schema-recovery schema-recovery-target schema-recovery-fallback
@@ -96,7 +96,7 @@ func run(ctx context.Context, args []string, out, diagnostics io.Writer) int {
 	case "snapshot":
 		register = syncCmd.RegisterWatermarkFlags
 		flags = `mapping create-target-tables prepare-target-tables-only validate-target-tables-only
-applier-name source-id checkpoint-schema progress-interval error-stuck-duration snapshot-concurrency
+applier-name source-id checkpoint-schema progress-interval committed-write-counters-file committed-write-counters-since error-stuck-duration snapshot-concurrency
 snapshot-batch-pause snapshot-object-pause max-inflight-bytes txn-split-rows pprof-addr log-file time-zone sink-uri
 require-ignore-target-columns runtime-policy-file runtime-policy-status-file
 wm-address wm-user wm-password-file wm-database wm-read-timeout wm-tls wm-tls-ca wm-pg-sslmode`

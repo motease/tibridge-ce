@@ -3,7 +3,7 @@
 import { computed, ref, watch } from 'vue';
 import { recoveryProgress, structureOperations, type RecoveryTask, type RecoveryTelemetry, type RecoveryPreflight, type StageProgress } from '../sync/recovery-progress';
 import { publicMessage } from '../sync/usability';
-const props = defineProps<{ task: RecoveryTask; stages?: StageProgress; phases?: RecoveryTelemetry['phases']; telemetry?: RecoveryTelemetry; preflight?: RecoveryPreflight | null }>();
+const props = defineProps<{ task: RecoveryTask; stages?: StageProgress; phases?: RecoveryTelemetry['phases']; telemetry?: RecoveryTelemetry; preflight?: RecoveryPreflight | null; snapshotReadRows?: number }>();
 const now = ref(Date.now());
 watch(() => [props.task.state, props.task.auto_resume, props.task.next_restart_at] as const, ([state, resume, next], _, onCleanup) => {
   now.value = Date.now();
@@ -36,7 +36,7 @@ const elapsed = computed(() => {
 });
 const count = new Intl.NumberFormat('zh-CN');
 function rows(value?: number | null) {
-  return value == null ? '等待计数' : count.format(value) + ' 行';
+  return props.stages?.write_counters_partial ? '历史计数不完整' : value == null ? '待采样' : count.format(value) + ' 行';
 }
 function localTime(value?: string) { return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '等待更新'; }
 </script>
@@ -52,7 +52,8 @@ function localTime(value?: string) { return value ? new Date(value).toLocaleStri
         </span>
       </template>
       <template v-else>
-        <span>累计写入 {{ rows(stages?.snapshot_written) }}</span>
+        <span v-if="snapshotReadRows !== undefined && !status?.snapshot">快照读取 {{ rows(snapshotReadRows) }}</span>
+        <span v-else>累计写入 {{ rows(stages?.snapshot_written) }}</span>
         <span v-if="status?.snapshot && (!stages || stages.copied < stages.objects)">{{ status.detail }}<template v-if="status.progress !== undefined"> · {{ status.progress.toFixed(1) }}%</template></span>
       </template>
     </article>

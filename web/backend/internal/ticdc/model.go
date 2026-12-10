@@ -159,6 +159,7 @@ type Task struct {
 	KeepAlive             bool               `json:"keep_alive"`
 	RestartCount          int                `json:"restart_count,omitempty"`
 	RestartStreak         int                `json:"restart_streak,omitempty"`
+	FirstStartedAt        string             `json:"first_started_at,omitempty"`
 	LastStartedAt         string             `json:"last_started_at,omitempty"`
 	LastRestartAt         string             `json:"last_restart_at,omitempty"`
 	LastExitReason        string             `json:"last_exit_reason,omitempty"`

@@ -50,6 +50,8 @@ type MetricHistoryPoint struct {
 	TargetRows               *int64   `json:"target_rows,omitempty"`
 	FullSyncedRows           *int64   `json:"full_synced_rows,omitempty"`
 	IncrementalSyncedRows    *int64   `json:"incremental_synced_rows,omitempty"`
+	WriteCountersPartial     bool     `json:"write_counters_partial,omitempty"`
+	WriteCountSince          string   `json:"write_count_since,omitempty"`
 	DifferenceRows           *int64   `json:"difference_rows,omitempty"`
 	SourceCPUPercent         *float64 `json:"source_cpu_percent,omitempty"`
 	SourceMemoryPercent      *float64 `json:"source_memory_percent,omitempty"`
@@ -213,15 +215,17 @@ func (c *Controller) collectMetricHistoryPoint(ctx context.Context, task Task, c
 			statistics, ok = current, true
 		}
 	}
+	statistics = c.refreshLogCounters(task, statistics)
+	point.FullSyncedRows = cloneInt64(statistics.FullSyncedRows)
+	point.IncrementalSyncedRows = cloneInt64(statistics.IncrementalSyncedRows)
+	point.WriteCountersPartial = statistics.WriteCountersPartial
+	point.WriteCountSince = statistics.WriteCountSince
 	if ok {
-		statistics = c.refreshLogCounters(task, statistics)
 		if point.LagSeconds == nil {
 			point.LagSeconds = cloneFloat64(statistics.LagSeconds)
 		}
 		point.SourceRows = cloneInt64(statistics.SourceRows)
 		point.TargetRows = cloneInt64(statistics.TargetRows)
-		point.FullSyncedRows = cloneInt64(statistics.FullSyncedRows)
-		point.IncrementalSyncedRows = cloneInt64(statistics.IncrementalSyncedRows)
 		point.DifferenceRows = cloneInt64(statistics.DifferenceRows)
 	}
 	return point, nil

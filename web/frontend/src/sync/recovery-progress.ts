@@ -32,6 +32,8 @@ export interface StageProgress {
   copied: number;
   snapshot_written: number | null;
   change_written: number | null;
+  write_counters_partial?: boolean;
+  write_count_since?: string;
 }
 
 export interface RecoveryDisplay { snapshot?: boolean; title: string; detail: string; next: string; active: boolean; progress?: number; estimate: string; since?: string; updated?: string }

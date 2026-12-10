@@ -6,7 +6,19 @@ import ts from 'typescript';
 
 const source = await readFile(new URL('../src/sync/snapshot-display.ts', import.meta.url), 'utf8');
 const javascript = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
-const { snapshotCompletionLabel } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { snapshotCompletionLabel, completedSnapshotReadTotal } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+test('a completed historical snapshot shows its logged reads when the precise write counter has no full writes', () => {
+  const stages = { objects: 2, copied: 2, snapshot_written: 0, write_count_since: '2026-12-09T08:39:15Z' };
+  const objects = [{ native_snapshot_rows: 0 }, { native_snapshot_rows: 2100116 }];
+  assert.equal(completedSnapshotReadTotal(objects, stages), 2100116);
+  assert.equal(completedSnapshotReadTotal(objects, { ...stages, copied: 1 }), undefined);
+  assert.equal(completedSnapshotReadTotal(objects, { ...stages, snapshot_written: 10 }), undefined);
+  assert.equal(completedSnapshotReadTotal(objects, { ...stages, results: { a: { state: 'copying' } } }), undefined);
+  assert.equal(completedSnapshotReadTotal(objects, { ...stages, write_count_since: undefined }), undefined);
+  assert.equal(completedSnapshotReadTotal(objects, { ...stages, objects: 3, copied: 3 }), undefined);
+  assert.equal(completedSnapshotReadTotal([{ native_snapshot_rows: 2100116 }, {}], stages), undefined);
+});
 
 test('completed full sync prefers the exact cumulative source count after recovery', () => {
   const item = { source_rows: 200000, native_snapshot_rows: 64279, counts_stale: false };

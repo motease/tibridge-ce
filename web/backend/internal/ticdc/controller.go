@@ -51,6 +51,8 @@ type Controller struct {
 	historyNow         func() time.Time
 	client             *http.Client
 	oracleMetrics      Endpoint
+	oraclePositionMu   sync.Mutex
+	oraclePositions    map[string]*oraclePositionTimes
 	resyncMu           sync.Mutex
 	resyncChallenges   map[string]resyncChallenge
 	resyncNow          func() time.Time
@@ -284,6 +286,7 @@ func (c *Controller) CloneTask(sourceID string, config CloneTaskConfig) (Task, e
 	clone.State, clone.Error, clone.Compare = "", "", ""
 	clone.PID, clone.PIDs, clone.ChaosProxies = 0, nil, nil
 	clone.CreatedAt, clone.LastStartedAt, clone.LastRestartAt, clone.LastExitReason, clone.NextRestartAt = "", "", "", "", ""
+	clone.FirstStartedAt = ""
 	clone.RestartCount, clone.RestartStreak = 0, 0
 	clone.CompareStartedAt, clone.CompareCurrentKind, clone.CompareCompletedKinds, clone.CompareTotalKinds = "", "", 0, 0
 	clone.LastComparedAt, clone.LastCompareTrigger, clone.NextCompareAt = "", "", ""
@@ -538,7 +541,7 @@ func (c *Controller) Progress(ctx context.Context, id string) (map[string]interf
 	}
 	var ck []Checkpoint
 	var ckErr error
-	ck, ckErr = monitoringCheckpoints(ctx, t, string(pw), c.store.path(t.ID, "tidb-native.json"))
+	ck, ckErr = c.readMonitoringCheckpoints(ctx, t, string(pw))
 	message := ""
 	if ckErr != nil {
 		message = c.redactTaskSecrets(id, ckErr.Error())

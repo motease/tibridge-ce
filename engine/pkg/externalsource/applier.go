@@ -45,8 +45,9 @@ type ApplierConfig struct {
 	// advancing progress. It owns mapping and validation and must return only
 	// after COMMIT (or after proving a matching prior COMMIT). Events are not
 	// submitted to the asynchronous, table-partitioned sink in this mode.
-	AtomicApply func(context.Context, *Txn) error
-	Name        string
+	AtomicApply   func(context.Context, *Txn) error
+	Name          string
+	CounterSchema string
 	// InitialSnapshot overrides checkpoint-based detection when source setup
 	// persists its starting position before constructing the applier.
 	InitialSnapshot *bool
@@ -328,6 +329,9 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 		ev.ReplicatingTs = math.MaxUint64
 		n := uint64(ev.Len())
 		snapshot := txn.Snapshot
+		if a.cfg.CounterSchema != "" {
+			ev.CommitCounter = &commonEvent.CommitCounter{Schema: a.cfg.CounterSchema, Applier: a.cfg.Name, Snapshot: snapshot}
+		}
 		ev.AddPostFlushFunc(func() {
 			if snapshot {
 				a.snapshotWritten.Add(n)

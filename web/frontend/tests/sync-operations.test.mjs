@@ -394,7 +394,7 @@ test('monitor load matches the selected endpoints and chart labels follow the ta
   const metrics = ref(null);
   const page = panel(['endpointHost', 'findDatabaseProbe', 'taskEndpointLoad', 'taskTargetEngine', 'taskTargetLabel',
     'sourceLoad', 'targetLoad', 'rowHistorySeries', 'resourceHistorySeries', 'ioHistorySeries'], {
-    hostMetrics, metricsTask, metrics, metricHistory: ref({ points: [{ source_rows: 4, target_rows: 4 }] }), engineLabel: engine => ({ oracle: 'Oracle', mysql: 'MySQL', tidb: 'TiDB' })[engine],
+    hostMetrics, metricsTask, metrics, statistics: ref(null), metricHistory: ref({ points: [{ source_rows: 4, target_rows: 4 }] }), engineLabel: engine => ({ oracle: 'Oracle', mysql: 'MySQL', tidb: 'TiDB' })[engine],
   });
   const value = expression => vm.runInContext(expression, page);
   assert.equal(value('sourceLoad.value.cpu'), '6%');
@@ -438,18 +438,27 @@ test('history charts show incremental activity across gaps in the cumulative cou
     { source_rows: 329, target_rows: 329, incremental_rows_per_second: 0.6 },
     { source_rows: 329, target_rows: 329, incremental_rows_per_second: 0 },
   ] });
+  const statistics = ref(null);
   const page = panel(['rowHistorySeries'], {
-    metricHistory, metricsTask: ref(undefined), taskTargetLabel: () => 'MySQL',
+    metricHistory, statistics, metricsTask: ref(undefined), taskTargetLabel: () => 'MySQL',
   });
   const series = () => JSON.parse(vm.runInContext('JSON.stringify(rowHistorySeries.value)', page));
   const rate = series().find(item => item.name === '增量写入速率');
   assert.deepEqual(rate.data, [null, 0.6, 0]);
   assert.equal(rate.axis, 1);
   assert.deepEqual(series().find(item => item.name === '源库行数').data, [329, 329, 329]);
-  assert.equal(series().some(item => item.name === '增量尝试写入'), false);
+  assert.equal(series().some(item => item.name === '增量累计写入'), false);
   metricHistory.value = { points: [{ incremental_synced_rows: 12 }] };
-  assert.deepEqual(series().find(item => item.name === '增量尝试写入').data, [12]);
+  assert.deepEqual(series().find(item => item.name === '增量累计写入').data, [12]);
   assert.equal(series().some(item => item.name === '增量写入速率'), false);
+  const since = '2026-12-09T08:00:00Z';
+  statistics.value = { write_count_since: since };
+  metricHistory.value = { points: [
+    { incremental_synced_rows: 12, write_counters_partial: true },
+    { incremental_synced_rows: 0, write_count_since: since },
+    { incremental_synced_rows: 7, write_count_since: since },
+  ] };
+  assert.deepEqual(series().find(item => item.name === '增量累计写入').data, [null, 0, 7]);
 });
 
 test('capture cards require capability evidence and only a confirmed loss resets the selected mode', async () => {

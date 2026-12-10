@@ -1,6 +1,6 @@
 // Copyright 2026 TenSafe, Inc.
-export interface ScnCheckpoint { applier_name?: string; kind: string; position_file: string; position_offset?: number | string; source_commit_time?: string; updated_at: string }
-export interface ScnPoint { applier: string; label: string; scn: string; commitTime?: string; behindSeconds?: number; updatedAt: string }
+export interface ScnCheckpoint { applier_name?: string; kind: string; position_file: string; position_offset?: number | string; source_commit_time?: string; source_position_time?: string; updated_at: string }
+export interface ScnPoint { applier: string; label: string; scn: string; commitTime?: string; behindSeconds?: number; positionTime?: string; positionAgeSeconds?: number; updatedAt: string }
 export interface SCNSyncStatus {
   state?: string; mode?: string; compatibility?: boolean; fallback_reason?: string; trigger?: string; error?: string; started_at?: string; finished_at?: string;
   last_success_at?: string; lower?: Record<string, string>; upper?: Record<string, string>; baseline?: Record<string, string>;
@@ -61,12 +61,16 @@ export function taskScnPoints(taskID: string, checkpoints: ScnCheckpoint[] | und
       ? `scn:${offset}` : checkpoint.position_file;
     const scn = /^scn:(\d+)$/.exec(position || '');
     if (!match || !scn) continue;
+    const commitTime = checkpoint.source_commit_time?.trim() || undefined;
+    const positionTime = commitTime ? undefined : checkpoint.source_position_time?.trim() || undefined;
     points.push({
       applier,
       label: `${match[1] === 'view' ? '视图' : '表'}${match[2] ? ` · 隔离组 ${match[2]}` : ''}`,
       scn: scn[1],
-      commitTime: checkpoint.source_commit_time?.trim() || undefined,
-      behindSeconds: behindSeconds(checkpoint.source_commit_time, now),
+      commitTime,
+      behindSeconds: behindSeconds(commitTime, now),
+      positionTime,
+      positionAgeSeconds: behindSeconds(positionTime, now),
       updatedAt: checkpoint.updated_at,
     });
   }

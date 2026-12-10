@@ -15,16 +15,19 @@ const snapshotting = computed(() => (props.checkpoints || []).some(point => (poi
   <section class="scn-point" role="status">
     <template v-if="state.slowest">
       <p class="scn-headline">
-        已同步到 SCN <b class="mono">{{ state.slowest.scn }}</b>，源库提交时间 <b>{{ state.slowest.commitTime || '未知' }}</b>，落后 <b class="scn-behind">{{ behindText(state.slowest.behindSeconds) }}</b>
+        已同步到 SCN <b class="mono">{{ state.slowest.scn }}</b>
+        <template v-if="state.slowest.commitTime">，源库提交时间 <b>{{ state.slowest.commitTime }}</b>，提交距今 <b class="scn-behind">{{ behindText(state.slowest.behindSeconds) }}</b></template>
+        <template v-else-if="state.slowest.positionTime">，SCN 对应时间（估算） <b>{{ formatSystemTime(state.slowest.positionTime) }}</b>，位点距今 <b class="scn-behind">约 {{ behindText(state.slowest.positionAgeSeconds) }}</b></template>
+        <template v-else>，源端时间暂无记录</template>
       </p>
-      <small>{{ state.points.length > 1 ? `取 ${state.points.length} 个同步进程中最慢的一个（${state.slowest.label}）；` : '' }}落后 = 当前时间 − 已同步的最后一个源库事务提交时间（按浏览器时区换算），源库空闲时也会增长 · 检查点更新于 {{ formatSystemTime(state.slowest.updatedAt) }}</small>
+      <small>{{ state.points.length > 1 ? `取 ${state.points.length} 个同步进程中最慢的一个（${state.slowest.label}）；` : '' }}<template v-if="state.slowest.commitTime">提交距今按浏览器时区计算，源库空闲时也会增长 · </template><template v-else-if="state.slowest.positionTime">时间来自 Oracle 的 SCN 映射 · </template>检查点更新于 {{ formatSystemTime(state.slowest.updatedAt) }}</small>
       <table v-if="state.points.length > 1">
-        <thead><tr><th>同步进程</th><th>SCN</th><th>源库提交时间</th><th>落后</th><th>检查点更新</th></tr></thead>
+        <thead><tr><th>同步进程</th><th>SCN</th><th>源端时间</th><th>距今</th><th>检查点更新</th></tr></thead>
         <tbody><tr v-for="point in state.points" :key="point.applier" :class="{ slowest: point === state.slowest }">
           <td>{{ point.label }}<small class="mono">{{ point.applier }}</small></td>
           <td class="mono">{{ point.scn }}</td>
-          <td>{{ point.commitTime || '未知' }}</td>
-          <td>{{ behindText(point.behindSeconds) }}</td>
+          <td><template v-if="point.commitTime">{{ point.commitTime }}（提交）</template><template v-else-if="point.positionTime">{{ formatSystemTime(point.positionTime) }}（估算）</template><template v-else>未记录</template></td>
+          <td>{{ point.commitTime ? behindText(point.behindSeconds) : point.positionTime ? `约 ${behindText(point.positionAgeSeconds)}` : '—' }}</td>
           <td>{{ formatSystemTime(point.updatedAt) }}</td>
         </tr></tbody>
       </table>

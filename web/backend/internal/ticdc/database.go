@@ -767,14 +767,15 @@ func detailForCheck(err error) string {
 }
 
 type Checkpoint struct {
-	ApplierName      string   `json:"applier_name,omitempty"`
-	Kind             string   `json:"kind"`
-	PositionFile     string   `json:"position_file"`
-	PositionOffset   uint64   `json:"position_offset"`
-	CommitSeq        uint64   `json:"commit_seq"`
-	SourceCommitTime string   `json:"source_commit_time,omitempty"`
-	SyncLagSeconds   *float64 `json:"sync_lag_seconds,omitempty"`
-	UpdatedAt        string   `json:"updated_at"`
+	ApplierName        string   `json:"applier_name,omitempty"`
+	Kind               string   `json:"kind"`
+	PositionFile       string   `json:"position_file"`
+	PositionOffset     uint64   `json:"position_offset"`
+	CommitSeq          uint64   `json:"commit_seq"`
+	SourceCommitTime   string   `json:"source_commit_time,omitempty"`
+	SourcePositionTime string   `json:"source_position_time,omitempty"`
+	SyncLagSeconds     *float64 `json:"sync_lag_seconds,omitempty"`
+	UpdatedAt          string   `json:"updated_at"`
 }
 
 func checkpointRowSQL(t Task, includeSourceCommitTime bool) string {
@@ -914,8 +915,11 @@ func ensureMySQLCheckpointTable(ctx context.Context, db *sql.DB, allowCreate boo
 	return err
 }
 
-func monitoringCheckpoints(ctx context.Context, t Task, password, nativeState string) ([]Checkpoint, error) {
-	result, err := checkpoints(ctx, t, password, nativeState)
+func (c *Controller) readMonitoringCheckpoints(ctx context.Context, t Task, password string) ([]Checkpoint, error) {
+	result, err := checkpoints(ctx, t, password, c.store.path(t.ID, "tidb-native.json"))
+	if t.Engine == "oracle" {
+		c.fillOraclePositionTimes(ctx, t, result)
+	}
 	return result, checkpointMonitoringError(t, err)
 }
 

@@ -16,30 +16,36 @@ import (
 	"time"
 )
 
-// The offset and cumulative deltas survive Web restarts. Missing/legacy logs
-// invalidate certainty; checkpoint positions never classify writes.
+// The offset and observed deltas survive Web and worker restarts. When the
+// log has a gap, the observed totals are a lower bound.
+const writeCounterVersion = 1
+
 type writeCounterLedger struct {
-	names           *progressObjectNames             // Per-read cache for resolving worker identifiers.
-	ObjectDDL       map[string]objectDDLEvidence     `json:"object_ddl,omitempty"`
-	Structure       *StructureRun                    `json:"structure,omitempty"`
-	Workers         map[string]*objectWorkerCounters `json:"workers,omitempty"`
-	Offset          int64                            `json:"offset"`
-	Anchor          string                           `json:"anchor"`
-	Reliable        bool                             `json:"reliable"`
-	Reported        bool                             `json:"reported"`
-	Started         bool                             `json:"started"`
-	Closed          bool                             `json:"closed"`
-	LastSnapshot    int64                            `json:"last_snapshot"`
-	LastChange      int64                            `json:"last_change"`
-	Snapshot        int64                            `json:"snapshot"`
-	Change          int64                            `json:"change"`
-	FullObjects     map[string]int64                 `json:"full_objects"`
-	Created         map[string]time.Time             `json:"created"`
-	Prepared        map[string]bool                  `json:"prepared_sources,omitempty"`
-	EventVersion    int                              `json:"event_version"`
-	CountChanged    map[string]time.Time             `json:"count_changed"`
-	SnapshotPending map[string]bool                  `json:"snapshot_pending"`
-	Health          PipelineHealth                   `json:"pipeline_health"`
+	names           *progressObjectNames                    // Per-read cache for resolving worker identifiers.
+	ObjectDDL       map[string]objectDDLEvidence            `json:"object_ddl,omitempty"`
+	Structure       *StructureRun                           `json:"structure,omitempty"`
+	Workers         map[string]*objectWorkerCounters        `json:"workers,omitempty"`
+	Offset          int64                                   `json:"offset"`
+	Anchor          string                                  `json:"anchor"`
+	Reliable        bool                                    `json:"reliable"`
+	CounterVersion  int                                     `json:"counter_version"`
+	Reported        bool                                    `json:"reported"`
+	Started         bool                                    `json:"started"`
+	Closed          bool                                    `json:"closed"`
+	LastSnapshot    int64                                   `json:"last_snapshot"`
+	LastChange      int64                                   `json:"last_change"`
+	Snapshot        int64                                   `json:"snapshot"`
+	Change          int64                                   `json:"change"`
+	ObjectWrites    map[string]objectWriteCounts            `json:"object_writes,omitempty"`
+	ObjectLast      map[string]map[string]objectWriteCounts `json:"object_last,omitempty"`
+	ObjectsReported bool                                    `json:"objects_reported,omitempty"`
+	FullObjects     map[string]int64                        `json:"full_objects"`
+	Created         map[string]time.Time                    `json:"created"`
+	Prepared        map[string]bool                         `json:"prepared_sources,omitempty"`
+	EventVersion    int                                     `json:"event_version"`
+	CountChanged    map[string]time.Time                    `json:"count_changed"`
+	SnapshotPending map[string]bool                         `json:"snapshot_pending"`
+	Health          PipelineHealth                          `json:"pipeline_health"`
 }
 
 const structurePreparationMarker = `["initial structure preparation start"]`
@@ -48,6 +54,64 @@ type objectDDLEvidence struct {
 	Warnings []string `json:"warnings,omitempty"`
 	Failure  string   `json:"failure,omitempty"`
 	Ready    bool     `json:"ready,omitempty"`
+}
+
+type objectWriteCounts struct {
+	Snapshot int64 `json:"s"`
+	Change   int64 `json:"c"`
+}
+
+// The zap console encoder quotes and escapes the JSON string. A quoted field
+// can contain a closing bracket inside an identifier.
+var objectWriteField = regexp.MustCompile(`\[totalWrittenByObject=("(?:\\.|[^"\\])*"|)\]`)
+
+func (state *writeCounterLedger) observeObjectWrites(line, cohort string) {
+	if strings.Contains(line, "applier started") {
+		if _, ok := logFields(line)["resumePosition"]; ok {
+			delete(state.ObjectLast, cohort)
+		}
+	}
+	if !strings.Contains(line, "external source applier progress") && !strings.Contains(line, "applier stopped") {
+		return
+	}
+	field := objectWriteField.FindStringSubmatch(line)
+	if field == nil {
+		return
+	}
+	report := map[string]objectWriteCounts{}
+	if field[1] != "" {
+		value, err := strconv.Unquote(field[1])
+		if err != nil || (value != "" && json.Unmarshal([]byte(value), &report) != nil) {
+			return
+		}
+	}
+	state.ObjectsReported = true
+	if len(report) == 0 {
+		return
+	}
+	if state.ObjectLast == nil {
+		state.ObjectLast = make(map[string]map[string]objectWriteCounts)
+	}
+	if state.ObjectWrites == nil {
+		state.ObjectWrites = make(map[string]objectWriteCounts)
+	}
+	last := state.ObjectLast[cohort]
+	if last == nil {
+		last = make(map[string]objectWriteCounts)
+		state.ObjectLast[cohort] = last
+	}
+	for name, counts := range report {
+		if counts.Snapshot < 0 || counts.Change < 0 {
+			continue
+		}
+		previous := last[name]
+		counts.Snapshot = max(counts.Snapshot, previous.Snapshot)
+		counts.Change = max(counts.Change, previous.Change)
+		total := state.ObjectWrites[name]
+		total.Snapshot += counts.Snapshot - previous.Snapshot
+		total.Change += counts.Change - previous.Change
+		state.ObjectWrites[name], last[name] = total, counts
+	}
 }
 
 // Quoted zap fields can contain closing brackets, quotes and escaped newlines.
@@ -202,6 +266,31 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 	if readErr == nil && json.Unmarshal(data, &state) != nil {
 		state = writeCounterLedger{Reliable: false}
 	}
+	// Old unreliable ledgers may have added the same records after a log
+	// replacement. Rebuild those totals from the retained log once.
+	rebuild := state.CounterVersion < writeCounterVersion && !state.Reliable
+	if rebuild {
+		state = writeCounterLedger{}
+	}
+	file, err := os.Open(c.store.path(task.ID, kind+".log"))
+	if err != nil {
+		state.Reliable = false
+		return state
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		state.Reliable = false
+		return state
+	}
+	if info.Size() < state.Offset || (state.Offset > 0 && state.Anchor != counterAnchor(file, state.Offset)) {
+		// The retained log may overlap the old one. Do not add its counters
+		// to the old totals or carry over per-worker offsets.
+		state = writeCounterLedger{}
+		rebuild = true
+	}
+	versionChanged := state.CounterVersion != writeCounterVersion
+	state.CounterVersion = writeCounterVersion
 	if state.FullObjects == nil {
 		state.FullObjects = map[string]int64{}
 	}
@@ -217,27 +306,13 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 	if state.SnapshotPending == nil {
 		state.SnapshotPending = map[string]bool{}
 	}
-	file, err := os.Open(c.store.path(task.ID, kind+".log"))
-	if err != nil {
-		state.Reliable = false
-		return state
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		state.Reliable = false
-		return state
-	}
-	if info.Size() < state.Offset || (state.Offset > 0 && state.Anchor != counterAnchor(file, state.Offset)) {
-		state.Offset, state.LastSnapshot, state.LastChange = 0, 0, 0
-		state.Reliable, state.Started, state.Closed = false, false, false
-	}
 	// Upgrade existing ledgers without replaying cumulative write deltas. This
 	// metadata-only pass also recovers incidents that predate the log tail used
 	// by telemetry. Version 2 rebuilds health from the full consumed log so a
 	// legacy incident based on a non-durable stop position can close. Version 3
 	// also recovers View snapshot and hand-over events from consumed logs.
-	upgraded := state.EventVersion < 4
+	// Version 5 reconstructs per-object totals using a separate set of deltas.
+	upgraded := state.EventVersion < 5
 	if upgraded && state.Offset > 0 {
 		legacyVersion := state.EventVersion
 		start := int64(0)
@@ -246,7 +321,7 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 			if start < 0 {
 				start = 0
 			}
-		} else {
+		} else if legacyVersion < 4 {
 			state.Health = PipelineHealth{}
 		}
 		reader := bufio.NewReader(io.NewSectionReader(file, start, state.Offset-start))
@@ -256,15 +331,18 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 		for {
 			line, err := reader.ReadString('\n')
 			if line != "" {
-				line, _ = unwrapObjectWorkerLog(line)
-				state.observeEvents(task, kind, line)
+				line, cohort := unwrapObjectWorkerLog(line)
+				if legacyVersion < 4 {
+					state.observeEvents(task, kind, line)
+				}
+				state.observeObjectWrites(line, cohort)
 			}
 			if err != nil {
 				break
 			}
 		}
 	}
-	state.EventVersion = 4
+	state.EventVersion = 5
 	if state.Offset == 0 && info.Size() > 16<<20 {
 		state.Offset = info.Size() - (16 << 20)
 		state.Reliable = false
@@ -305,6 +383,7 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 			started, closed, lastSnapshot, lastChange = &worker.Started, &worker.Closed, &worker.LastSnapshot, &worker.LastChange
 		}
 		state.observeEvents(task, kind, line)
+		state.observeObjectWrites(line, cohort)
 		fields := logFields(line)
 		_, hasResume := fields["resumePosition"]
 		if strings.Contains(line, "applier started") && hasResume {
@@ -350,8 +429,10 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 			} else {
 				if snapshot < *lastSnapshot || changes < *lastChange {
 					state.Reliable = false
-					*lastSnapshot, *lastChange = 0, 0
 				}
+				// Without a start marker a regression cannot identify a new
+				// generation. Keep the high-water values to avoid double counting.
+				snapshot, changes = max(snapshot, *lastSnapshot), max(changes, *lastChange)
 				state.Snapshot += snapshot - *lastSnapshot
 				state.Change += changes - *lastChange
 				*lastSnapshot, *lastChange, state.Reported = snapshot, changes, true
@@ -365,7 +446,7 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 		}
 	}
 	state.Health.LastError = c.redactTaskSecrets(task.ID, state.Health.LastError)
-	if state.Offset != startOffset || readErr != nil || upgraded {
+	if state.Offset != startOffset || readErr != nil || upgraded || rebuild || versionChanged {
 		state.Anchor = counterAnchor(file, state.Offset)
 		if data, err := json.Marshal(state); err == nil {
 			temp := path + ".tmp"

@@ -380,13 +380,15 @@ type ObjectSyncResult struct {
 }
 
 type StageProgress struct {
-	Results         map[string]ObjectSyncResult `json:"results,omitempty"`
-	Structure       []StructureRun              `json:"structure,omitempty"`
-	Objects         int                         `json:"objects"`
-	Prepared        int                         `json:"prepared"`
-	Copied          int                         `json:"copied"`
-	SnapshotWritten *int64                      `json:"snapshot_written"`
-	ChangeWritten   *int64                      `json:"change_written"`
+	Results              map[string]ObjectSyncResult `json:"results,omitempty"`
+	Structure            []StructureRun              `json:"structure,omitempty"`
+	Objects              int                         `json:"objects"`
+	Prepared             int                         `json:"prepared"`
+	Copied               int                         `json:"copied"`
+	SnapshotWritten      *int64                      `json:"snapshot_written"`
+	ChangeWritten        *int64                      `json:"change_written"`
+	WriteCountersPartial bool                        `json:"write_counters_partial,omitempty"`
+	WriteCountSince      string                      `json:"write_count_since,omitempty"`
 }
 
 // A folded identifier is useful for older worker logs only if it denotes a single mapping.
@@ -508,6 +510,8 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 	}
 	p.SnapshotWritten = sumKindCounter(t, stats.snapshotWritten)
 	p.ChangeWritten = sumKindCounter(t, stats.incrementalRows)
+	p.WriteCountersPartial = len(stats.partialWrites) > 0
+	p.WriteCountSince = stats.writeCountSince
 	if native.Complete && targetEngine(t) == "tidb" {
 		p.SnapshotWritten = int64Pointer(native.SnapshotRows)
 	}

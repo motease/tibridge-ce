@@ -478,6 +478,7 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 			"--error-stuck-duration", fmt.Sprintf("%dm", t.ErrorStuckMinutes),
 			"--source-id", t.Engine+":"+t.ID+":"+kind, "--applier-name", t.ID+"_"+kind,
 			"--log-file", r.store.path(t.ID, kind+".log"))
+		args = append(args, r.committedWriteCounterArgs(t, kind, args[1], args[2])...)
 		if targetEngine(t) == "oracle" {
 			args = append(args, "--checkpoint-schema", targetCheckpointSchema(t))
 		}
@@ -678,6 +679,7 @@ func (r *runner) watermarkCommand(t Task, kind string) (*exec.Cmd, error) {
 		"--error-stuck-duration", fmt.Sprintf("%dm", t.ErrorStuckMinutes),
 		"--source-id", t.Engine+":"+t.ID+":"+kind, "--applier-name", t.ID+"_"+kind,
 		"--log-file", r.store.path(t.ID, kind+".log"))
+	args = append(args, r.committedWriteCounterArgs(t, kind, args[1], args[2])...)
 	args = append(args, snapshotSpeedArgs(t.SnapshotSpeed)...)
 	args = append(args, snapshotConcurrencyArgs(t, snapshotWorkerFlag(args[1], args[2]))...)
 	args = append(args, snapshotSliceRowsArgs(t)...)
@@ -699,6 +701,28 @@ func (r *runner) watermarkCommand(t Task, kind string) (*exec.Cmd, error) {
 	cmd := exec.Command(r.cdc, exchangeCommandArgs(t, args)...)
 	cmd.Env = append(os.Environ(), "WATERMARK_APPLIER_SINK_URI="+sinkURI(t, string(password)))
 	return cmd, nil
+}
+
+func (r *runner) committedWriteCounterArgs(task Task, kind, engine, command string) []string {
+	if kind != "table" || len(kinds(task)) != 1 || task.ObjectFailurePolicy == "isolate" || watermarkHandoff(task) {
+		return nil
+	}
+	switch targetEngine(task) {
+	case "mysql", "tidb", "postgres":
+	default:
+		return nil
+	}
+	const flag = "committed-write-counters-file"
+	help, err := sourceCommandHelpOutput(context.Background(), r.cdc, engine, command)
+	if err != nil || checkDeclaredOptions(help, command, flag) != nil {
+		return nil
+	}
+	args := []string{"--" + flag, r.store.path(task.ID, kind+"-committed-write-counters.json")}
+	const sinceFlag = "committed-write-counters-since"
+	if task.FirstStartedAt != "" && task.LastStartedAt == "" && checkDeclaredOptions(help, command, sinceFlag) == nil {
+		args = append(args, "--"+sinceFlag, task.FirstStartedAt)
+	}
+	return args
 }
 
 func (r *runner) start(id string) (retErr error) {
@@ -848,22 +872,26 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		clean := RedactPublicText(retErr.Error(), taskSecrets(r.store, id)...)
 		_ = r.store.update(id, func(t *Task) error { t.State = "failed"; t.Error = clean; t.PID = 0; t.PIDs = nil; return nil })
 	}()
-	if err := r.store.update(id, func(t *Task) error {
-		t.State = "starting"
-		t.Error = ""
-		t.PID = 0
-		t.PIDs = nil
-		t.AutoResume = automatic
-		t.oracleDictionaryGeneration = dictionaryGeneration
-		t.FullSyncOnly = taskSnapshotOnly(*t) || result.FallbackMode == CaptureModeSnapshot
+	startedAt := time.Now().UTC().Format(time.RFC3339)
+	if err := r.store.update(id, func(current *Task) error {
+		if current.FirstStartedAt == "" && current.LastStartedAt == "" {
+			current.FirstStartedAt = startedAt
+		}
+		t.FirstStartedAt = current.FirstStartedAt
+		current.State = "starting"
+		current.Error = ""
+		current.PID = 0
+		current.PIDs = nil
+		current.AutoResume = automatic
+		current.oracleDictionaryGeneration = dictionaryGeneration
+		current.FullSyncOnly = taskSnapshotOnly(*current) || result.FallbackMode == CaptureModeSnapshot
 		if result.FallbackMode == CaptureModeSnapshot {
-			t.FullSyncReason = result.FallbackReason
+			current.FullSyncReason = result.FallbackReason
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	startedAt := time.Now().UTC().Format(time.RFC3339)
 	for _, kind := range kinds(t) {
 		cmd, err := r.command(t, kind, "sync")
 		if err != nil {

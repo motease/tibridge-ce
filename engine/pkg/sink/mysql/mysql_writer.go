@@ -28,6 +28,7 @@ import (
 	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/metrics"
+	"github.com/pingcap/ticdc/pkg/sink/writecounter"
 	"github.com/pingcap/ticdc/pkg/writelease"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -285,7 +286,8 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, admit func(context.Contex
 	}
 
 	if !w.cfg.DryRun {
-		err = w.execDMLWithMaxRetries(dmls, admit)
+		counters := writecounter.Statements(events, true, w.id)
+		err = w.execDMLWithMaxRetries(dmls, admit, counters)
 		// If the error is a duplicate entry error, we will retry the dmls.
 		if w.checkIsDuplicateEntryError(err) {
 			log.Info("Meet Duplicate Entry Error, retry the dmls in safemode", zap.Error(err))
@@ -296,7 +298,7 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, admit func(context.Contex
 			if err != nil {
 				return errors.Trace(err)
 			}
-			err = w.execDMLWithMaxRetries(dmls, admit)
+			err = w.execDMLWithMaxRetries(dmls, admit, counters)
 		}
 
 	} else {

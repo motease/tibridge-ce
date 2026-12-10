@@ -149,6 +149,8 @@ type Options struct {
 	SelfHealMode            string
 	RuntimePolicyFile       string
 	RuntimePolicyStatusFile string
+	WriteCountersFile       string
+	WriteCountersSince      string
 	RuntimePolicies         *externalsource.RuntimePolicies
 	selfHeal                *selfHeal
 	healApplier             *atomic.Pointer[externalsource.Applier]
@@ -535,6 +537,8 @@ func (o *Options) RegisterWatermarkPollFlags(fs *flag.FlagSet) {
 func (o *Options) registerTargetFlags(fs *flag.FlagSet, applier, sourceID, envSink, envDSN string) {
 	fs.StringVar(&o.RuntimePolicyFile, "runtime-policy-file", "", "versioned runtime scheduling policy JSON with task debug categories; applies without restarting the process")
 	fs.StringVar(&o.RuntimePolicyStatusFile, "runtime-policy-status-file", "", "per process runtime policy acknowledgment JSON")
+	fs.StringVar(&o.WriteCountersFile, "committed-write-counters-file", "", "publish counters committed with the target DML to this local JSON file")
+	fs.StringVar(&o.WriteCountersSince, "committed-write-counters-since", "", "first task start as RFC3339; used when initializing committed write counters")
 	fs.StringVar(&o.SelfHealMode, "self-heal-mode", "legacy", "automatic data repair: off disables drift repair and View catch-up; auto repairs by fixed SCN fingerprints only after the incremental checkpoint is durable; legacy preserves the previous recovery strategy")
 	fs.BoolVar(&o.SelfHealPreflight, "self-heal-preflight", false, "check SCN repair source and target metadata without starting capture or modifying data")
 	o.registerExchangeTypeFlags(fs)
@@ -1805,11 +1809,24 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 	defer closeSink()
 
 	initialSnapshot := initialExchangeSnapshot(o, exchangeCheckpoint, exchangeRecovering)
+	counterSchema := ""
+	if o.WriteCountersFile != "" {
+		if atomicApply != nil {
+			return false, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("committed write counters require ordinary external-source DML")
+		}
+		stop, err := o.startWriteCounters(ctx, db)
+		if err != nil {
+			return false, err
+		}
+		defer stop()
+		counterSchema = o.CheckpointSchema
+	}
 	applier, start, err := externalsource.NewApplier(ctx, externalsource.ApplierConfig{
 		TargetWriteGuard:   capture.TargetWriteGuard,
 		RuntimePolicies:    o.RuntimePolicies,
 		InitialSnapshot:    &initialSnapshot,
 		Name:               o.ApplierName,
+		CounterSchema:      counterSchema,
 		AtomicApply:        atomicApply,
 		MaxInflightTxns:    o.MaxInflightTxns,
 		MaxInflightBytes:   o.MaxInflightBytes,

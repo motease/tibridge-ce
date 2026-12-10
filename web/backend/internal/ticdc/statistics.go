@@ -26,6 +26,7 @@ type ObjectStatistics struct {
 	NativeSnapshotRows    *int64 `json:"native_snapshot_rows,omitempty"`
 	FullSyncedRows        *int64 `json:"full_synced_rows"`
 	IncrementalSyncedRows *int64 `json:"incremental_synced_rows"`
+	WriteCountersPartial  bool   `json:"write_counters_partial,omitempty"`
 	DifferenceRows        *int64 `json:"difference_rows"`
 	State                 string `json:"state"`
 	Status                string `json:"status"`
@@ -41,6 +42,9 @@ type TaskStatistics struct {
 	TargetRows            *int64             `json:"target_rows"`
 	FullSyncedRows        *int64             `json:"full_synced_rows"`
 	IncrementalSyncedRows *int64             `json:"incremental_synced_rows"`
+	WriteCountersPartial  bool               `json:"write_counters_partial,omitempty"`
+	WriteCountSince       string             `json:"write_count_since,omitempty"`
+	WriteCountAt          string             `json:"write_count_at,omitempty"`
 	DifferenceRows        *int64             `json:"difference_rows"`
 	LastCheckpoint        *Checkpoint        `json:"last_checkpoint,omitempty"`
 	LagSeconds            *float64           `json:"lag_seconds,omitempty"`
@@ -64,6 +68,7 @@ type StatisticsSummary struct {
 	TargetRows            *int64 `json:"target_rows"`
 	FullSyncedRows        *int64 `json:"full_synced_rows"`
 	IncrementalSyncedRows *int64 `json:"incremental_synced_rows"`
+	WriteCountersPartial  bool   `json:"write_counters_partial,omitempty"`
 	DifferenceRows        *int64 `json:"difference_rows"`
 	Partial               bool   `json:"partial"`
 	CollectedAt           string `json:"collected_at"`
@@ -93,7 +98,6 @@ func (c *Controller) StatisticsSummary() StatisticsSummary {
 
 	var sourceRows, targetRows, fullRows, incrementalRows, differenceRows int64
 	var sourceKnown, targetKnown, fullKnown, incrementalKnown, differenceKnown bool
-	allWritesKnown := true
 	for _, task := range tasks {
 		statistics, ok := snapshots[task.ID]
 		if ok {
@@ -104,12 +108,12 @@ func (c *Controller) StatisticsSummary() StatisticsSummary {
 		} else {
 			statistics = TaskStatistics{TaskID: task.ID, Objects: make([]ObjectStatistics, len(task.Objects))}
 			for index, object := range task.Objects {
-				statistics.Objects[index] = ObjectStatistics{Source: object.Source, Kind: object.Kind}
+				statistics.Objects[index] = ObjectStatistics{Source: object.Source, Kind: object.Kind, Target: object.TargetSchema + "." + object.TargetTable}
 			}
 		}
 		statistics = c.refreshLogCounters(task, statistics)
-		if statistics.FullSyncedRows == nil || statistics.IncrementalSyncedRows == nil {
-			allWritesKnown = false
+		if statistics.WriteCountersPartial || statistics.FullSyncedRows == nil || statistics.IncrementalSyncedRows == nil {
+			out.WriteCountersPartial = true
 		}
 		if statistics.SourceRows != nil {
 			sourceRows += *statistics.SourceRows
@@ -147,12 +151,7 @@ func (c *Controller) StatisticsSummary() StatisticsSummary {
 	if differenceKnown {
 		out.DifferenceRows = int64Pointer(differenceRows)
 	}
-	out.Partial = out.AvailableTasks < out.TaskCount
-	// Durable write totals are meaningful only when every task has complete logs.
-	if !allWritesKnown {
-		out.FullSyncedRows, out.IncrementalSyncedRows = nil, nil
-		out.Partial = true
-	}
+	out.Partial = out.AvailableTasks < out.TaskCount || out.WriteCountersPartial
 	return out
 }
 
@@ -187,8 +186,8 @@ func (c *Controller) CachedStatistics(id string) (TaskStatistics, error) {
 	return c.refreshLogCounters(task, result), nil
 }
 
-// Exact counts retain their sampling time and TTL. These counters use only
-// local logs, so routine polling can show new writes without querying either DB.
+// Row counts retain their sampling time and TTL. Write counts use local
+// worker reports, so routine polling doesn't need to query either database.
 func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskStatistics {
 	logs := c.taskLogStatistics(task)
 	result.Objects = append([]ObjectStatistics(nil), result.Objects...)
@@ -236,6 +235,7 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 			}
 		}
 		item.FullSyncedRows, item.IncrementalSyncedRows, item.NativeSnapshotRows = nil, nil, nil
+		item.WriteCountersPartial = false
 		if rows, ok := logs.fullRows[canonicalObjectName(task, item.Source)]; ok {
 			item.NativeSnapshotRows = int64Pointer(rows)
 		}
@@ -245,6 +245,13 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 			}
 			if rows, ok := logs.incrementalRows[item.Kind]; ok {
 				item.IncrementalSyncedRows = int64Pointer(rows)
+			}
+			item.WriteCountersPartial = logs.partialWrites[item.Kind]
+		} else if report, ok := logs.objectWrites[item.Kind]; ok {
+			if written, recorded := report.counts[item.Target]; recorded || !report.partial {
+				item.FullSyncedRows = int64Pointer(written.Snapshot)
+				item.IncrementalSyncedRows = int64Pointer(written.Change)
+				item.WriteCountersPartial = report.partial
 			}
 		}
 	}
@@ -270,7 +277,9 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 		}
 	}
 	result.FullSyncedRows, result.IncrementalSyncedRows = nil, nil
-	if len(logs.snapshotWritten) == len(kinds(task)) && len(logs.snapshotWritten) > 0 {
+	result.WriteCountersPartial = false
+	result.WriteCountSince, result.WriteCountAt = logs.writeCountSince, logs.writeCountAt
+	if len(logs.snapshotWritten) > 0 {
 		var full, incremental int64
 		for _, rows := range logs.snapshotWritten {
 			full += rows
@@ -279,6 +288,7 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 			incremental += rows
 		}
 		result.FullSyncedRows, result.IncrementalSyncedRows = int64Pointer(full), int64Pointer(incremental)
+		result.WriteCountersPartial = len(logs.partialWrites) > 0 || len(logs.snapshotWritten) < len(counts)
 	}
 	return result
 }
@@ -463,8 +473,8 @@ func (c *Controller) collectStatistics(ctx context.Context, task Task) TaskStati
 		Semantics: map[string]string{
 			"source_rows":             "采集时对源对象执行 COUNT(*) 的当前行数",
 			"target_rows":             "目标当前有效行数；软删除对象排除 DELETE 标记行",
-			"full_synced_rows":        "引擎明确的全量持久写入计数，跨进程累计；旧日志或不完整日志为不可确定；对象级原生完成数单独展示",
-			"incremental_synced_rows": "引擎明确的增量持久写入计数，跨进程累计；旧日志或不完整日志为不可确定",
+			"full_synced_rows":        "引擎已上报的全量持久写入计数，跨进程累计；日志缺失时为已确认下限",
+			"incremental_synced_rows": "引擎已上报的增量持久写入计数，跨进程累计；日志缺失时为已确认下限",
 			"difference_rows":         "源与目标当前有效行数的绝对差；目标排除软删除行，不代表逐行校验结果",
 			"lag_seconds":             "距最近持久化检查点更新时间的秒数，不等同于源库事务延迟",
 		},
@@ -685,8 +695,53 @@ type taskLogStats struct {
 	fullRows        map[string]int64
 	incrementalRows map[string]int64
 	snapshotWritten map[string]int64
+	partialWrites   map[string]bool
+	objectWrites    map[string]objectWriteReport
+	writeCountSince string
+	writeCountAt    string
 	targetCreatedAt map[string]time.Time
 	countChanged    map[string]time.Time
+}
+
+type objectWriteReport struct {
+	counts  map[string]objectWriteCounts
+	partial bool
+}
+
+func mappedObjectWrites(task Task, kind string, state writeCounterLedger) objectWriteReport {
+	exact, folded := map[string]bool{}, map[string]string{}
+	for _, object := range task.Objects {
+		if object.Kind != kind {
+			continue
+		}
+		target := object.TargetSchema + "." + object.TargetTable
+		lower := strings.ToLower(target)
+		if previous, ok := folded[lower]; ok && previous != target {
+			folded[lower] = ""
+		} else {
+			folded[lower] = target
+		}
+		exact[target] = true
+	}
+	report := objectWriteReport{counts: make(map[string]objectWriteCounts)}
+	var covered objectWriteCounts
+	for target, written := range state.ObjectWrites {
+		mapped := target
+		if !exact[target] {
+			mapped = folded[strings.ToLower(target)]
+		}
+		if mapped == "" {
+			continue
+		}
+		total := report.counts[mapped]
+		total.Snapshot += written.Snapshot
+		total.Change += written.Change
+		report.counts[mapped] = total
+		covered.Snapshot += written.Snapshot
+		covered.Change += written.Change
+	}
+	report.partial = !state.Reliable || !state.Reported || covered.Snapshot != state.Snapshot || covered.Change != state.Change
+	return report
 }
 
 var statisticsLogTimestamp = regexp.MustCompile(`^\[([^\]]+)\]`)
@@ -694,7 +749,7 @@ var statisticsLogTimestamp = regexp.MustCompile(`^\[([^\]]+)\]`)
 func (c *Controller) taskLogStatistics(task Task) taskLogStats {
 	c.writeCountersMu.Lock()
 	defer c.writeCountersMu.Unlock()
-	result := taskLogStats{objectDDL: map[string]objectDDLEvidence{}, structure: map[string]*StructureRun{}, prepared: map[string]bool{}, fullRows: map[string]int64{}, incrementalRows: map[string]int64{}, snapshotWritten: map[string]int64{}, targetCreatedAt: map[string]time.Time{}, countChanged: map[string]time.Time{}}
+	result := taskLogStats{objectDDL: map[string]objectDDLEvidence{}, structure: map[string]*StructureRun{}, prepared: map[string]bool{}, fullRows: map[string]int64{}, incrementalRows: map[string]int64{}, snapshotWritten: map[string]int64{}, partialWrites: map[string]bool{}, objectWrites: map[string]objectWriteReport{}, targetCreatedAt: map[string]time.Time{}, countChanged: map[string]time.Time{}}
 	var pgNames *progressObjectNames
 	if task.Engine == "postgres" {
 		pgNames = newProgressObjectNames(task)
@@ -728,10 +783,17 @@ func (c *Controller) taskLogStatistics(task Task) taskLogStats {
 				result.countChanged[key] = at
 			}
 		}
-		if state.Reported && state.Reliable {
+		if state.Reported {
 			result.snapshotWritten[kind] = state.Snapshot
 			result.incrementalRows[kind] = state.Change
+			if !state.Reliable {
+				result.partialWrites[kind] = true
+			}
 		}
+		if state.ObjectsReported {
+			result.objectWrites[kind] = mappedObjectWrites(task, kind, state)
+		}
+		c.readCommittedWriteCounters(task, kind, &result)
 	}
 	return result
 }

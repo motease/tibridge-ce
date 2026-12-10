@@ -133,7 +133,7 @@ func (c *Controller) taskTelemetry(ctx context.Context, id string, readCheckpoin
 		out.CheckpointError = "目标库凭据不可用"
 		return out, nil
 	}
-	out.Checkpoints, err = monitoringCheckpoints(ctx, task, string(password), c.store.path(task.ID, "tidb-native.json"))
+	out.Checkpoints, err = c.readMonitoringCheckpoints(ctx, task, string(password))
 	if err != nil {
 		out.CheckpointError = redactDBError(err, string(password)).Error()
 	}

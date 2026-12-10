@@ -217,6 +217,9 @@ func (t *table) bindArg(c *column, d types.Datum, text bool) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.source.UTC && c.pg.Type.Kind == ir.KindTimestampTZ {
+		v.Text += " +00:00"
+	}
 	src := ir.Type{Kind: ir.KindString}
 	if c.target.GetType() == mysql.TypeBit {
 		src = ir.Type{Kind: ir.KindBit, Length: c.target.GetFlen()}
@@ -288,6 +291,9 @@ func (t *table) selectExpr(c *column) string {
 	case ir.KindDate:
 		return "to_char(" + name + ", 'YYYY-MM-DD')"
 	case ir.KindTimestamp, ir.KindTimestampTZ:
+		if c.source.UTC && c.pg.Type.Kind == ir.KindTimestampTZ {
+			name += " AT TIME ZONE 'UTC'"
+		}
 		// timestamptz in the session time zone, as the applier wrote it.
 		return "to_char(" + name + ", 'YYYY-MM-DD HH24:MI:SS.US')"
 	}
@@ -310,7 +316,11 @@ func (t *table) tsqlSelectExpr(c *column, name string) string {
 		return "CONVERT(varchar(27), " + name + ", 121)"
 	case ir.KindTimestampTZ:
 		// the wall clock of the applier's time zone
-		return "CONVERT(varchar(27), CONVERT(datetime2(7), SWITCHOFFSET(" + name + ", '" + t.sql.offset + "')), 121)"
+		offset := t.sql.offset
+		if c.source.UTC {
+			offset = "+00:00"
+		}
+		return "CONVERT(varchar(27), CONVERT(datetime2(7), SWITCHOFFSET(" + name + ", '" + offset + "')), 121)"
 	case ir.KindUUID:
 		return "LOWER(CONVERT(char(36), " + name + "))"
 	}
@@ -358,12 +368,16 @@ func (t *table) oracleSelectExpr(c *column, name string) string {
 		return "TO_CHAR(" + name + ", 'YYYY-MM-DD HH24:MI:SS.FF6')"
 	case ir.KindTimestampTZ:
 		// the wall clock of the applier's time zone
+		offset, minutes := t.sql.offset, t.sql.offsetMinutes
+		if c.source.UTC {
+			offset, minutes = "+00:00", 0
+		}
 		if yas {
 			// YashanDB has no AT TIME ZONE.
-			return "TO_CHAR(SYS_EXTRACT_UTC(" + name + ") + NUMTODSINTERVAL(" + strconv.Itoa(t.sql.offsetMinutes) +
+			return "TO_CHAR(SYS_EXTRACT_UTC(" + name + ") + NUMTODSINTERVAL(" + strconv.Itoa(minutes) +
 				", 'MINUTE'), 'YYYY-MM-DD HH24:MI:SS.FF6')"
 		}
-		return "TO_CHAR(" + name + " AT TIME ZONE '" + t.sql.offset + "', 'YYYY-MM-DD HH24:MI:SS.FF6')"
+		return "TO_CHAR(" + name + " AT TIME ZONE '" + offset + "', 'YYYY-MM-DD HH24:MI:SS.FF6')"
 	}
 	return name
 }
@@ -561,6 +575,11 @@ func (t *table) bindTarget(d sqltarget.Dialect, tt *sqltarget.TargetTable, timeZ
 	case *oracle.Dialect:
 		t.sql.kind = targetOracle
 	}
+	oracleTarget, isOracleDialect := d.(*oracle.Dialect)
+	allowNonFiniteFloats := t.sql.kind == targetPostgres ||
+		(isOracleDialect && !oracleTarget.IsDameng() && !oracleTarget.IsYashan())
+	t.sourceConv.AllowNonFiniteFloats = allowNonFiniteFloats
+	t.tidbConv.AllowNonFiniteFloats = allowNonFiniteFloats
 	if t.sql.kind != targetPostgres {
 		loc, err := time.LoadLocation(timeZone)
 		if err != nil {

@@ -752,5 +752,16 @@ func (d *Dialect) bind(src ir.Type, v ir.Value, dst *sqltarget.TargetColumn) (an
 			}
 		}
 	}
+	if !d.dm && !d.yas && dst.TypeName == "NUMBER" {
+		if err := checkNumberPrecision(s); err != nil {
+			value := s
+			if len(value) > 100 {
+				value = value[:100] + "..."
+			}
+			return nil, errors.ErrExternalSourcePrecisionLoss.GenWithStackByArgs(fmt.Sprintf(
+				"column %s: cannot write value %q exactly as Oracle NUMBER (%s); manual confirmation required before changing the target mapping",
+				dst.Name, value, err))
+		}
+	}
 	return s, nil
 }

@@ -147,7 +147,7 @@ func (s *targetSession) Describe(ctx context.Context, name string) (*tablediff.T
 	t := &tablediff.Table{Source: name, Info: relation{owner: owner, name: table, view: view}, Unordered: view}
 	src := &targetSource{}
 	for _, c := range cols {
-		col := tablediff.Column{Name: c.Name, Type: c.DataType, Info: c}
+		col := tablediff.Column{Name: c.Name, Type: c.DataType, Info: c, UTC: oracleschema.UTCZonedTimestamp(c.DataType)}
 		// TIMESTAMP(7..9) values lose the digits below a microsecond in
 		// the applier.
 		if strings.HasPrefix(c.DataType, "TIMESTAMP") && c.Scale > 6 {
@@ -322,11 +322,12 @@ func (s *targetSession) Read(ctx context.Context, t *tablediff.Table, q tabledif
 	if err != nil {
 		return err
 	}
-	rr, err := s.conn.QueryContext(ctx, stmt, args...)
+	from := strings.TrimPrefix(stmt, "SELECT "+r.SelectList()+" FROM ")
+	rr, closeRows, err := r.QueryRows(ctx, s.conn, stmt, from, false, args...)
 	if err != nil {
 		return oracleError(err, "read "+t.Source)
 	}
-	defer rr.Close()
+	defer closeRows()
 	for rr.Next() {
 		cols, err := r.Scan(rr)
 		if err != nil {

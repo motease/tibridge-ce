@@ -96,6 +96,7 @@ const (
 	characterLOB
 	binaryLOB
 	bfileLOB
+	longText
 )
 
 func lobKindOf(dataType string) lobKind {
@@ -106,13 +107,15 @@ func lobKindOf(dataType string) lobKind {
 		return binaryLOB
 	case "BFILE":
 		return bfileLOB
+	case "LONG":
+		return longText
 	default:
 		return notLOB
 	}
 }
 
 // IsLOB reports whether an Oracle column type is a LOB that the capture reads:
-// XMLTYPE is serialized as a CLOB and uses the same bounded fetch path.
+// XMLTYPE is serialized as a CLOB; LONG is fetched as text and checked by byte length.
 func IsLOB(dataType string) bool { return lobKindOf(dataType) != notLOB }
 
 // RowReader reads columns of an Oracle table or View as the capture writes
@@ -160,7 +163,7 @@ func newRowReader(names, dataTypes []string, maxLOB int64, dameng bool) (*RowRea
 		kind := lobKindOf(dataTypes[i])
 		r.kinds = append(r.kinds, kind)
 		switch kind {
-		case notLOB:
+		case notLOB, longText:
 			expr, err := selectExpr(name, dataTypes[i], dameng)
 			if err != nil {
 				return nil, err
@@ -184,7 +187,7 @@ func newRowReader(names, dataTypes []string, maxLOB int64, dameng bool) (*RowRea
 			// from being read; the bytes of the others are checked once read.
 			q := quoteOracle(name)
 			if isXMLType(dataTypes[i]) {
-				q = "XMLSERIALIZE(DOCUMENT " + q + " AS CLOB)"
+				q = "XMLSERIALIZE(CONTENT " + q + " AS CLOB)"
 			}
 			r.items = append(r.items, "DBMS_LOB.GETLENGTH("+q+")",
 				fmt.Sprintf("CASE WHEN DBMS_LOB.GETLENGTH(%s) <= %d THEN %s END", q, maxLOB, q))
@@ -199,7 +202,7 @@ func newRowReader(names, dataTypes []string, maxLOB int64, dameng bool) (*RowRea
 	item := 0
 	for i, kind := range r.kinds {
 		switch kind {
-		case notLOB, bfileLOB:
+		case notLOB, bfileLOB, longText:
 			if b := r.bfileAt[i]; b >= 0 {
 				r.dest[item] = &r.bfiles[b]
 			}
@@ -229,7 +232,7 @@ func (r *RowReader) Clone() *RowReader {
 	item := 0
 	for i, kind := range c.kinds {
 		switch kind {
-		case notLOB, bfileLOB:
+		case notLOB, bfileLOB, longText:
 			if b := c.bfileAt[i]; b >= 0 {
 				c.dest[item] = &c.bfiles[b]
 			}
@@ -302,7 +305,7 @@ func (r *RowReader) columns() ([]externalsource.Column, error) {
 			item++
 			continue
 		}
-		if r.directLOB {
+		if r.directLOB || r.kinds[i] == longText {
 			v := r.vals[item]
 			item++
 			if v.Valid && int64(len(v.String)) > r.maxLOB {

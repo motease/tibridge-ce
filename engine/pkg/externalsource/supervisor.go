@@ -77,7 +77,8 @@ func Supervise(ctx context.Context, cfg SupervisorConfig, runOnce func(context.C
 			}
 			continue
 		}
-		if isFatalDisposition(Classify(err)) && (cfg.RetryFatal == nil || !cfg.RetryFatal(err)) {
+		if errors.Is(err, errors.ErrExternalSourcePrecisionLoss) ||
+			isFatalDisposition(Classify(err)) && (cfg.RetryFatal == nil || !cfg.RetryFatal(err)) {
 			return err
 		}
 		now := time.Now()

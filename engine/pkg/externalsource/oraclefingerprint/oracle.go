@@ -272,12 +272,13 @@ func (o *object) fetch(ctx context.Context, conn *sql.Conn, scn uint64, records 
 		predicates = append(predicates, "("+strings.Join(terms, " AND ")+")")
 		wanted[string(recordKey(r))] = r.Hash
 	}
-	query := "SELECT " + o.reader.SelectList() + ", " + o.hash + " FROM " + o.name() + " AS OF SCN :1 WHERE " + strings.Join(predicates, " OR ")
-	rows, err := conn.QueryContext(ctx, query, args...)
+	from := o.name() + " AS OF SCN :1 WHERE " + strings.Join(predicates, " OR ")
+	query := "SELECT " + o.reader.SelectList() + ", " + o.hash + " FROM " + from
+	rows, closeRows, err := o.reader.QueryRows(ctx, conn, query, from, true, args...)
 	if err != nil {
 		return nil, sourceError(err)
 	}
-	defer rows.Close()
+	defer closeRows()
 	var out []externalsource.RowChange
 	for rows.Next() {
 		var hash string

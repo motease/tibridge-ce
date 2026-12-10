@@ -15,9 +15,40 @@ import (
 	"github.com/pingcap/ticdc/pkg/externalsource/initialddl"
 	"github.com/pingcap/ticdc/pkg/externalsource/mysqlbinlog"
 	"github.com/pingcap/ticdc/pkg/externalsource/oracleschema"
+	"github.com/pingcap/ticdc/pkg/sink/sqltarget"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+type resumedXMLTableSource struct {
+	externalsource.TableSource
+	target *externalsource.TargetTable
+}
+
+func (s resumedXMLTableSource) Get(context.Context, string, string) (*externalsource.TargetTable, error) {
+	return s.target, nil
+}
+
+func TestResumeOracleXMLRejectsMissingMappedColumn(t *testing.T) {
+	mapping := &externalsource.MappingConfig{Tables: []externalsource.TableRule{
+		{Source: "APP.DOCS", TargetSchema: "dst", TargetTable: "docs", Columns: map[string]string{"PAYLOAD": "document"}},
+	}}
+	router, err := externalsource.NewRouter(mapping)
+	require.NoError(t, err)
+	catalog := &sqltarget.TargetTable{Name: "docs", Columns: []sqltarget.TargetColumn{{Name: "id"}}, UniqueKeys: [][]int{{0}}}
+	getTarget := func() resumedXMLTableSource {
+		target, err := externalsource.NewTargetTable("dst", externalsource.CarrierTableInfo(catalog, 11))
+		require.NoError(t, err)
+		return resumedXMLTableSource{target: target}
+	}
+	objects := []*cutObject{{xmlColumns: []string{"PAYLOAD"}}}
+	err = validateResumedOracleXML(t.Context(), mapping, router, getTarget(), objects)
+	require.ErrorContains(t, err, "missing mapped XMLTYPE columns")
+	require.ErrorContains(t, err, "rerun the full snapshot")
+	catalog.Columns = append(catalog.Columns, sqltarget.TargetColumn{Name: "document", Nullable: true})
+	require.NoError(t, validateResumedOracleXML(t.Context(), mapping, router, getTarget(), objects))
+}
 
 func TestPostgresMySQLInitialDefaults(t *testing.T) {
 	for _, tc := range []struct {

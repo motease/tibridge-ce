@@ -132,6 +132,7 @@ type Options struct {
 	StartSCN                    uint64
 	SnapshotMode                string
 	oracleOriginBinding         string
+	oracleUTCColumns            map[string]map[string]bool
 	OracleBidirectional         OracleBidirectionalOptions
 	// SnapshotOnly copies the selected objects once, waits for their final
 	// checkpoint to become durable, and exits successfully without polling.
@@ -420,7 +421,7 @@ func (o *Options) RegisterFlags(fs *flag.FlagSet) {
 	fs.BoolVar(&o.LogMinerContinuous, "logminer-continuous", true,
 		"logminer: once the capture caught up, tail the redo of Oracle 10g to 18c with one redo thread with a continuous LogMiner session, which reads each redo record once, instead of a window every poll; windows catch up when it falls behind")
 	fs.Int64Var(&o.LOBMaxBytes, "lob-max-bytes", oraclelogminer.DefaultLOBMaxBytes,
-		"logminer: largest CLOB, NCLOB or BLOB value; a larger one stops the applier instead of being truncated")
+		"logminer: largest CLOB, NCLOB, BLOB or LONG value; a larger one stops the applier instead of being truncated")
 	fs.Int64Var(&o.LOBTxnMaxBytes, "lob-txn-max-bytes", oraclelogminer.DefaultLOBTxnMaxBytes,
 		"logminer: largest values read again, as of its commit, for one transaction that changes tables with LOB columns; a larger transaction stops the applier")
 	fs.DurationVar(&o.SnapshotLookback, "logminer-snapshot-lookback", oraclelogminer.DefaultSnapshotLookback,
@@ -912,9 +913,12 @@ type Capture struct {
 	Close func()
 }
 
-func captureConverter(mapping *externalsource.MappingConfig, capture *Capture) *externalsource.Converter {
+func (o *Options) captureConverter(mapping *externalsource.MappingConfig, capture *Capture) *externalsource.Converter {
 	conv := externalsource.NewConverter(mapping.BinaryEncoding)
 	conv.ExactNumbers = mapping.ExactNumbersOr(capture.ExactNumbers)
+	if target, ok := o.target().(sqlTarget); ok {
+		conv.AllowNonFiniteFloats = target.kind == targetPostgres || sinkScheme(o.SinkURI) == config.OracleScheme
+	}
 
 	if mapping.RoundNumbers && conv.ExactNumbers {
 		conv.Rounded = externalsource.NewRoundCounter()
@@ -1413,6 +1417,9 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		if err != nil {
 			return false, err
 		}
+		if !o.target().mysql() {
+			o.oracleUTCColumns = oracleUTCColumns(mapping, router, objects)
+		}
 		if err := refuseCutKeys(ctx, o.target(), db, objects, mapping, router, newTableSource(o, db), initial); err != nil {
 			return false, err
 		}
@@ -1436,6 +1443,14 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		if resnap, err = recovery.resnapshot(ctx, store, oracleDB, func(copies *externalsource.MappingConfig) error {
 			return createTargetTables(ctx, db, oracleDB, o.Oracle.PDB, copies, router, o, refiner)
 		}); err != nil {
+			return false, err
+		}
+		if found {
+			if err := validateResumedOracleXML(ctx, mapping, router, newTableSource(o, db), objects); err != nil {
+				return false, err
+			}
+		}
+		if err := validateOracleZonedTargets(ctx, mapping, router, newTableSource(o, db), objects); err != nil {
 			return false, err
 		}
 		if err := oracleWarnStructure(ctx, o.target(), db, oracleDB, o.Oracle.PDB, mapping, router, newTableSource(o, db)); err != nil {
@@ -1737,7 +1752,7 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		o.handoffPrepare.tables = capture.Tables
 		return false, nil
 	}
-	conv := captureConverter(mapping, capture)
+	conv := o.captureConverter(mapping, capture)
 	// Times with a UTC offset are written as wall clocks of the sink time
 	// zone, UTC by default.
 	conv.Location = time.UTC

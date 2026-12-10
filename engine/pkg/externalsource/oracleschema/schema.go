@@ -42,11 +42,33 @@ type Column struct {
 	Nullable   bool
 }
 
+const xmlTypeColumns = "DATA_TYPE IN ('XMLTYPE', 'SYS.XMLTYPE')"
+
+// ReplicatedColumnsSQL keeps the visible XMLTYPE column. Oracle can mark it
+// virtual because it exposes the XML stored in a hidden backing column.
+const ReplicatedColumnsSQL = "HIDDEN_COLUMN = 'NO' AND (VIRTUAL_COLUMN = 'NO' OR " + xmlTypeColumns + ")"
+
 var timestampRE = regexp.MustCompile(`^TIMESTAMP(\((\d)\))?$`)
 
 // zonedRE matches a time with a time zone: TIMESTAMP(n) WITH TIME ZONE, and
 // the DATETIME WITH TIME ZONE that Dameng names it.
 var zonedRE = regexp.MustCompile(`^(TIMESTAMP(\((\d)\))?|DATETIME) WITH TIME ZONE$`)
+
+// PreserveZonedTimestamp identifies Oracle timestamps whose fractional
+// precision exceeds the native timestamp precision of portable sinks.
+func PreserveZonedTimestamp(dataType string) bool {
+	m := zonedRE.FindStringSubmatch(strings.ToUpper(strings.TrimSpace(dataType)))
+	return m != nil && (m[3] == "7" || m[3] == "8" || m[3] == "9")
+}
+
+// UTCZonedTimestamp identifies Oracle zoned timestamps whose instants fit in
+// a microsecond timestamp after conversion to UTC.
+func UTCZonedTimestamp(dataType string) bool {
+	t := strings.ToUpper(strings.TrimSpace(dataType))
+	return strings.HasPrefix(t, "TIMESTAMP") &&
+		(zonedRE.MatchString(t) || strings.HasSuffix(t, " WITH LOCAL TIME ZONE")) &&
+		timestampFsp(Column{Scale: -1}, t) <= 6
+}
 
 // zonedFsp is the fraction digits of a time with a time zone.
 func zonedFsp(c Column, t string) int64 {
@@ -77,8 +99,8 @@ func timestampFsp(c Column, t string) int64 {
 // the capture writes it. It follows the Oracle to TiDB mapping of
 // tibridge_o2tidb, except that a DATE keeps its time of day and an integral
 // NUMBER(p) uses the smallest integer type that holds p digits. ok is false
-// for types that the capture cannot stream, such as LONG, BFILE, time zones
-// and objects, and for numbers no TiDB DECIMAL holds: a scale above 30, or
+// for types that the capture cannot stream, such as BFILE and objects, and
+// for numbers no TiDB DECIMAL holds: a scale above 30, or
 // more than 65 integer digits. A NUMBER without precision and a FLOAT of
 // more than 15 decimal digits map to DECIMAL(65,30), whose values beyond 35
 // integer or 30 fractional digits stop the applier rather than lose digits.
@@ -130,6 +152,8 @@ func TiDBType(c Column) (string, bool) {
 			fsp = 6
 		}
 		return fmt.Sprintf("DATETIME(%d)", min(fsp, 6)), true
+	case PreserveZonedTimestamp(t):
+		return "LONGTEXT", true
 	case zonedRE.MatchString(t):
 		// the wall clock of the sink time zone, as the applier writes it
 		return fmt.Sprintf("DATETIME(%d)", min(zonedFsp(c, t), 6)), true
@@ -141,7 +165,7 @@ func TiDBType(c Column) (string, bool) {
 		return "VARCHAR(18)", true
 	case t == "UROWID":
 		return "VARCHAR(4000)", true
-	case t == "XMLTYPE":
+	case t == "XMLTYPE" || t == "SYS.XMLTYPE":
 		return "LONGTEXT", true
 	case t == "BFILE":
 		// the locator, as its directory and file name; the file itself is
@@ -296,7 +320,7 @@ func DescribeYashan(ctx context.Context, conn *sql.Conn, owner, table string) ([
 func describe(ctx context.Context, conn *sql.Conn, owner, table string, yashan bool) ([]Column, []string, error) {
 	ownerBind, tableBind := ":1", ":2"
 	columnView := "ALL_TAB_COLS"
-	visibility := " AND HIDDEN_COLUMN = 'NO' AND VIRTUAL_COLUMN = 'NO'"
+	visibility := " AND " + ReplicatedColumnsSQL
 	precision := "NVL(DATA_PRECISION, -1)"
 	if yashan {
 		ownerBind, tableBind = "?", "?"
@@ -305,7 +329,6 @@ func describe(ctx context.Context, conn *sql.Conn, owner, table string, yashan b
 		columnView, visibility = "ALL_TAB_COLUMNS", ""
 		precision = yashanPrecision
 	}
-	// Virtual columns are not in the redo stream, hidden ones not in SQL_REDO.
 	rows, err := conn.QueryContext(ctx, fmt.Sprintf(`SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, `+precision+`,
        NVL(DATA_SCALE, -1), NVL(CHAR_LENGTH, 0), NULLABLE
   FROM %s

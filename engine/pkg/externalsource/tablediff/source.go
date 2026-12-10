@@ -85,12 +85,17 @@ type Column struct {
 	// cuts: the comparison cuts them as well, and counts the values that
 	// lost digits (Result.Cut).
 	CutsTime bool
+	// RejectTimePrecisionLoss keeps comparison from treating a truncated
+	// target time as equal when this source rejects the conversion.
+	RejectTimePrecisionLoss bool
 	// Offset marks a time column whose values Read passes with their UTC
 	// offset ("2006-01-02 15:04:05.1234567 +05:45"), which the applier
 	// writes as the time in its time zone without the offset: the
 	// comparison converts them as well, and counts the values whose offset
 	// differs from that of the time zone then (Result.Offsets).
 	Offset bool
+	// UTC marks timestamp values read as a UTC wall clock without an offset.
+	UTC bool
 	// Bits marks a BIT column whose values Read passes as their big endian
 	// bytes (externalsource.Column.Bits).
 	Bits bool

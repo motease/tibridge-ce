@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/externalsource"
 	"github.com/pingcap/ticdc/pkg/externalsource/oracledatafile"
+	"github.com/pingcap/ticdc/pkg/externalsource/oracleschema"
 	"go.uber.org/zap"
 )
 
@@ -424,8 +425,14 @@ func (m *miner) describeDatafile(ctx context.Context, conn *sql.Conn, o Snapshot
 		return nil, "", err
 	}
 	st := &snapshotTable{owner: owner, table: table, orderBy: o.OrderBy}
-	if err := st.describe(ctx, conn, m.cfg.LOBMaxBytes, false); err != nil {
+	// The datafile reader needs the physical column layout, including ignored columns.
+	if err := st.describe(ctx, conn, m.cfg.LOBMaxBytes, false, nil); err != nil {
 		return nil, "", err
+	}
+	for _, typ := range st.types {
+	if oracleschema.PreserveZonedTimestamp(typ) || oracleschema.UTCZonedTimestamp(typ) {
+			return nil, "zoned timestamps require the SQL snapshot projection", nil
+		}
 	}
 	var iot, cluster, temporary, compression sql.NullString
 	err = conn.QueryRowContext(ctx, `SELECT IOT_TYPE, CLUSTER_NAME, TEMPORARY,

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/sijms/go-ora/v2/network"
@@ -168,12 +169,106 @@ func oracleObjectChecks(ctx context.Context, task Task, source Endpoint) []Check
 			checks = append(checks, oracleReadable(ctx, conn, r, obj.Kind, source.Password))
 			readable[r] = true
 		}
+		columns := oracleColumnTypes(ctx, conn, r, &obj, source.Password)
+		checks = append(checks, columns)
+		if obj.Kind == "table" && columns.OK && columns.oracleOutputColumns != nil {
+			types := columns.oracleOutputColumns.columns
+			var hasXML, hasZonedTime bool
+			for _, column := range types {
+				if slices.ContainsFunc(obj.IgnoreColumns, func(name string) bool {
+					return strings.EqualFold(name, column.name)
+				}) {
+					continue
+				}
+				if oracleXMLType(column.typ) {
+					hasXML = true
+					checks = append(checks, oracleXMLStorage(ctx, conn, r, column.name, source.Password))
+				}
+				hasZonedTime = hasZonedTime || oracleZonedTimestamp(column.typ)
+			}
+			var flashbackTypes []string
+			if replicatesOracleLong(types, obj.IgnoreColumns) {
+				flashbackTypes = append(flashbackTypes, "LONG")
+			}
+			if hasXML {
+				flashbackTypes = append(flashbackTypes, "XMLTYPE")
+			}
+			if hasZonedTime {
+				flashbackTypes = append(flashbackTypes, "带时区时间戳")
+			}
+			if len(flashbackTypes) > 0 {
+				checks = append(checks, oracleCommitFlashback(ctx, conn, r, strings.Join(flashbackTypes, " / "), task.OracleFlashback, source.User, source.Password))
+			}
+		}
 		checks = appendTableChecks(ctx, conn, checks, checkedTables, r, &obj, false, source.Password)
 		if objectRowKey(obj) {
 			checks = append(checks, oracleRowKeyFlashback(ctx, conn, r, source.User, source.Password, watermarkHandoff(task)))
 		}
 	}
 	return checks
+}
+
+func replicatesOracleLong(columns []oracleColumn, ignored []string) bool {
+	for _, column := range columns {
+		if strings.EqualFold(strings.TrimSpace(column.typ), "LONG") {
+			// Oracle permits only one LONG column per table.
+			return !slices.ContainsFunc(ignored, func(name string) bool {
+				return strings.EqualFold(name, column.name)
+			})
+		}
+	}
+	return false
+}
+
+func oracleCommitFlashback(ctx context.Context, conn *sql.Conn, r oracleRelation, valueType, mode, user, password string) Check {
+	check := Check{Name: r.label() + " " + valueType + " 按 SCN 读取"}
+	if mode == "off" {
+		check.Detail = "同步 " + valueType + " 需要按事务提交 SCN 读取，请启用 Oracle 闪回读取"
+		return check
+	}
+	var scn uint64
+	if err := conn.QueryRowContext(ctx, "SELECT CURRENT_SCN FROM V$DATABASE").Scan(&scn); err != nil {
+		check.Detail = "无法取得 Oracle 当前 SCN：" + redactDBError(err, password).Error()
+		return check
+	}
+	var n int
+	err := conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+r.quoted()+" AS OF SCN :1 WHERE ROWNUM = 1", scn).Scan(&n)
+	if err != nil {
+		check.Detail = "同步 " + valueType + " 需要按事务提交 SCN 读取：" + redactDBError(err, password).Error()
+		var oracleErr *network.OracleError
+		if errors.As(err, &oracleErr) && oracleErr.ErrCode == 1031 {
+			check.SQL = "GRANT FLASHBACK ON " + r.quoted() + " TO " + oracleGrantPrincipal(user) + ";"
+		}
+		return check
+	}
+	check.OK, check.Detail = true, "可使用 Oracle 闪回读取事务提交后的行"
+	return check
+}
+
+func oracleXMLType(typ string) bool {
+	typ = strings.ToUpper(strings.TrimSpace(typ))
+	return typ == "XMLTYPE" || typ == "SYS.XMLTYPE"
+}
+
+func oracleXMLStorage(ctx context.Context, conn *sql.Conn, r oracleRelation, column, password string) Check {
+	check := Check{Name: r.label() + "." + column + " XMLTYPE 存储方式"}
+	var storage string
+	var schema sql.NullString
+	err := conn.QueryRowContext(ctx, `SELECT STORAGE_TYPE, XMLSCHEMA FROM ALL_XML_TAB_COLS
+ WHERE OWNER = :1 AND TABLE_NAME = :2 AND COLUMN_NAME = :3`, r.owner, r.name, column).Scan(&storage, &schema)
+	if err != nil {
+		check.Detail = "无法确认 XMLTYPE 存储方式：" + redactDBError(err, password).Error()
+		return check
+	}
+	if !strings.EqualFold(strings.TrimSpace(storage), "CLOB") || schema.String != "" {
+		check.Detail = "当前增量同步支持未绑定 XML Schema 的 CLOB 存储，实际存储为 " + storage
+		if schema.String != "" {
+			check.Detail += "，已绑定 XML Schema"
+		}
+		return check
+	}
+	check.OK, check.Detail = true, "CLOB 存储且未绑定 XML Schema"
+	return check
 }
 
 func oracleFlashbackSCN(ctx context.Context, conn *sql.Conn, user, password string) Check {
@@ -279,9 +374,6 @@ func oracleReadable(ctx context.Context, conn *sql.Conn, r oracleRelation, kind,
 // rowKeyBase marks a base table used only by Views with a supported keyless
 // refresh path. Direct keyed table mappings still require a catalog key.
 func appendTableChecks(ctx context.Context, conn *sql.Conn, checks []Check, done map[oracleRelation]bool, r oracleRelation, mapping *Object, rowKeyBase bool, password string) []Check {
-	if mapping != nil {
-		checks = append(checks, oracleColumnTypes(ctx, conn, r, mapping, password))
-	}
 	if done[r] {
 		return checks
 	}
@@ -320,11 +412,28 @@ func oracleSupportedType(typ string) bool {
 	switch typ {
 	case "NUMBER", "INTEGER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE",
 		"DATE", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "RAW",
-		"CLOB", "NCLOB", "BLOB":
+		"CLOB", "NCLOB", "BLOB", "LONG", "XMLTYPE", "SYS.XMLTYPE":
+		return true
+	}
+	if oracleZonedTimestamp(typ) {
 		return true
 	}
 	return strings.HasPrefix(typ, "TIMESTAMP(") && !strings.Contains(typ, "TIME ZONE") ||
 		strings.HasPrefix(typ, "INTERVAL YEAR") || strings.HasPrefix(typ, "INTERVAL DAY")
+}
+
+func oracleZonedTimestamp(typ string) bool {
+	typ = strings.ToUpper(strings.TrimSpace(typ))
+	if typ == "TIMESTAMP WITH LOCAL TIME ZONE" || typ == "TIMESTAMP WITH TIME ZONE" {
+		return true
+	}
+	prefix, zone, ok := strings.Cut(typ, ") ")
+	if !ok || len(prefix) != len("TIMESTAMP(0") || !strings.HasPrefix(prefix, "TIMESTAMP(") {
+		return false
+	}
+	precision := prefix[len(prefix)-1]
+	return zone == "WITH LOCAL TIME ZONE" && precision >= '0' && precision <= '6' ||
+		zone == "WITH TIME ZONE" && precision >= '0' && precision <= '9'
 }
 
 type oracleColumn struct{ name, typ string }
@@ -363,6 +472,9 @@ func oracleColumnIssues(columns []oracleColumn, mapping *Object) []string {
 		}
 		if !oracleSupportedType(column.typ) {
 			issues = append(issues, "TiCDC 不支持 "+column.name+"("+column.typ+")")
+		}
+		if mapping != nil && objectRowKey(*mapping) && (strings.EqualFold(strings.TrimSpace(column.typ), "LONG") || oracleXMLType(column.typ) || oracleZonedTimestamp(column.typ)) {
+			issues = append(issues, column.typ+" 列 "+column.name+" 需要使用主键或非空唯一键定位提交后的源行")
 		}
 		target := name
 		if mapping != nil {

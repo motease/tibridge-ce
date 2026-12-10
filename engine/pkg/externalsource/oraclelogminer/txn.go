@@ -788,6 +788,14 @@ func (a *assembler) lobOperation(r minedRow) error {
 // has the row read by ROWID instead (readByRowID): Oracle 11g writes LOB
 // changes that LogMiner never decodes.
 func (a *assembler) undecoded(r minedRow, table string) error {
+	if lt := a.lobs[table]; lt != nil && lt.hasLong {
+		// A late ROWID lookup can read a surviving row, but cannot identify a
+		// deleted one. LONG needs a decoded key before advancing the checkpoint.
+		return errUndecodable(fmt.Sprintf("LogMiner did not decode the key of a LONG change on %s at SCN %d", table, r.SCN))
+	}
+	if lt := a.lobs[table]; lt != nil && lt.hasZonedTime {
+		return errUndecodable(fmt.Sprintf("LogMiner did not decode the key of a time zone change on %s at SCN %d", table, r.SCN))
+	}
 	if a.strict && a.lobs[table].mode != lobSkip && physicalRowID(r.RowID) {
 		a.txn(r.XID, r.SCN)
 		a.byRowID = append(a.byRowID, lobRowID{table: table, rowID: r.RowID})

@@ -79,13 +79,17 @@ func IRType(c Column) (ir.Type, bool) {
 			fsp = 6
 		}
 		typ.Kind, typ.FracDigits = ir.KindTimestamp, int(min(fsp, 6))
+	case PreserveZonedTimestamp(t):
+		typ.Kind = ir.KindString
 	case zonedRE.MatchString(t):
 		typ.Kind, typ.FracDigits = ir.KindTimestampTZ, int(min(zonedFsp(c, t), 6))
+	case UTCZonedTimestamp(t):
+		typ.Kind, typ.FracDigits = ir.KindTimestampTZ, int(timestampFsp(c, t))
 	case strings.HasPrefix(t, "TIMESTAMP") && strings.Contains(t, "LOCAL TIME ZONE"):
 		typ.Kind, typ.FracDigits = ir.KindTimestamp, int(min(timestampFsp(c, t), 6))
 	case t == "ROWID":
 		typ.Kind, typ.Length = ir.KindString, 18
-	case t == "UROWID", t == "XMLTYPE", t == "BFILE", t == "LONG":
+	case t == "UROWID", t == "XMLTYPE", t == "SYS.XMLTYPE", t == "BFILE", t == "LONG":
 		typ.Kind = ir.KindString
 	case t == "VARCHAR2", t == "NVARCHAR2", t == "VARCHAR", t == "NVARCHAR":
 		typ.Kind, typ.Length = ir.KindString, int(charLength(c))

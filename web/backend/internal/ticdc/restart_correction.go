@@ -46,7 +46,8 @@ func engineStructureSummary(reason string) string {
 // errors retain their existing retry policy.
 func needsTaskCorrection(reason string) bool {
 	s := strings.ToLower(reason)
-	if strings.Contains(s, structureFailureTitle) || strings.Contains(s, "[manual_recovery_required]") || strings.Contains(s, "目标缺少映射列") {
+	if strings.Contains(s, structureFailureTitle) || strings.Contains(s, "[manual_recovery_required]") ||
+		strings.Contains(s, "[cdc:errexternalsourceprecisionloss]") || strings.Contains(s, "目标缺少映射列") {
 		return true
 	}
 	// Older collectors cannot emit the typed recovery marker yet.

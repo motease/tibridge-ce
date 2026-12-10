@@ -617,6 +617,7 @@ func newTableSource(o *Options, db *sql.DB) externalsource.TableSource {
 	if d, ok := sqltargetsink.DialectOf(sinkScheme(o.SinkURI)); ok {
 		tables := externalsource.NewSQLTargetTables(d, db)
 		tables.Validate = o.postgresTargetTypes.validate
+		tables.UTCColumns = o.oracleUTCColumns
 		source = tables
 	}
 	return &identityTableSource{o: o, source: source}

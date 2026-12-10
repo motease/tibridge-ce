@@ -154,8 +154,8 @@ func (c *Controller) OracleCapabilities(ctx context.Context) OracleCapabilities 
 	out := OracleCapabilities{
 		TargetEngines: []string{"oracle", "mysql", "postgres", "mssql", "tidb"},
 		SnapshotMode:  "auto", ChangeSource: "logminer",
-		SupportedColumnTypes: []string{"NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE", "DATE", "TIMESTAMP", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "RAW", "INTERVAL", "CLOB", "NCLOB", "BLOB"},
-		UnsupportedTypes:     []string{"LONG", "BFILE", "XMLTYPE", "OBJECT", "TIMESTAMP WITH TIME ZONE"},
+		SupportedColumnTypes: []string{"NUMBER", "FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE", "DATE", "TIMESTAMP", "VARCHAR2", "NVARCHAR2", "CHAR", "NCHAR", "RAW", "INTERVAL", "CLOB", "NCLOB", "BLOB", "LONG", "XMLTYPE", "TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP(9) WITH TIME ZONE", "TIMESTAMP(6) WITH LOCAL TIME ZONE"},
+		UnsupportedTypes:     []string{"BFILE", "OBJECT", "TIMESTAMP(7–9) WITH LOCAL TIME ZONE"},
 		Recovery:             make(map[string]RecoveryCapability),
 	}
 	if err := sourceCommandOptions(ctx, c.runner.cdc, "oracle", "sync", "source", "oracle-pdb", "mapping", "create-target-tables"); err != nil {

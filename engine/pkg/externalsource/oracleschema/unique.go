@@ -79,7 +79,8 @@ func UniqueIndexes(ctx context.Context, conn *sql.Conn, owner, table string, col
 // replicated.
 func VirtualColumns(ctx context.Context, conn *sql.Conn, owner, table string) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT COLUMN_NAME FROM ALL_TAB_COLS
- WHERE OWNER = :1 AND TABLE_NAME = :2 AND VIRTUAL_COLUMN = 'YES' AND HIDDEN_COLUMN = 'NO' ORDER BY COLUMN_ID`, owner, table)
+ WHERE OWNER = :1 AND TABLE_NAME = :2 AND VIRTUAL_COLUMN = 'YES' AND HIDDEN_COLUMN = 'NO'
+   AND NOT (`+xmlTypeColumns+`) ORDER BY COLUMN_ID`, owner, table)
 	if err != nil {
 		return nil, err
 	}

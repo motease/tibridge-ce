@@ -72,8 +72,11 @@ type lobTable struct {
 	name string // OWNER.TABLE
 	mode lobMode
 	// lobs are the LOB columns, as the dictionary names them.
-	lobs       map[string]bool
-	xmlColumns []string
+	lobs         map[string]bool
+	xmlColumns   []string
+	hasXML       bool
+	hasLong      bool
+	hasZonedTime bool
 	// For lobRead: reader reads the replicated columns, and key are the
 	// indexes of the key columns among them.
 	reader   *RowReader
@@ -183,7 +186,9 @@ func describeLOBTables(ctx context.Context, conn *sql.Conn, cfg *Config) (map[st
 	tables := make(map[string]*lobTable)
 	for _, owner := range owners {
 		rows, err := conn.QueryContext(ctx, `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLS
- WHERE OWNER = :1 AND DATA_TYPE IN ('CLOB', 'NCLOB', 'BLOB', 'XMLTYPE', 'BFILE', 'UROWID') AND HIDDEN_COLUMN = 'NO' AND VIRTUAL_COLUMN = 'NO'`, owner)
+ WHERE OWNER = :1 AND (DATA_TYPE IN ('CLOB', 'NCLOB', 'BLOB', 'XMLTYPE', 'SYS.XMLTYPE', 'BFILE', 'UROWID', 'LONG')
+   OR DATA_TYPE LIKE 'TIMESTAMP%TIME ZONE')
+   AND `+oracleschema.ReplicatedColumnsSQL, owner)
 		if err != nil {
 			return nil, err
 		}
@@ -197,13 +202,35 @@ func describeLOBTables(ctx context.Context, conn *sql.Conn, cfg *Config) (map[st
 			if !tracked[strings.ToUpper(name)] {
 				continue
 			}
+			isLong := typ == "LONG"
+			isXML := isXMLType(typ)
+			isZonedTime := !cfg.Dameng && (oracleschema.PreserveZonedTimestamp(typ) || oracleschema.UTCZonedTimestamp(typ))
+			if strings.HasPrefix(typ, "TIMESTAMP") && !isZonedTime {
+				continue
+			}
+			if isXML && cfg.Dameng {
+				continue
+			}
+			if isLong || isZonedTime {
+				key := strings.ToUpper(name)
+				if cfg.Dameng || skip[key] || slices.Contains(cfg.IgnoreColumns[key], strings.ToUpper(column)) {
+					continue
+				}
+				if cfg.NoDictionary || !cfg.ReadLOB || cfg.Flashback == FlashbackOff {
+					rows.Close()
+					return nil, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(name + "." + column +
+						": " + typ + " capture requires the online dictionary and commit-SCN row reads")
+				}
+			}
 			lt, ok := tables[strings.ToUpper(name)]
 			if !ok {
 				lt = &lobTable{name: name, lobs: map[string]bool{}, mode: lobNotify}
 				tables[strings.ToUpper(name)] = lt
 			}
 			lt.lobs[column] = true
-			if isXMLType(typ) {
+			lt.hasLong = lt.hasLong || isLong
+			lt.hasZonedTime = lt.hasZonedTime || isZonedTime
+			if isXML {
 				lt.xmlColumns = append(lt.xmlColumns, column)
 			}
 		}
@@ -213,9 +240,14 @@ func describeLOBTables(ctx context.Context, conn *sql.Conn, cfg *Config) (map[st
 		}
 	}
 	for key, lt := range tables {
+		ignored := cfg.IgnoreColumns[key]
 		for _, col := range lt.xmlColumns {
-			if skip[key] || slices.Contains(cfg.IgnoreColumns[key], strings.ToUpper(col)) {
+			if skip[key] || slices.Contains(ignored, strings.ToUpper(col)) {
 				continue
+			}
+			if cfg.ReadLOB && cfg.Flashback == FlashbackOff {
+				return nil, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(key + "." + col +
+					": XMLTYPE capture requires commit-SCN row reads")
 			}
 			proof, err := ProbeXMLColumnForCapture(ctx, conn, key, col, cfg.NoDictionary)
 			if err != nil {
@@ -224,9 +256,11 @@ func describeLOBTables(ctx context.Context, conn *sql.Conn, cfg *Config) (map[st
 			if !proof.Supported {
 				return nil, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(key + "." + col + ": " + proof.Reason)
 			}
+			lt.hasXML = true
 		}
+		allIgnored := len(lt.xmlColumns) == len(lt.lobs) && !lt.hasXML
 		switch {
-		case skip[key]:
+		case skip[key] || allIgnored:
 			lt.mode = lobSkip
 		case cfg.ReadLOB:
 			lt.mode = lobRead
@@ -248,7 +282,11 @@ func (lt *lobTable) describeRead(ctx context.Context, conn *sql.Conn, ignored []
 	}
 	if len(key) == 0 {
 		what := "LOB columns"
-		if lt.mode == numberRead {
+		if lt.hasLong {
+			what = "a LONG column"
+		} else if lt.hasZonedTime {
+			what = "time zone columns that require reading at commit"
+		} else if lt.mode == numberRead {
 			what = "NUMBER columns whose long values the redo rounds"
 		} else if len(lt.lobs) == 0 {
 			what = "TIMESTAMP columns whose fractional seconds the redo loses"
@@ -438,9 +476,10 @@ func readByRowID(ctx context.Context, conn *sql.Conn, tables map[string]*lobTabl
 			return conn.QueryRowContext(ctx, fmt.Sprintf("SELECT %s FROM %s.%s AS OF SCN :1 WHERE ROWID = CHARTOROWID(:2)",
 				strings.Join(lt.imageExprs, ", "), quoteOracle(owner), quoteOracle(table)), scn, r.rowID).Scan(dest...)
 		}
-		asOf := !a.current()
+		fixedSCN := lt.hasLong || lt.hasXML || lt.hasZonedTime
+		asOf := fixedSCN || !a.current()
 		err := read(asOf)
-		if err != nil && asOf && a.refuse(err, lt.name) {
+		if err != nil && asOf && !fixedSCN && a.refuse(err, lt.name) {
 			err = read(false)
 		}
 		if errors.Is(err, sql.ErrNoRows) {
@@ -596,6 +635,11 @@ func (lr *lobReader) read(ctx context.Context, lt *lobTable, scn uint64, rows []
 	if len(lt.lobs) == 0 {
 		size = fractionReadBatch
 	}
+	if lt.hasLong {
+		// A checked LONG may still hold several MiB. Bound each read to one
+		// key and apply the transaction limit after each row.
+		size = 1
+	}
 	var total int64
 	for start := 0; start < len(want); start += size {
 		batch := want[start:min(start+size, len(want))]
@@ -707,9 +751,10 @@ func (lt *lobTable) changes(order []string, keys map[string]*touchedKey, found m
 func (lr *lobReader) readBatch(ctx context.Context, lt *lobTable, scn uint64, batch []string,
 	keys map[string]*touchedKey, found map[string][]externalsource.Column,
 ) (int64, error) {
-	asOf := !lr.asOf.current()
+	fixedSCN := lt.hasLong || lt.hasXML || lt.hasZonedTime
+	asOf := fixedSCN || !lr.asOf.current()
 	n, err := lr.queryBatch(ctx, lt, scn, asOf, batch, keys, found)
-	if err != nil && asOf && (lr.asOf.refuse(err, lt.name) || lr.later(err, lt, scn)) {
+	if err != nil && asOf && !fixedSCN && (lr.asOf.refuse(err, lt.name) || lr.later(err, lt, scn)) {
 		for _, id := range batch {
 			delete(found, id)
 		}
@@ -773,8 +818,12 @@ func (lr *lobReader) queryBatch(ctx context.Context, lt *lobTable, scn uint64, a
 		tuples[i] = tuple(operands)
 	}
 	owner, table, _ := strings.Cut(lt.name, ".")
-	q := fmt.Sprintf("SELECT %s FROM %s.%s%s WHERE %s IN (%s)", lt.reader.SelectList(),
+	from := fmt.Sprintf("%s.%s%s WHERE %s IN (%s)",
 		quoteOracle(owner), quoteOracle(table), flashback, tuple(cols), strings.Join(tuples, ", "))
+	if err := lt.reader.checkLong(ctx, lr.conn, from, args...); err != nil {
+		return 0, err
+	}
+	q := "SELECT " + lt.reader.SelectList() + " FROM " + from
 	rows, err := lr.conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return 0, err

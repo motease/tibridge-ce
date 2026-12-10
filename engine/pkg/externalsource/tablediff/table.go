@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -181,7 +182,7 @@ func newTable(src Source, source string, rule *externalsource.ResolvedRule,
 		if targetCols[off].IsGenerated() {
 			continue
 		}
-		exact := (sc.CutsTime || sc.Offset) && externalsource.TextColumn(targetCols[off])
+		exact := (sc.CutsTime || sc.Offset) && target.StoresText(dst)
 		t.cuts = t.cuts || (sc.CutsTime || sc.Offset) && !exact
 		t.cols = append(t.cols, &column{source: sc, target: targetCols[off], exact: exact})
 		fed[off] = true
@@ -841,8 +842,9 @@ func (t *table) row(conv *externalsource.Converter, vals []sql.NullString) ([]ty
 			// A number the target holds as text, such as an unconstrained
 			// numeric, compares by its value: 1.50 and 1.5 are equal.
 			n := canonicalNumber(d.GetString())
-			if t.is(targetOracle) && c.pg.Type.Kind == ir.KindDecimal && c.pg.Type.Precision == 0 {
-				// An Oracle NUMBER keeps 38 significant digits of a text.
+			if t.is(targetOracle) && t.sql.dialect.Name() != "Oracle" &&
+				c.pg.Type.Kind == ir.KindDecimal && c.pg.Type.Precision == 0 {
+				// Keep legacy comparison semantics for other Oracle-compatible targets.
 				n = roundSignificant(n, oracleNumberDigits)
 			}
 			d.SetString(n, c.target.GetCollate())
@@ -865,7 +867,13 @@ func (c *column) datum(conv *externalsource.Converter, v sql.NullString, source 
 		v.String, _ = atZone(v.String, conv.Location)
 	}
 	if c.source.CutsTime && v.Valid && !c.exact {
-		v.String, _ = cutMicroseconds(v.String)
+		text, cut := cutMicroseconds(v.String)
+		if source && cut && c.source.RejectTimePrecisionLoss {
+			return types.Datum{}, errors.ErrExternalSourcePrecisionLoss.GenWithStackByArgs(fmt.Sprintf(
+				"column %s (%s): value %q has more than six fractional digits; manual confirmation required before changing the target mapping",
+				c.source.Name, c.source.Type, v.String))
+		}
+		v.String = text
 	}
 	bits := source && c.source.Bits
 	if !source && c.numberBits && v.Valid {
@@ -958,6 +966,17 @@ var binaryCollator = collate.GetBinaryCollator()
 // compareDatums compares values of one target column. Strings compare by
 // their bytes, the order of TiDB's binary collations.
 func compareDatums(a, b *types.Datum) (int, error) {
+	if (a.Kind() == types.KindFloat32 || a.Kind() == types.KindFloat64) &&
+		(b.Kind() == types.KindFloat32 || b.Kind() == types.KindFloat64) {
+		// PostgreSQL sorts NaN above every other float, including infinity.
+		aNaN, bNaN := math.IsNaN(a.GetFloat64()), math.IsNaN(b.GetFloat64())
+		if aNaN != bNaN {
+			if aNaN {
+				return 1, nil
+			}
+			return -1, nil
+		}
+	}
 	c, err := a.Compare(types.StrictContext, b, binaryCollator)
 	if err != nil {
 		return 0, errors.WrapError(errors.ErrExternalSourceDiff, err, "compare values")

@@ -183,7 +183,7 @@ func (p *objectPlanner) Resume(ctx context.Context, i int, data []byte) (int, er
 		return 0, err
 	}
 	st := &snapshotTable{owner: owner, table: table, orderBy: p.objects[i].OrderBy}
-	if err := st.describe(ctx, conn, p.m.cfg.LOBMaxBytes, false); err != nil {
+	if err := st.describe(ctx, conn, p.m.cfg.LOBMaxBytes, false, p.m.cfg.IgnoreColumns[strings.ToUpper(owner+"."+table)]); err != nil {
 		conn.Close()
 		return 0, err
 	}

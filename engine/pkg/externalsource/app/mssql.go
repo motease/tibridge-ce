@@ -272,7 +272,7 @@ func prepareMSSQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 		}
 	}
 	mssqlcdc.SizePool(db, len(tables))
-	warnCutTimes(tables)
+	warnTimePrecision(tables)
 	enabled := time.Now()
 	// The Views of a View applier read only the base-table columns their
 	// definitions name: columns ADD added are left out, as schema_drift
@@ -760,7 +760,7 @@ func markExactTimes(ctx context.Context, ts targetSQL, target *sql.DB, tables []
 			if ignored {
 				continue
 			}
-			if off, ok := table.ColumnOffset(dst); ok && externalsource.TextColumn(table.Info.GetColumns()[off]) {
+			if table.StoresText(dst) {
 				if t.ExactTimes == nil {
 					t.ExactTimes = make(map[string]bool)
 				}
@@ -799,10 +799,9 @@ func mssqlCutObjects(objects []*mssqlcdc.Table) []*cutObject {
 	return out
 }
 
-// warnCutTimes names the time columns of captured tables whose values have a
-// 100ns digit, which TiDB does not keep: the applier writes them cut to
-// microseconds.
-func warnCutTimes(tables []*mssqlcdc.Table) {
+// warnTimePrecision names columns for which the microsecond conversion
+// rejects values with a nonzero seventh fractional digit.
+func warnTimePrecision(tables []*mssqlcdc.Table) {
 	var cut []string
 	for _, t := range tables {
 		for _, c := range t.Columns {
@@ -812,7 +811,7 @@ func warnCutTimes(tables []*mssqlcdc.Table) {
 		}
 	}
 	if len(cut) > 0 {
-		log.Warn("mssql applier writes times of scale 7 cut to microseconds, as TiDB keeps no 100ns digit",
+		log.Warn("mssql applier rejects time values with a nonzero seventh fractional digit; manual confirmation required before changing the target mapping",
 			zap.Int("columns", len(cut)), zap.Strings("examples", cut[:min(len(cut), 10)]))
 	}
 }

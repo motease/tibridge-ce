@@ -46,7 +46,7 @@ UNION ALL SELECT 'INDEX INCLUDE',i.name FROM sys.indexes i WHERE i.object_id=@p1
 (SELECT 1 FROM sys.index_columns c WHERE c.object_id=i.object_id AND c.index_id=i.index_id AND c.is_included_column=1)`
 
 const OracleOmissions = `WITH obj AS (SELECT :1 own,:2 tab FROM dual) SELECT 'FOREIGN KEY',constraint_name FROM all_constraints WHERE owner=(SELECT own FROM obj) AND table_name=(SELECT tab FROM obj) AND constraint_type='R'
-UNION ALL SELECT 'VIRTUAL COLUMN',column_name FROM all_tab_cols WHERE owner=(SELECT own FROM obj) AND table_name=(SELECT tab FROM obj) AND virtual_column='YES' AND hidden_column='NO'
+UNION ALL SELECT 'VIRTUAL COLUMN',column_name FROM all_tab_cols WHERE owner=(SELECT own FROM obj) AND table_name=(SELECT tab FROM obj) AND virtual_column='YES' AND hidden_column='NO' AND data_type NOT IN ('XMLTYPE','SYS.XMLTYPE')
 UNION ALL SELECT 'PARTITION',table_name FROM all_part_tables WHERE owner=(SELECT own FROM obj) AND table_name=(SELECT tab FROM obj)
 UNION ALL SELECT 'INDEX',index_name FROM all_indexes WHERE table_owner=(SELECT own FROM obj) AND table_name=(SELECT tab FROM obj)
 AND ((uniqueness='NONUNIQUE' AND index_type<>'NORMAL') OR status NOT IN ('VALID','N/A'))

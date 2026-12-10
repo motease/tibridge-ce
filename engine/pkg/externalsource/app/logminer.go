@@ -336,11 +336,87 @@ func oracleCutObjects(ctx context.Context, db *sql.DB, pdb string, mapping *exte
 			if strings.HasPrefix(c.DataType, "TIMESTAMP") && c.Scale > 6 {
 				o.cuts = append(o.cuts, cutColumn{name: c.Name, typ: c.DataType})
 			}
+			if c.DataType == "XMLTYPE" || c.DataType == "SYS.XMLTYPE" {
+				o.xmlColumns = append(o.xmlColumns, c.Name)
+			}
+			if oracleschema.UTCZonedTimestamp(c.DataType) {
+				o.utcColumns = append(o.utcColumns, cutColumn{name: c.Name, typ: c.DataType})
+			}
+			if oracleschema.PreserveZonedTimestamp(c.DataType) {
+				o.zonedTextColumns = append(o.zonedTextColumns, c.Name)
+			}
 		}
 		objects[i] = o
 		return nil
 	})
 	return objects, err
+}
+
+// oracleUTCColumns maps zoned source columns to the portable targets
+// that must receive an explicit UTC offset. MySQL-compatible targets take
+// the UTC wall clock in DATETIME and do not use these text carriers.
+func oracleUTCColumns(mapping *externalsource.MappingConfig, router *externalsource.Router, objects []*cutObject) map[string]map[string]bool {
+	result := make(map[string]map[string]bool)
+	for i, object := range objects {
+		if object == nil || len(object.utcColumns) == 0 {
+			continue
+		}
+		rule, ok, err := router.Resolve(mapping.Tables[i].Source)
+		if err != nil || !ok {
+			continue
+		}
+		table := strings.ToLower(rule.TargetSchema + "." + rule.TargetTable)
+		for _, column := range object.utcColumns {
+			if name, ignored := rule.TargetColumn(column.name); !ignored {
+				if result[table] == nil {
+					result[table] = make(map[string]bool)
+				}
+				result[table][strings.ToUpper(name)] = true
+			}
+		}
+	}
+	return result
+}
+
+// validateResumedOracleXML catches targets created before the Oracle XML
+// column was included in snapshots. Adding an empty column alone would
+// leave the rows before the checkpoint with missing XML.
+func validateResumedOracleXML(ctx context.Context, mapping *externalsource.MappingConfig, router *externalsource.Router,
+	schemas externalsource.TableSource, objects []*cutObject,
+) error {
+	return inspectStructures(ctx, mapping.Tables, false, "resumed_xml_columns", func(i int, r externalsource.TableRule) error {
+		object := objects[i]
+		if object == nil || len(object.xmlColumns) == 0 {
+			return nil
+		}
+		rule, ok, err := router.Resolve(r.Source)
+		if err != nil || !ok {
+			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf("cannot resolve table %s", r.Source))
+		}
+		var missing []string
+		var target *externalsource.TargetTable
+		for _, column := range object.xmlColumns {
+			name, ignored := rule.TargetColumn(column)
+			if ignored {
+				continue
+			}
+			if target == nil {
+				target, err = schemas.Get(ctx, rule.TargetSchema, rule.TargetTable)
+				if err != nil {
+					return err
+				}
+			}
+			if _, ok := target.ColumnOffset(name); !ok {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		return errors.ErrExternalSourceSchemaDrift.GenWithStackByArgs(fmt.Sprintf(
+			"%s.%s is missing mapped XMLTYPE columns %s. Add the target columns and rerun the full snapshot so rows before the saved checkpoint get their XML values",
+			rule.TargetSchema, rule.TargetTable, strings.Join(missing, ", ")))
+	})
 }
 
 // oracleWarnStructure names, once per table, how the existing target tables

@@ -72,10 +72,8 @@ func parseRedo(sql string) (redoStatement, error) {
 		if st.table, err = p.tableName(); err != nil {
 			return st, err
 		}
-		if !p.keywords("set") {
-			if err := p.updateAlias(); err != nil {
-				return st, err
-			}
+		if err := p.tableAlias("set"); err != nil {
+			return st, err
 		}
 		if st.set, st.lobs, err = p.assignments(); err != nil {
 			return st, err
@@ -89,8 +87,8 @@ func parseRedo(sql string) (redoStatement, error) {
 		if st.table, err = p.tableName(); err != nil {
 			return st, err
 		}
-		if !p.keywords("where") {
-			return st, p.errorf("expected where")
+		if err := p.tableAlias("where"); err != nil {
+			return st, err
 		}
 		st.where, err = p.conditions()
 	default:

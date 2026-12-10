@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/externalsource"
+	"github.com/pingcap/ticdc/pkg/externalsource/oracleschema"
 	"github.com/sijms/go-ora/v2/network"
 	"go.uber.org/zap"
 )
@@ -34,6 +35,11 @@ import (
 // is "snapshot:<restart SCN>" with the snapshot SCN as its offset, followed
 // by snapshotCurrent when the snapshot copies the rows as they are.
 const snapshotPrefix = "snapshot:"
+
+// snapshotMappedColumns identifies batches written with ignored columns
+// removed from the SELECT and visible XMLTYPE columns included.
+const snapshotMappedColumns = "/mapped-columns"
+const snapshotZonedColumns = "/zoned-columns"
 
 // snapshotSlices marks a checkpoint of a parallel snapshot read as of its SCN,
 // "snapshot:<restart SCN>/slices:<digest of the slices>.<slices done>"
@@ -543,6 +549,34 @@ func (m *miner) snapshot(ctx context.Context, db *sql.DB, scn uint64, asIs bool,
 	return m.copyObjects(ctx, db, objects, scn, asIs, counted, 0, externalsource.Position{File: m.snapshotFile, Offset: scn}, sink)
 }
 
+func (m *miner) checkSnapshotProjection(lobs map[string]*lobTable) error {
+	mapped := len(m.cfg.IgnoreColumns) != 0
+	zoned := false
+	for _, lt := range lobs {
+		mapped = mapped || lt.hasXML
+		zoned = zoned || lt.hasZonedTime
+	}
+	if zoned && CurrentSnapshot(externalsource.Position{File: m.snapshotFile}) {
+		return errUnsupported("snapshot of time zone columns requires a fixed Flashback SCN")
+	}
+	var missing string
+	if mapped && !strings.Contains(m.snapshotFile, snapshotMappedColumns) {
+		missing += snapshotMappedColumns
+	}
+	if zoned && !strings.Contains(m.snapshotFile, snapshotZonedColumns) {
+		missing += snapshotZonedColumns
+	}
+	if missing == "" || CurrentSnapshot(externalsource.Position{File: m.snapshotFile}) {
+		return nil
+	}
+	if m.snapshotSeq&maxOrdinal != 0 || strings.Contains(m.snapshotFile, snapshotSlices) || strings.Contains(m.snapshotFile, snapshotObjects) {
+		return externalsource.RecoveryRequired(errors.ErrExternalSourceCheckpoint.GenWithStackByArgs(
+			"the incomplete Oracle snapshot predates its current column projection; restart the full snapshot to avoid skipping rows with changed batch boundaries"))
+	}
+	m.snapshotFile += missing
+	return nil
+}
+
 // growBatchesFrom is the ordinal from which the batches of a copy that
 // counts none of its rows double every growBatchesEvery batches, so that the
 // ordinals below the heartbeat last however many rows it holds. The sizes
@@ -588,7 +622,7 @@ func (m *miner) copyObjects(ctx context.Context, db *sql.DB, objects []SnapshotT
 		}
 		view := slices.ContainsFunc(m.cfg.Views, func(v string) bool { return strings.EqualFold(v, owner+"."+table) })
 		st := &snapshotTable{owner: owner, table: table, orderBy: o.OrderBy, unordered: o.Unordered, damengView: m.cfg.Dameng && view}
-		if err := st.describe(ctx, conn, m.cfg.LOBMaxBytes, m.cfg.Dameng); err != nil {
+		if err := st.describe(ctx, conn, m.cfg.LOBMaxBytes, m.cfg.Dameng, m.cfg.IgnoreColumns[strings.ToUpper(owner+"."+table)]); err != nil {
 			return err
 		}
 		if err := st.useQuery(ctx, conn, o, m.cfg.LOBMaxBytes, m.cfg.Dameng); err != nil {
@@ -737,10 +771,9 @@ func (m *miner) snapshotConn(ctx context.Context, db *sql.DB) (*sql.Conn, error)
 	return conn, nil
 }
 
-func (st *snapshotTable) describe(ctx context.Context, conn *sql.Conn, maxLOB int64, dameng bool) error {
-	// Virtual columns are not in the redo stream, hidden ones not in SQL_REDO.
+func (st *snapshotTable) describe(ctx context.Context, conn *sql.Conn, maxLOB int64, dameng bool, ignored []string) error {
 	rows, err := conn.QueryContext(ctx, `SELECT COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLS
- WHERE OWNER = :1 AND TABLE_NAME = :2 AND HIDDEN_COLUMN = 'NO' AND VIRTUAL_COLUMN = 'NO' ORDER BY COLUMN_ID`, st.owner, st.table)
+ WHERE OWNER = :1 AND TABLE_NAME = :2 AND `+oracleschema.ReplicatedColumnsSQL+` ORDER BY COLUMN_ID`, st.owner, st.table)
 	if err != nil {
 		return err
 	}
@@ -750,6 +783,9 @@ func (st *snapshotTable) describe(ctx context.Context, conn *sql.Conn, maxLOB in
 		var name, typ string
 		if err := rows.Scan(&name, &typ); err != nil {
 			return err
+		}
+		if slices.Contains(ignored, strings.ToUpper(name)) {
+			continue
 		}
 		names = append(names, name)
 		types = append(types, typ)
@@ -871,6 +907,9 @@ func (st *snapshotTable) copy(ctx context.Context, conn *sql.Conn, scn uint64, a
 	}
 	defer done()
 	from, args := st.snapshotFrom(scn, asIs, dameng)
+	if err := st.checkLong(ctx, conn, asIs, from, args); err != nil {
+		return 0, err
+	}
 	q := fmt.Sprintf("SELECT %s FROM %s ORDER BY %s", st.reader.SelectList(), from, order)
 	if st.unordered {
 		q, order = fmt.Sprintf("SELECT %s FROM %s", st.reader.SelectList(), from), "query"
@@ -960,6 +999,19 @@ func (st *snapshotTable) copy(ctx context.Context, conn *sql.Conn, scn uint64, a
 	return copied, nil
 }
 
+func (st *snapshotTable) checkLong(ctx context.Context, conn *sql.Conn, asIs bool, from string, args []any) error {
+	if st.reader.longColumn() == "" {
+		return nil
+	}
+	if asIs {
+		return errUnsupported(fmt.Sprintf("%s.%s: snapshot of LONG requires a fixed Flashback SCN", st.owner, st.table))
+	}
+	if err := st.reader.checkLong(ctx, conn, from, args...); err != nil {
+		return errors.Annotatef(err, "validate LONG sizes in snapshot of %s.%s", st.owner, st.table)
+	}
+	return nil
+}
+
 func (st *snapshotTable) snapshotFrom(scn uint64, asIs, dameng bool) (string, []any) {
 	if st.query != "" {
 		// flashed back by its session (readAt)
@@ -1009,6 +1061,13 @@ func selectExpr(name, dataType string, dameng bool) (string, error) {
 		return "TO_CHAR(" + q + ", 'TM9')", nil
 	case t == "DATE":
 		return "TO_CHAR(" + q + ", 'YYYY-MM-DD HH24:MI:SS')", nil
+	case !dameng && oracleschema.PreserveZonedTimestamp(t):
+		return "TRIM(TO_CHAR(" + q + `, 'SYYYY-MM-DD"T"HH24:MI:SS.FF9 TZH:TZM TZR'))`, nil
+	case !dameng && oracleschema.UTCZonedTimestamp(t):
+		if !strings.HasSuffix(t, " WITH LOCAL TIME ZONE") {
+			return "TRIM(TO_CHAR(SYS_EXTRACT_UTC(" + q + "), 'SYYYY-MM-DD HH24:MI:SS.FF6'))", nil
+		}
+		return "TRIM(TO_CHAR(SYS_EXTRACT_UTC(" + q + " AT TIME ZONE '+00:00'), 'SYYYY-MM-DD HH24:MI:SS.FF6'))", nil
 	case strings.HasPrefix(t, "TIMESTAMP") && strings.HasSuffix(t, "WITH TIME ZONE") && !strings.Contains(t, "LOCAL"),
 		dameng && t == "DATETIME WITH TIME ZONE":
 		return "TO_CHAR(" + q + ", 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')", nil
@@ -1022,7 +1081,7 @@ func selectExpr(name, dataType string, dameng bool) (string, error) {
 	case t == "UROWID":
 		return "CAST(" + q + " AS VARCHAR2(4000))", nil
 	case t == "XMLTYPE" || t == "SYS.XMLTYPE":
-		return "XMLSERIALIZE(DOCUMENT " + q + " AS CLOB)", nil
+		return "XMLSERIALIZE(CONTENT " + q + " AS CLOB)", nil
 	case t == "BFILE":
 		return q, nil
 	case t == "LONG":

@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/externalsource"
+	"github.com/pingcap/ticdc/pkg/externalsource/oracleschema"
 	"github.com/pingcap/ticdc/pkg/externalsource/oracleslice"
 	"github.com/pingcap/ticdc/pkg/externalsource/parallelsnapshot"
 	"go.uber.org/zap"
@@ -110,7 +111,7 @@ func (m *miner) planObject(ctx context.Context, conn *sql.Conn, o SnapshotTable,
 		return nil, false, err
 	}
 	st := &snapshotTable{owner: owner, table: table, orderBy: o.OrderBy}
-	if err := st.describe(ctx, conn, m.cfg.LOBMaxBytes, false); err != nil {
+	if err := st.describe(ctx, conn, m.cfg.LOBMaxBytes, false, m.cfg.IgnoreColumns[strings.ToUpper(owner+"."+table)]); err != nil {
 		return nil, false, err
 	}
 	if err := st.useQuery(ctx, conn, o, m.cfg.LOBMaxBytes, false); err != nil {
@@ -310,7 +311,7 @@ func (m *miner) copySlice(ctx context.Context, db *sql.DB, o *parallelObject, sl
 	from, args := st.snapshotFrom(scn, asIs, false)
 	source := catalog + st.owner + "." + st.table
 	read := func(where string, bounds []string) (bool, error) {
-		return readSnapshotRange(ctx, conn, &st, source, from, args, where, bounds, batchRows, emit)
+		return readSnapshotRange(ctx, conn, &st, source, from, args, where, bounds, batchRows, emit, asIs)
 	}
 	if o.plan != nil && m.cfg.SnapshotParallel.SliceRows > 0 && o.plan.DriverColumn != "" {
 		return copySnapshotPages(ctx, conn, o.plan, slice, scn, asIs, m.cfg.SnapshotParallel.SliceRows, len(args)+1, read)
@@ -328,21 +329,24 @@ func (m *miner) copySlice(ctx context.Context, db *sql.DB, o *parallelObject, sl
 // A failed partial page must be recovered through the durable checkpoint.
 func readSnapshotRange(ctx context.Context, conn *sql.Conn, st *snapshotTable, source, from string,
 	baseArgs []any, where string, bounds []string, batchRows *atomic.Int64,
-	emit func([]externalsource.RowChange) error,
+	emit func([]externalsource.RowChange) error, asIs bool,
 ) (delivered bool, err error) {
 	if st.boundMarker != "" && where != "" {
 		predicate := strings.ReplaceAll(where, quoteOracle(st.boundColumn), st.boundExpression)
 		from = "(" + strings.Replace(st.query, st.boundMarker, "("+predicate+")", 1) + ") VCDC_VIEW"
 		where = ""
 	}
-	q := "SELECT " + st.reader.SelectList() + " FROM " + from
 	args := append([]any(nil), baseArgs...)
 	if where != "" {
-		q += " WHERE " + where
+		from += " WHERE " + where
 	}
 	for _, bound := range bounds {
 		args = append(args, bound)
 	}
+	if err := st.checkLong(ctx, conn, asIs, from, args); err != nil {
+		return false, err
+	}
+	q := "SELECT " + st.reader.SelectList() + " FROM " + from
 	rows, err := conn.QueryContext(ctx, q, args...)
 	if err != nil {
 		return false, err
@@ -507,7 +511,7 @@ func (s *parallelSink) Done(job int) error {
 // sliceColumns describes the columns of an object as oracleslice needs.
 func sliceColumns(ctx context.Context, conn *sql.Conn, owner, table string) ([]oracleslice.Column, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT COLUMN_NAME, DATA_TYPE, NULLABLE FROM ALL_TAB_COLS
- WHERE OWNER = :1 AND TABLE_NAME = :2 AND HIDDEN_COLUMN = 'NO' AND VIRTUAL_COLUMN = 'NO' ORDER BY COLUMN_ID`, owner, table)
+ WHERE OWNER = :1 AND TABLE_NAME = :2 AND `+oracleschema.ReplicatedColumnsSQL+` ORDER BY COLUMN_ID`, owner, table)
 	if err != nil {
 		return nil, err
 	}

@@ -24,6 +24,7 @@ import (
 	dmysql "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/ticdc/pkg/common"
 	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/ir"
 	"github.com/pingcap/ticdc/pkg/sink/sqltarget"
 	"github.com/pingcap/ticdc/pkg/sqlname"
 	"github.com/pingcap/tidb/pkg/ddl"
@@ -48,6 +49,8 @@ type TargetTable struct {
 	// compatible, which Info carries; nil for a MySQL compatible target.
 	Target     *sqltarget.TargetTable
 	Identities RowKeyIdentityStore
+	// UTCText marks portable timestamp columns whose carrier includes +00:00.
+	UTCText map[string]bool
 	// offsets maps normalized column name -> offset in Info.GetColumns().
 	offsets map[string]int
 	// idOffsets maps column ID -> offset in Info.GetColumns().
@@ -61,6 +64,21 @@ type TargetTable struct {
 func (t *TargetTable) ColumnOffset(normalizedName string) (int, bool) {
 	off, ok := t.offsets[normalizedName]
 	return off, ok
+}
+
+// StoresText checks the target catalog when present. A text carrier can
+// represent a native target type such as an interval, which is not text.
+func (t *TargetTable) StoresText(normalizedName string) bool {
+	if t.Target != nil {
+		for _, col := range t.Target.Columns {
+			if !col.Generated && normalizeIdent(col.Name) == normalizedName {
+				return col.Type.Kind == ir.KindString
+			}
+		}
+		return false
+	}
+	off, ok := t.ColumnOffset(normalizedName)
+	return ok && TextColumn(t.Info.GetColumns()[off])
 }
 
 // NewTargetTable wraps a TiDB table definition. The table must have a primary

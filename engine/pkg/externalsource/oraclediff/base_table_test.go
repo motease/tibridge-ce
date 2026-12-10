@@ -5,12 +5,29 @@ package oraclediff
 
 import (
 	"database/sql"
+	"regexp"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/ticdc/pkg/externalsource"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOracleNativeComparisonIncludesVisibleXMLType(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	conn, err := db.Conn(t.Context())
+	require.NoError(t, err)
+	defer conn.Close()
+	mock.ExpectQuery(regexp.QuoteMeta(`HIDDEN_COLUMN = 'NO' AND (VIRTUAL_COLUMN = 'NO' OR DATA_TYPE IN ('XMLTYPE', 'SYS.XMLTYPE'))`)).
+		WithArgs("APP", "DOCS").
+		WillReturnRows(sqlmock.NewRows([]string{"COLUMN_NAME", "DATA_TYPE"}).AddRow("ID", "NUMBER").AddRow("PAYLOAD", "XMLTYPE"))
+	cols, err := describeOracle(t.Context(), conn, "APP", "DOCS")
+	require.NoError(t, err)
+	require.Equal(t, []oracleColumn{{"ID", "NUMBER"}, {"PAYLOAD", "XMLTYPE"}}, cols)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func TestOracleCompareSourceAdmission(t *testing.T) {
 	const source = "APP.ORDERS_VIEW"

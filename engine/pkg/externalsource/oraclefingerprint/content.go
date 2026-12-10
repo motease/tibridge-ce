@@ -143,11 +143,11 @@ func ReadContent(ctx context.Context, conn *sql.Conn, columns []oracleschema.Col
 	if err != nil {
 		return sourceError(err)
 	}
-	rows, err := conn.QueryContext(ctx, "SELECT "+reader.SelectList()+" FROM "+relation, args...)
+	rows, closeRows, err := reader.QueryRows(ctx, conn, "SELECT "+reader.SelectList()+" FROM "+relation, relation, true, args...)
 	if err != nil {
 		return sourceError(err)
 	}
-	defer rows.Close()
+	defer closeRows()
 	for rows.Next() {
 		values, err := reader.Scan(rows)
 		if err != nil {

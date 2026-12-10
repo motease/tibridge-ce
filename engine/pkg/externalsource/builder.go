@@ -398,6 +398,9 @@ func (b *Builder) image(target *TargetTable, rule *ResolvedRule, cols []Column, 
 		if rule.TargetManaged(col.Name.O) {
 			return nil, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf("%s: source column %s maps to platform-managed column %s", rule.Source, c.Name, col.Name.O))
 		}
+		if !c.Null && target.UTCText[name] {
+			c.Value += " +00:00"
+		}
 		d, err := b.conv.TableDatum(targetName(target), col, c)
 		if err != nil {
 			return nil, err

@@ -196,6 +196,10 @@ var (
 		"external source value conversion failed: %s",
 		errors.RFCCodeText("CDC:ErrExternalSourceConvertValue"),
 	)
+	ErrExternalSourcePrecisionLoss = errors.Normalize(
+		"external source precision loss: %s",
+		errors.RFCCodeText("CDC:ErrExternalSourcePrecisionLoss"),
+	)
 	ErrExternalSourceTargetTable = errors.Normalize(
 		"external source target table %s is invalid: %s",
 		errors.RFCCodeText("CDC:ErrExternalSourceTargetTable"),

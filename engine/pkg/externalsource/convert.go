@@ -40,6 +40,9 @@ import (
 // need, and JSON numbers to what TiDB keeps.
 type Converter struct {
 	Binary BinaryEncoding
+	// AllowNonFiniteFloats preserves NaN and infinities for a sink whose
+	// floating-point columns can represent them.
+	AllowNonFiniteFloats bool
 	// Location, when set, converts a time with a UTC offset, such as an
 	// Oracle TIMESTAMP WITH TIME ZONE, to its wall clock in Location: the
 	// sink time zone, in which the applier writes times.
@@ -156,11 +159,18 @@ func (c *Converter) TableDatum(table string, col *model.ColumnInfo, v Column) (t
 		// float, and so rejects the shortest text of the largest float.
 		if ft.GetDecimal() == types.UnspecifiedLength && !mysql.HasUnsignedFlag(ft.GetFlag()) {
 			f, err := strconv.ParseFloat(strings.TrimSpace(v.Value), 32)
-			if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			if err != nil || !c.AllowNonFiniteFloats && (math.IsNaN(f) || math.IsInf(f, 0)) {
 				return types.Datum{}, errors.ErrExternalSourceConvertValue.GenWithStackByArgs(
 					fmt.Sprintf("column %s: %s is not a value of %s", col.Name.O, shortValue(v.Value), ft.String()))
 			}
 			return types.NewFloat32Datum(float32(f)), nil
+		}
+	case mysql.TypeDouble:
+		if c.AllowNonFiniteFloats {
+			f, err := strconv.ParseFloat(strings.TrimSpace(v.Value), 64)
+			if err == nil && (math.IsNaN(f) || math.IsInf(f, 0)) {
+				return types.NewFloat64Datum(f), nil
+			}
 		}
 	case mysql.TypeNewDecimal:
 		if !decimalText(v.Value) {

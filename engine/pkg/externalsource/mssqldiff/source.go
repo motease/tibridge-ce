@@ -126,7 +126,7 @@ func (s *session) Describe(ctx context.Context, source string) (*tablediff.Table
 		}
 		d.Columns = append(d.Columns, tablediff.Column{
 			Name: c.Name, Type: displayType(c), Info: c, CutsTime: c.CutsTime(),
-			Offset: c.DataType == "datetimeoffset",
+			RejectTimePrecisionLoss: c.CutsTime(), Offset: c.DataType == "datetimeoffset",
 		})
 	}
 	return d, nil
@@ -217,17 +217,9 @@ func (s *session) query(ctx context.Context, stmt string, args []any, cols []*ms
 			if v == nil {
 				continue
 			}
-			text, err := mssqlcdc.Value(cols[i], v, s.src.loc)
+			text, err := mssqlcdc.ExactValue(cols[i], v, s.src.loc)
 			if err != nil {
 				return errors.WrapError(errors.ErrExternalSourceConvertValue, err, cols[i].Name)
-			}
-			if at, ok := v.(time.Time); ok {
-				switch {
-				case cols[i].DataType == "datetimeoffset":
-					text = mssqlcdc.OffsetTime(cols[i], at)
-				case cols[i].CutsTime():
-					text = mssqlcdc.ExactTime(cols[i], at, s.src.loc)
-				}
 			}
 			if keys[i] {
 				if err := checkKeyText(cols[i], text); err != nil {

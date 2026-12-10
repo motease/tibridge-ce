@@ -102,7 +102,7 @@ func prepareFingerprint(ctx context.Context, o *Options, target *sql.DB, mapping
 	digest := sha256.Sum256(raw)
 	var repair *oraclefingerprint.RepairConfig
 	if o.fingerprintRepair {
-		conv := captureConverter(mapping, &Capture{ExactNumbers: true})
+		conv := o.captureConverter(mapping, &Capture{ExactNumbers: true})
 		builder := externalsource.NewBuilder(router, schemas, conv, mapping.SchemaDrift, o.TxnSplitRows)
 		repair = &oraclefingerprint.RepairConfig{
 			ScanTarget: fingerprintTargetReader(target, router, schemas), RowHash: builder.RowHash,

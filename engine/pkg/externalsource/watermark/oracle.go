@@ -401,7 +401,7 @@ func (o *Oracle) read(ctx context.Context, t *Table, columns []string, mark *Str
 	if mark != nil {
 		list += ", " + o.markExpr(t, *mark, markColumn(o, t, *mark))
 	}
-	query := "SELECT " + list + " FROM " + o.from(t) + " W"
+	from := o.from(t) + " W"
 	if where != "" {
 		if t.MarkIndex != "" {
 			// The cursor of the windows is shared, and its plan made for
@@ -411,26 +411,26 @@ func (o *Oracle) read(ctx context.Context, t *Table, columns []string, mark *Str
 			if o.Dameng {
 				sep = ", "
 			}
-			query = "SELECT /*+ INDEX(W" + sep + o.Quote(t.MarkIndex) + ") */ " + query[len("SELECT "):]
+			list = "/*+ INDEX(W" + sep + o.Quote(t.MarkIndex) + ") */ " + list
 		}
-		query += " WHERE " + where
+		from += " WHERE " + where
 	}
 	if len(order) > 0 {
 		quoted := make([]string, len(order))
 		for i, column := range order {
 			quoted[i] = o.Quote(column)
 		}
-		query += " ORDER BY " + strings.Join(quoted, ", ")
+		from += " ORDER BY " + strings.Join(quoted, ", ")
 	}
 	params := make([]any, len(args))
 	for i, a := range args {
 		params[i] = a
 	}
-	rows, err := db.QueryContext(ctx, query, params...)
+	rows, closeRows, err := reader.QueryRows(ctx, db, "SELECT "+list+" FROM "+from, from, false, params...)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer closeRows()
 	var buffered *oracleReadBuffer
 	consume := fn
 	if o.ReleaseBeforeCallback {
@@ -465,6 +465,7 @@ func (o *Oracle) read(ctx context.Context, t *Table, columns []string, mark *Str
 	if err := rows.Close(); err != nil {
 		return err
 	}
+	closeRows()
 	if buffered != nil {
 		return buffered.replay(ctx, fn)
 	}

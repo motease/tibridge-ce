@@ -27,8 +27,11 @@ import (
 // source column names, and its time columns whose values lose digits below
 // a microsecond in the target.
 type cutObject struct {
-	key  []string
-	cuts []cutColumn
+	key              []string
+	cuts             []cutColumn
+	xmlColumns       []string
+	utcColumns       []cutColumn
+	zonedTextColumns []string
 }
 
 type cutColumn struct{ name, typ string }

@@ -456,6 +456,9 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 			}
 		default:
 			asIs := CurrentSnapshot(start.Position)
+			if err := m.checkSnapshotProjection(lobs); err != nil {
+				return err
+			}
 			var h *hybrid
 			if m.hybridEligible(asIs) {
 				// the stream starts now, and the objects stream as they are

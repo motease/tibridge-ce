@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/externalsource"
 	"github.com/pingcap/ticdc/pkg/externalsource/oraclelogminer"
+	"github.com/pingcap/ticdc/pkg/externalsource/oracleschema"
 	"github.com/pingcap/ticdc/pkg/externalsource/tablediff"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -245,11 +246,10 @@ func (t *table) keyDatums(keys [][]externalsource.Column) ([][]types.Datum, erro
 	return out, nil
 }
 
-// describeOracle lists the columns of an Oracle table or View that the
-// snapshot copies: virtual and hidden columns are not replicated.
+// describeOracle lists the same columns that the Oracle snapshot copies.
 func describeOracle(ctx context.Context, conn *sql.Conn, owner, name string) ([]oracleColumn, error) {
 	rows, err := conn.QueryContext(ctx, `SELECT COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLS
- WHERE OWNER = :1 AND TABLE_NAME = :2 AND HIDDEN_COLUMN = 'NO' AND VIRTUAL_COLUMN = 'NO' ORDER BY COLUMN_ID`, owner, name)
+ WHERE OWNER = :1 AND TABLE_NAME = :2 AND `+oracleschema.ReplicatedColumnsSQL+` ORDER BY COLUMN_ID`, owner, name)
 	if err != nil {
 		return nil, oracleError(err, "describe "+owner+"."+name)
 	}
@@ -662,11 +662,13 @@ func (t *table) readOracle(ctx context.Context, conn *sql.Conn, where string, ar
 	if err != nil {
 		return errors.WrapError(errors.ErrExternalSourceInvalidConfig, err, t.source)
 	}
-	rows, err := conn.QueryContext(ctx, t.oracleSelect(reader, where), args...)
+	query := t.oracleSelect(reader, where)
+	from := strings.TrimPrefix(query, "SELECT "+reader.SelectList()+" FROM ")
+	rows, closeRows, err := reader.QueryRows(ctx, conn, query, from, t.asOf != "", args...)
 	if err != nil {
 		return wrap(err)
 	}
-	defer rows.Close()
+	defer closeRows()
 	for rows.Next() {
 		cols, err := reader.Scan(rows)
 		if err != nil {

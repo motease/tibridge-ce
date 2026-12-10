@@ -39,7 +39,7 @@ func (a *assembler) xmlOperation(r minedRow) error {
 	if lt == nil {
 		return errUndecodable(fmt.Sprintf("XML operation on %s without LOB metadata at SCN %d", table, r.SCN))
 	}
-	if lt.mode == lobSkip || r.Rollback {
+	if lt.mode == lobSkip || !lt.hasXML || r.Rollback {
 		return nil // A committed row read sees the result of partial rollback.
 	}
 	t := a.txn(r.XID, r.SCN)
@@ -78,9 +78,12 @@ func (a *assembler) xmlOperation(r minedRow) error {
 	return nil
 }
 
-// Oracle uses a table alias in the SQL_REDO of XML changes. Only the declared
-// alias can qualify columns; arbitrary SQL expressions remain unsupported.
-func (p *redoParser) updateAlias() error {
+// Oracle can put an alias before SET or WHERE in the SQL_REDO of XML changes.
+// Only the declared alias can qualify columns.
+func (p *redoParser) tableAlias(clause string) error {
+	if p.keywords(clause) {
+		return nil
+	}
 	p.space()
 	if p.peek() == '"' {
 		var err error
@@ -95,8 +98,8 @@ func (p *redoParser) updateAlias() error {
 		}
 		p.alias = p.s[start:p.pos]
 	}
-	if p.alias == "" || !p.keywords("set") {
-		return p.errorf("expected update alias and set")
+	if p.alias == "" || !p.keywords(clause) {
+		return p.errorf("expected %s or table alias followed by %s", clause, clause)
 	}
 	return nil
 }

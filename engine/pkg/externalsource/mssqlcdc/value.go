@@ -19,11 +19,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pingcap/ticdc/pkg/errors"
 )
 
 // Value is the text of a value the driver read, in the form the TiDB
-// converter parses. Time values keep at most 6 fraction digits, TiDB's most:
-// the 100ns digit of datetime2(7) and time(7) values is truncated.
+// converter parses. Time values with a nonzero 100ns digit are rejected by
+// this microsecond conversion. ExactValue retains it for existing text mappings.
 // datetimeoffset values are converted to loc, the time zone of the target
 // sessions. Binary values hold their raw bytes.
 func Value(c *Column, v any, loc *time.Location) (string, error) {
@@ -41,6 +43,12 @@ func Value(c *Column, v any, loc *time.Location) (string, error) {
 		}
 		return strconv.FormatFloat(v, 'g', -1, 64), nil
 	case time.Time:
+		if c.CutsTime() && v.Nanosecond()%1000 != 0 {
+			text, _ := ExactValue(c, v, loc)
+			return "", errors.ErrExternalSourcePrecisionLoss.GenWithStackByArgs(fmt.Sprintf(
+				"column %s (%s): value %q has more than six fractional digits; manual confirmation required before changing the target mapping",
+				c.Name, TypeText(*c), text))
+		}
 		return timeText(c, v, loc, min(int(c.Scale), 6)), nil
 	case string:
 		return v, nil
@@ -83,8 +91,7 @@ var timeLayouts = [8]string{
 	"2006-01-02 15:04:05.0000000",
 }
 
-// ExactTime is the text of a time value as Value writes it, with every
-// fraction digit: Value cuts the 100ns digit of a scale of 7.
+// ExactTime is the text of a time value with every source fraction digit.
 func ExactTime(c *Column, t time.Time, loc *time.Location) string {
 	return timeText(c, t, loc, min(int(c.Scale), len(timeLayouts)-1))
 }

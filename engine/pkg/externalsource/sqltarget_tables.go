@@ -42,9 +42,10 @@ import (
 // sqltarget.Options.CarrierIsTarget.
 type SQLTargetTables struct {
 	// Validate checks source constraints before target types become row carriers.
-	Validate func(*sqltarget.TargetTable) error
-	dialect  sqltarget.Dialect
-	db       *sql.DB
+	Validate   func(*sqltarget.TargetTable) error
+	UTCColumns map[string]map[string]bool
+	dialect    sqltarget.Dialect
+	db         *sql.DB
 
 	mu     sync.Mutex
 	nextID int64
@@ -79,12 +80,14 @@ func (s *SQLTargetTables) Get(ctx context.Context, schema, table string) (*Targe
 			return nil, err
 		}
 	}
-	info := CarrierTableInfo(t, s.nextID)
+	utc := s.UTCColumns[key]
+	info := carrierTableInfo(t, s.nextID, utc)
 	target, err := NewTargetTable(t.Schema, info)
 	if err != nil {
 		return nil, err
 	}
 	target.Target = t
+	target.UTCText = utc
 	s.nextID++
 	s.tables[key] = target
 	return target, nil
@@ -102,6 +105,10 @@ func (s *SQLTargetTables) Invalidate(schema, table string) {
 // target become unique indexes, so that the first one on NOT NULL columns
 // is the handle key.
 func CarrierTableInfo(t *sqltarget.TargetTable, id int64) *model.TableInfo {
+	return carrierTableInfo(t, id, nil)
+}
+
+func carrierTableInfo(t *sqltarget.TargetTable, id int64, utc map[string]bool) *model.TableInfo {
 	info := &model.TableInfo{
 		ID:      id,
 		Name:    ast.NewCIStr(t.Name),
@@ -114,7 +121,11 @@ func CarrierTableInfo(t *sqltarget.TargetTable, id int64) *model.TableInfo {
 		if c.Generated {
 			continue
 		}
-		ft := carrierType(c.Type)
+		typ := c.Type
+		if utc[strings.ToUpper(c.Name)] {
+			typ = ir.Type{Kind: ir.KindString}
+		}
+		ft := carrierType(typ)
 		if !c.Nullable {
 			ft.AddFlag(mysql.NotNullFlag)
 		}

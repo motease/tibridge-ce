@@ -425,7 +425,7 @@ func writeDatafileLoad(ctx context.Context, o *Options, db *sql.DB, mapping *ext
 	router *externalsource.Router, set *oracledatafile.Set, tables []*datafileLoadTable, dict *oracleexport.Dict,
 	scn uint64, blocks int64, assume bool,
 ) (*oracledatafile.Result, error) {
-	conv := captureConverter(mapping, &Capture{})
+	conv := o.captureConverter(mapping, &Capture{})
 	conv.Location = time.UTC
 	if name, err := sinkTimeZone(o.SinkURI); err != nil {
 		return nil, err

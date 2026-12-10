@@ -16,6 +16,18 @@ import (
 
 const twoStructureErrors = `[CDC:ErrExternalSourceInvalidConfig]external source invalid config: [initial_structure_failed] [{"object":"db.one","reason":"missing column id"},{"object":"db.three","reason":"invalid key [b,a]"}]`
 
+func TestPrecisionLossStopsAutomaticRestart(t *testing.T) {
+	const reason = `the initial snapshot is incomplete: [CDC:ErrSQLTargetConvertValue] table dst.t: [CDC:ErrExternalSourcePrecisionLoss] column value; manual confirmation required`
+	line := fmt.Sprintf("[ERROR] [\"applier exited with error\"] [error=%q]", reason)
+	if got := taskCorrectionFromLog(line); got != reason {
+		t.Fatalf("got correction %q, want %q", got, reason)
+	}
+	r := &runner{}
+	if r.restartDue(Task{State: "failed", AutoResume: true, KeepAlive: true, LastExitReason: reason}) {
+		t.Fatal("precision loss must wait for manual correction")
+	}
+}
+
 func TestStructureFailuresStopRunner(t *testing.T) {
 	if os.Getenv("TIBRIDGE_TEST_STRUCTURE_CHILD") == "1" {
 		fmt.Fprintln(os.Stderr, twoStructureErrors)

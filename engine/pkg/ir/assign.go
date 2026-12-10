@@ -160,8 +160,14 @@ func Assignable(src, dst Type) (ok bool, reason string) {
 		}
 		return intTo(Type{Kind: KindInt, Bits: 8}, dst)
 	case KindInterval:
-		if dst.Kind == KindInterval {
+		switch dst.Kind {
+		case KindInterval:
 			return fracAtLeast(src, dst)
+		case KindString:
+			// An interval has bounded month, day and microsecond fields.
+			// The 100-character text used by the Oracle and SQL Server
+			// dialects has room for all digits, signs and field labels.
+			return lengthAtLeast(dst, 100)
 		}
 	case KindUUID:
 		switch dst.Kind {

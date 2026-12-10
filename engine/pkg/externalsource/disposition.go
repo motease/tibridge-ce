@@ -118,6 +118,9 @@ func Classify(err error) Disposition {
 	if err == nil {
 		return RetryOperation
 	}
+	if errors.Is(err, errors.ErrExternalSourcePrecisionLoss) {
+		return Fatal
+	}
 	var c Classifier
 	if errors.As(err, &c) {
 		return c.Disposition()

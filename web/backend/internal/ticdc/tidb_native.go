@@ -442,7 +442,7 @@ type nativeClusterMember struct {
 	StatusAddress string
 }
 
-func sqlClusterMembers(ctx context.Context, db *sql.DB, kind string) ([]nativeClusterMember, error) {
+func sqlClusterMembers(ctx context.Context, db targetQuerier, kind string) ([]nativeClusterMember, error) {
 	query := "SELECT INSTANCE, STATUS_ADDRESS FROM information_schema.CLUSTER_INFO WHERE TYPE='pd'"
 	if kind == "ticdc" {
 		query = "SELECT INSTANCE, STATUS_ADDRESS FROM information_schema.CLUSTER_INFO WHERE TYPE='ticdc'"
@@ -485,7 +485,7 @@ func clusterMemberAddresses(members []nativeClusterMember) []string {
 	return addresses
 }
 
-func sqlPDAddresses(ctx context.Context, db *sql.DB) ([]string, error) {
+func sqlPDAddresses(ctx context.Context, db targetQuerier) ([]string, error) {
 	members, err := sqlClusterMembers(ctx, db, "pd")
 	if err != nil {
 		return nil, err
@@ -497,7 +497,7 @@ func sqlPDAddresses(ctx context.Context, db *sql.DB) ([]string, error) {
 	return addresses, nil
 }
 
-func sqlClusterID(ctx context.Context, db *sql.DB) (uint64, error) {
+func sqlClusterID(ctx context.Context, db targetQuerier) (uint64, error) {
 	addresses, err := sqlPDAddresses(ctx, db)
 	if err != nil {
 		return 0, err

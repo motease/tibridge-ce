@@ -56,7 +56,6 @@ type Controller struct {
 	resyncMu           sync.Mutex
 	resyncChallenges   map[string]resyncChallenge
 	resyncNow          func() time.Time
-	resyncReset        func(context.Context, Task) error
 	baselineProbe      func(context.Context, Task) (baselineEvidence, error)
 }
 
@@ -121,7 +120,6 @@ func NewController(binary, dir, prometheus string) (*Controller, error) {
 	}
 	c := &Controller{store: s, dataSources: dataSources, runner: newRunner(s, absoluteBinary), ownership: ownership, prometheus: configuredURL, oracleMetrics: oracleMetrics, statisticsRun: make(map[string]chan struct{}), statistics: make(map[string]TaskStatistics), statisticsAt: make(map[string]time.Time), client: &http.Client{Timeout: 8 * time.Second, Transport: prometheusTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, resyncChallenges: make(map[string]resyncChallenge), resyncNow: time.Now}
 	s.initializeCheckpoint = initializeTaskCheckpoint
-	c.resyncReset = c.resetTargetForFullSync
 	c.runner.configureSharedCapture(c)
 
 	if err := c.initializeEditionRuntime(absoluteDir); err != nil {

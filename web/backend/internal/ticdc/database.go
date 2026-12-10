@@ -778,15 +778,19 @@ type Checkpoint struct {
 	UpdatedAt          string   `json:"updated_at"`
 }
 
-func checkpointRowSQL(t Task, includeSourceCommitTime bool) string {
-	const tableName = "external_source_checkpoint"
+func checkpointTableSQL(t Task, tableName string) string {
 	schema := targetCheckpointSchema(t)
-	table := targetTableSQL(t, schema, tableName)
+	if targetEngine(t) == "oracle" {
+		// The Oracle engine quotes its internal table names in lowercase.
+		return quoteTargetIdentifier(schema, `"`) + "." + quoteTargetIdentifier(tableName, `"`)
+	}
+	return targetTableSQL(t, schema, tableName)
+}
+
+func checkpointRowSQL(t Task, includeSourceCommitTime bool) string {
+	table := checkpointTableSQL(t, "external_source_checkpoint")
 	fields := "position_file,position_offset,commit_seq"
 	if targetEngine(t) == "oracle" {
-		// The Oracle checkpoint store quotes its lowercase table name and uses
-		// NUMBER(20) for both counters. Match its name and read the exact digits.
-		table = `"` + strings.ReplaceAll(schema, `"`, `""`) + `"."` + tableName + `"`
 		fields = "position_file,TO_CHAR(position_offset),TO_CHAR(commit_seq)"
 	}
 	if includeSourceCommitTime {

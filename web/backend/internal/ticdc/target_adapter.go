@@ -71,20 +71,21 @@ func openTaskTarget(ctx context.Context, task Task, password string) (*sql.DB, e
 	return openDB(ctx, targetEngine(task), endpoint)
 }
 
+func quoteTargetIdentifier(name, delimiter string) string {
+	return delimiter + strings.ReplaceAll(name, delimiter, delimiter+delimiter) + delimiter
+}
+
 func targetTableSQL(task Task, schema, table string) string {
-	quote := func(name, delimiter string) string {
-		return delimiter + strings.ReplaceAll(name, delimiter, delimiter+delimiter) + delimiter
-	}
 	switch targetEngine(task) {
 	case "oracle":
-		return quote(strings.ToUpper(schema), `"`) + "." + quote(strings.ToUpper(table), `"`)
+		return quoteTargetIdentifier(strings.ToUpper(schema), `"`) + "." + quoteTargetIdentifier(strings.ToUpper(table), `"`)
 	case "postgres":
-		return quote(schema, `"`) + "." + quote(table, `"`)
+		return quoteTargetIdentifier(schema, `"`) + "." + quoteTargetIdentifier(table, `"`)
 	case "mssql":
 		bracket := func(name string) string { return "[" + strings.ReplaceAll(name, "]", "]]") + "]" }
 		return bracket(schema) + "." + bracket(table)
 	default:
-		return quote(schema, "`") + "." + quote(table, "`")
+		return quoteTargetIdentifier(schema, "`") + "." + quoteTargetIdentifier(table, "`")
 	}
 }
 
@@ -196,8 +197,10 @@ func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, passwor
 	}
 	connected.OK, connected.Detail = true, "目标库连接已验证"
 	result := []Check{connected}
-	if conflicts := sourceTargetOverlaps(task); len(conflicts) != 0 && sourceTargetSameDatabase(ctx, task, source, db, targetContainer) {
-		return append(result, Check{Name: "源库与目标库对象隔离", Detail: "源表和目标表重合: " + strings.Join(conflicts, "、")})
+	if conflicts := sourceTargetOverlaps(task); len(conflicts) != 0 {
+		if same, _ := sourceTargetDatabaseIdentity(ctx, task, source, db, targetContainer); same {
+			return append(result, Check{Name: "源库与目标库对象隔离", Detail: "源表和目标表重合: " + strings.Join(conflicts, "、")})
+		}
 	}
 	if externalAutoTarget(task) || nativeTiDBTask(task) && targetTableMode(task) == TargetTableModeManaged {
 		return result
@@ -205,9 +208,14 @@ func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, passwor
 	return append(result, nonTiDBTargetTablesCheck(ctx, db, task, password))
 }
 
+type targetQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 // Oracle 11g has no multitenant container attribute. Confirm the server
 // version before treating an unavailable attribute as a non-CDB.
-func oracleSessionContainer(ctx context.Context, db *sql.DB) (string, error) {
+func oracleSessionContainer(ctx context.Context, db targetQuerier) (string, error) {
 	var name sql.NullString
 	err := db.QueryRowContext(ctx, "SELECT SYS_CONTEXT('USERENV','CON_NAME') FROM dual").Scan(&name)
 	if err == nil && name.Valid && name.String != "" {
@@ -226,7 +234,7 @@ func oracleSessionContainer(ctx context.Context, db *sql.DB) (string, error) {
 
 // Resolve the exact configured spelling first, then accept one unambiguous
 // Oracle dictionary match for legacy tasks with unquoted names.
-func oracleMappedTarget(ctx context.Context, db *sql.DB, schema, table string) (string, string, error) {
+func oracleMappedTarget(ctx context.Context, db targetQuerier, schema, table string) (string, string, error) {
 	rows, err := db.QueryContext(ctx, `SELECT OWNER,TABLE_NAME FROM ALL_TABLES WHERE UPPER(OWNER)=UPPER(:1) AND UPPER(TABLE_NAME)=UPPER(:2) AND TEMPORARY='N'`, schema, table)
 	if err != nil {
 		return "", "", err
@@ -255,7 +263,7 @@ func oracleMappedTarget(ctx context.Context, db *sql.DB, schema, table string) (
 	return "", "", fmt.Errorf("目标 %s.%s 匹配多个仅大小写不同的表，请使用实际名称", schema, table)
 }
 
-func nonTiDBTargetTablesCheck(ctx context.Context, db *sql.DB, task Task, password string) Check {
+func nonTiDBTargetTablesCheck(ctx context.Context, db targetQuerier, task Task, password string) Check {
 	engine := targetEngine(task)
 	check := Check{Name: engineLabel(engine) + " 目标表"}
 	var query string
@@ -301,6 +309,10 @@ func nonTiDBTargetTablesCheck(ctx context.Context, db *sql.DB, task Task, passwo
 }
 
 func sourceTargetOverlaps(task Task) []string {
+	return sourceTargetOverlapsWith(task, resyncTargets(task))
+}
+
+func sourceTargetOverlapsWith(task Task, targets []resyncRelation) []string {
 	if task.Engine != targetEngine(task) {
 		return nil
 	}
@@ -312,63 +324,84 @@ func sourceTargetOverlaps(task Task) []string {
 		}
 	}
 	var overlaps []string
-	for _, object := range task.Objects {
-		target := object.TargetSchema + "." + object.TargetTable
-		if sources[strings.ToLower(target)] {
-			overlaps = append(overlaps, target)
+	for _, target := range targets {
+		if sources[strings.ToLower(target.name())] {
+			overlaps = append(overlaps, target.name())
 		}
 	}
 	return overlaps
 }
 
-// Use server identity when visible so aliases do not accidentally route writes
-// back to their capture tables. Owners without identity privileges can still
-// use separately addressed instances.
-func sourceTargetSameDatabase(ctx context.Context, task Task, source Endpoint, target *sql.DB, targetContainer string) bool {
+// Keep a failed lookup distinct from a proof that the databases differ.
+func sourceTargetDatabaseIdentity(ctx context.Context, task Task, source Endpoint, target targetQuerier, targetContainer string) (bool, error) {
 	var identityQuery string
 	sameAddress := targetEndpointKey(source) == targetEndpointKey(task.Target)
 	switch task.Engine {
+	case "tidb":
+		if sameAddress {
+			return true, nil
+		}
+		db, err := openDB(ctx, task.Engine, source)
+		if err != nil {
+			return false, err
+		}
+		defer db.Close()
+		sourceID, err := sqlClusterID(ctx, db)
+		if err != nil {
+			return false, err
+		}
+		targetID, err := sqlClusterID(ctx, target)
+		return sourceID == targetID, err
 	case "mysql":
 		identityQuery = "SELECT @@server_uuid"
 	case "postgres":
 		if source.Database != task.Target.Database {
-			return false
+			return false, nil
 		}
 		identityQuery = "SELECT system_identifier::text FROM pg_control_system()"
 	case "mssql":
 		if !strings.EqualFold(source.Database, task.Target.Database) {
-			return false
+			return false, nil
 		}
 		identityQuery = "SELECT CONVERT(varchar(36), database_guid) FROM sys.database_recovery_status WHERE database_id=DB_ID()"
 	case "oracle":
 		if source.PDB != "" {
 			if !strings.EqualFold(source.PDB, targetContainer) {
-				return false
+				return false, nil
 			}
 		} else if !strings.EqualFold(source.Service, task.Target.Service) {
 			sameAddress = false
 		}
 		identityQuery = "SELECT TO_CHAR(DBID) FROM V$DATABASE"
 	default:
-		return false
+		return false, fmt.Errorf("不支持核对 %s 数据库身份", task.Engine)
 	}
 	if sameAddress {
-		return true
+		return true, nil
 	}
 	db, err := openDB(ctx, task.Engine, source)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer db.Close()
 	if task.Engine == "oracle" && source.PDB == "" {
 		sourceContainer, err := oracleSessionContainer(ctx, db)
-		if err != nil ||
-			!strings.EqualFold(sourceContainer, targetContainer) {
-			return false
+		if err != nil {
+			return false, err
+		}
+		if !strings.EqualFold(sourceContainer, targetContainer) {
+			return false, nil
 		}
 	}
 	var sourceID, targetID string
-	return db.QueryRowContext(ctx, identityQuery).Scan(&sourceID) == nil &&
-		target.QueryRowContext(ctx, identityQuery).Scan(&targetID) == nil &&
-		sourceID != "" && sourceID == targetID
+	if err := db.QueryRowContext(ctx, identityQuery).Scan(&sourceID); err != nil {
+		return false, err
+	}
+	if err := target.QueryRowContext(ctx, identityQuery).Scan(&targetID); err != nil {
+		return false, err
+	}
+	if sourceID == "" || targetID == "" {
+		return false, errors.New("数据库未返回实例标识")
+	}
+	return sourceID == targetID, nil
 }

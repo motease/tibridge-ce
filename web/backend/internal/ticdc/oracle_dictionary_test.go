@@ -137,14 +137,15 @@ func TestOracleDictionaryExplicitResync(t *testing.T) {
 	}
 	r := dictionaryRunner(t, s, dictionaryHelp)
 	resetFailed := errors.New("reset failed")
-	if err := r.fullResync(context.Background(), task.ID, func(context.Context, Task) error { return resetFailed }); !errors.Is(err, resetFailed) {
+	current, _ := s.get(task.ID)
+	if err := r.fullResync(context.Background(), task.ID, resyncFingerprint(current), resyncTargets(current), nil, func(context.Context, Task) error { return resetFailed }); !errors.Is(err, resetFailed) {
 		t.Fatalf("expected interrupted reset: %v", err)
 	}
-	current, _ := s.get(task.ID)
+	current, _ = s.get(task.ID)
 	if !current.ResyncPending || current.oracleDictionaryGeneration != "" {
 		t.Fatal("incomplete reset allowed a new dictionary generation")
 	}
-	if err := r.fullResync(context.Background(), task.ID, func(context.Context, Task) error { return nil }); err != nil {
+	if err := r.fullResync(context.Background(), task.ID, resyncFingerprint(current), resyncTargets(current), nil, func(context.Context, Task) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	checkDictionaryWorker(t, r, task.ID, true)

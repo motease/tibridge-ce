@@ -24,7 +24,7 @@ import (
 const maxTargetTableDDLBytes = 256 * 1024
 
 var errManagedOracleTargetDDL = errors.New("Oracle 受管字典任务的结构修复需要恢复完整目标表或显式重新全量同步")
-var errPrecreatedTargetDDL = errors.New("当前目标库由用户预建和维护，Web 不执行自动建表、结构修复或重新全量清表")
+var errPrecreatedTargetDDL = errors.New("当前目标库由用户预建和维护，Web 不执行此项结构修改")
 
 func normalizeTargetTableMode(mode string) string {
 	if mode == "" {

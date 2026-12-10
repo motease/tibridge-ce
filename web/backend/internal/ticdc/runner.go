@@ -49,6 +49,7 @@ type runner struct {
 	scnChecking     map[string]bool
 	baselineChecked map[string]time.Time
 	resyncing       map[string]bool
+	resyncClaims    map[string][]resyncRelation
 	failures        map[string]string
 	closing         bool
 	reconcileEvery  time.Duration
@@ -74,6 +75,7 @@ func newRunner(s *store, cdc string) *runner {
 	r := &runner{store: s, cdc: cdc, processes: make(map[string]map[string]*exec.Cmd), stopping: make(map[string]bool), pausing: make(map[string]bool), shuttingDown: make(map[string]bool), comparing: make(map[string]bool), preflight: make(map[string]bool), restarting: make(map[string]bool), resyncing: make(map[string]bool), failures: make(map[string]string), reconcileEvery: 5 * time.Second, restartBase: 5 * time.Second, restartMax: time.Minute, stableAfter: time.Minute, compareHeartbeat: 10 * time.Second,
 		stopTermAfter: 100 * time.Second, stopKillAfter: 10 * time.Second}
 	r.scnSlots = make(chan struct{}, 2)
+	r.resyncClaims = make(map[string][]resyncRelation)
 	r.scnChecking = make(map[string]bool)
 	r.baselineChecked = make(map[string]time.Time)
 	r.preflightTask = r.defaultTaskPreflight

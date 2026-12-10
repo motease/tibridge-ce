@@ -17,9 +17,23 @@ import (
 
 // Route is the explicit binding that must be used by snapshot and changefeed.
 type Route struct {
-	Source       string `json:"source"`
-	TargetSchema string `json:"target_schema"`
-	TargetTable  string `json:"target_table"`
+	IgnoreTargetColumns []string `json:"ignore_target_columns,omitempty"`
+	Source              string   `json:"source"`
+	TargetSchema        string   `json:"target_schema"`
+	TargetTable         string   `json:"target_table"`
+}
+
+func targetColumns(routes []Route) map[string][]string {
+	var result map[string][]string
+	for _, route := range routes {
+		if len(route.IgnoreTargetColumns) > 0 {
+			if result == nil {
+				result = make(map[string][]string)
+			}
+			result[route.Source] = route.IgnoreTargetColumns
+		}
+	}
+	return result
 }
 
 // Handoff identifies the exact native changefeed that owns future writes.

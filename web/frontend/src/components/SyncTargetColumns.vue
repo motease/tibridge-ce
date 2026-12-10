@@ -14,6 +14,7 @@ const unavailable = computed(() => targetColumnsUnavailable(props.object, props.
     </label>
     <p v-if="unavailable">{{ unavailable }}</p>
     <p v-else>填写目标列名，多个字段用逗号分隔。同步和数据比对忽略这些字段，同主键更新保留原值；目标表没有该列时跳过，不会自动建列。新增行依赖目标列的默认值或允许为空。不能填写唯一键、操作标记列或仍由源端同步的字段。</p>
+    <p v-if="engine === 'tidb' && object.ignoredTargetColumnsText?.trim()">TiDB 源的增量同步需要源端 TiCDC 服务支持下游维护字段。启动预检会检查该能力。</p>
   </div>
 </template>
 

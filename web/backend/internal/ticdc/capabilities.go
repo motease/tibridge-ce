@@ -121,13 +121,17 @@ func checkDeclaredOptions(output []byte, command string, flags ...string) error 
 }
 
 func nativeBootstrapParallelHelp(ctx context.Context, binary string) error {
+	return nativeBootstrapHelp(ctx, binary, "snapshot-concurrency")
+}
+
+func nativeBootstrapHelp(ctx context.Context, binary string, flags ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	output, err := exec.CommandContext(ctx, binary, "cli", "changefeed", "bootstrap-tidb", "--help").CombinedOutput()
 	if err != nil {
 		return err
 	}
-	return checkDeclaredOptions(output, "bootstrap-tidb", "snapshot-concurrency")
+	return checkDeclaredOptions(output, "bootstrap-tidb", flags...)
 }
 
 // New TiCDC distributions run every source command through cdc-source. Older

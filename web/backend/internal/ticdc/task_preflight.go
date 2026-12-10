@@ -56,9 +56,13 @@ func taskBinaryChecks(ctx context.Context, binary string, task Task) (checks []C
 			c.OK = false
 			c.Detail = err.Error()
 		}
-		if task.SnapshotConcurrency > 1 && targetEngine(task) != "tidb" {
-			if err := nativeBootstrapParallelHelp(ctx, binary); err != nil {
-				return []Check{c, {Name: "TiDB 跨库全量并行读取", Detail: err.Error()}}
+		if targetEngine(task) != "tidb" {
+			flags := []string{"snapshot-speed-file"}
+			if task.SnapshotConcurrency > 1 {
+				flags = append(flags, "snapshot-concurrency")
+			}
+			if err := nativeBootstrapHelp(ctx, binary, flags...); err != nil {
+				return []Check{c, {Name: "TiDB 跨库全量读取参数", Detail: err.Error()}}
 			}
 		}
 		return []Check{c}

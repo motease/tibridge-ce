@@ -40,8 +40,13 @@ test('target-owned columns default only for new supported objects and clearing r
   assert.equal(prepareCatalog([], saved, 'app', 'oracle')[0].ignoredTargetColumnsText, '');
   delete saved[0].ignore_target_columns;
   assert.equal(prepareCatalog([], saved, 'app', 'oracle')[0].ignoredTargetColumnsText, '', 'legacy tasks keep their original behavior');
-  for (const [engine, kind] of [['tidb', 'table']]) {
-    assert.equal(prepareCatalog([{ name: 'APP.T', kind }], [], 'app', engine)[0].ignoredTargetColumnsText, '');
+  const tidb = prepareCatalog([{ name: 'app.t', kind: 'table' }], [], 'target', 'tidb', false);
+  tidb[0].checked = true;
+  tidb[0].ignoredTargetColumnsText = 'data_upload_ts， remark';
+  for (const mode of ['log', 'snapshot']) {
+    const saved = buildSyncObjects(tidb, 'tidb', mode);
+    assert.deepEqual(saved[0].ignore_target_columns, ['data_upload_ts', 'remark']);
+    assert.equal(prepareCatalog([], saved, 'target', 'tidb', false)[0].ignoredTargetColumnsText, 'data_upload_ts, remark');
   }
 });
 

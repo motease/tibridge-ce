@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pingcap/ticdc/cmd/cdc/factory"
@@ -29,6 +30,7 @@ const bootstrapTiDBCommand = "bootstrap-tidb"
 
 func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	cfg := tidbbootstrap.Config{Keyspace: common.DefaultKeyspaceName}
+	var speedFile string
 	var pdURL, sourcePasswordFile, sourceTLS, sourceCA, targetURIFile, mappingFile string
 	cmd := &cobra.Command{
 		Use:          bootstrapTiDBCommand,
@@ -44,6 +46,9 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cfg.SnapshotConcurrency < 1 || cfg.SnapshotConcurrency > 8 {
 				return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--snapshot-concurrency must be between 1 and 8")
+			}
+			if speedFile != "" {
+				cfg.SnapshotPacing = bootstrapSnapshotPacing(speedFile)
 			}
 			ctx := cmd.Context()
 			secret, err := readBootstrapFile(sourcePasswordFile, "TiDB source password")
@@ -105,6 +110,7 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	flags.StringVar(&sourcePasswordFile, "source-password-file", "", "file containing the TiDB SQL password")
 	flags.StringVar(&sourceTLS, "source-tls", "", "TiDB SQL TLS mode: verify or unset for local non-TLS")
 	flags.StringVar(&sourceCA, "source-tls-ca", "", "PEM CA file for TiDB SQL TLS verification")
+	flags.StringVar(&speedFile, "snapshot-speed-file", "", "Web task JSON with a live snapshot_speed (low, medium, high)")
 	flags.IntVar(&cfg.SnapshotConcurrency, "snapshot-concurrency", 1, "maximum number of tables to copy concurrently at the fixed start TSO (1-8)")
 	flags.DurationVar(&cfg.ReadTimeout, "source-read-timeout", time.Minute, "timeout for each source SQL read")
 	flags.StringVar(&targetURIFile, "target-uri-file", "", "file containing the PostgreSQL, SQL Server, strict Oracle, MySQL or TiDB sink URI")
@@ -116,6 +122,32 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 		_ = cmd.MarkFlagRequired(name)
 	}
 	return cmd
+}
+
+// Multiple table workers share one policy read per second. Retain the last
+// valid speed if a read coincides with an interrupted task save.
+func bootstrapSnapshotPacing(path string) func() externalsource.SnapshotPacer {
+	var mu sync.Mutex
+	var last time.Time
+	speed := "medium"
+	return func() externalsource.SnapshotPacer {
+		mu.Lock()
+		defer mu.Unlock()
+		if time.Since(last) >= time.Second {
+			last = time.Now()
+			var task struct {
+				Speed string `json:"snapshot_speed"`
+			}
+			if data, err := os.ReadFile(path); err == nil && json.Unmarshal(data, &task) == nil {
+				switch task.Speed {
+				case "low", "medium", "high":
+					speed = task.Speed
+				}
+			}
+		}
+		batch, object := (externalsource.RuntimePolicy{SnapshotSpeed: speed}).SnapshotPauses()
+		return externalsource.SnapshotPacer{BatchPause: batch, ObjectPause: object}
+	}
 }
 
 func readBootstrapFile(path, purpose string) ([]byte, error) {

@@ -47,6 +47,7 @@ const (
 // Options are the choices of the code that creates a sink, as opposed to
 // the operator's, which are in the sink URI.
 type Options struct {
+	IgnoreTargetColumns map[string][]string
 	// ValidateTarget checks source-native constraints unavailable in a target carrier.
 	ValidateTarget func(*TargetTable) error
 	// CarrierIsTarget tells that the row types of the events were made
@@ -64,7 +65,8 @@ type Options struct {
 
 // Config configures the SQL target sink.
 type Config struct {
-	WorkerCount int
+	IgnoreTargetColumns map[string][]string
+	WorkerCount         int
 	// MaxTxnRow bounds the rows one downstream transaction writes.
 	MaxTxnRow int
 	// MaxRetry bounds the attempts of one transaction that fails with a
@@ -87,7 +89,7 @@ type Config struct {
 // NewConfig reads the TiCDC parameters of a sink URI and returns the URI
 // that is left for the driver.
 func NewConfig(sinkURI *url.URL, changefeedID string, opts Options) (*Config, *url.URL, error) {
-	cfg := &Config{
+	cfg := &Config{IgnoreTargetColumns: opts.IgnoreTargetColumns,
 		WorkerCount:  defaultWorkerCount,
 		MaxTxnRow:    defaultMaxTxnRow,
 		MaxRetry:     defaultMaxRetry,

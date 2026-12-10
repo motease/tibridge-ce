@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -99,41 +101,66 @@ func TestNativeBootstrapMySQLUsesAllowedURLOptions(t *testing.T) {
 	}
 }
 
+// Re-exec the test binary as the bootstrap CLI so the argument and handoff
+// contract is exercised on both Windows and Linux.
+func TestMain(m *testing.M) {
+	if dir := os.Getenv("TIBRIDGE_TEST_BOOTSTRAP_DIR"); dir != "" && len(os.Args) > 1 && os.Args[1] == "cli" {
+		if err := bootstrapTestChild(dir, os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func bootstrapTestChild(dir string, args []string) error {
+	flagValue := func(flag string) string {
+		i := slices.Index(args, flag)
+		if i < 0 || i+1 >= len(args) {
+			return ""
+		}
+		return args[i+1]
+	}
+	if strings.Contains(strings.Join(args, " "), "test-secret") || flagValue("--snapshot-concurrency") != "4" ||
+		flagValue("--start-ts") != "412" || flagValue("--snapshot-speed-file") != filepath.Join(dir, "task.json") ||
+		flagValue("--state-file") != filepath.Join(dir, nativeBootstrapFile) {
+		return errors.New("unexpected bootstrap arguments")
+	}
+	target := flagValue("--target-uri-file")
+	info, err := os.Stat(target)
+	if err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0640 {
+		return errors.New("invalid target URI file permissions")
+	}
+	uri, err := os.ReadFile(target)
+	if err != nil || !strings.Contains(string(uri), "postgres://replicator:target-test-secret@target.test:5432/sales") {
+		return errors.New("unexpected URI file")
+	}
+	source, err := os.ReadFile(flagValue("--source-password-file"))
+	if err != nil || string(source) != "source-test-secret" {
+		return errors.New("unexpected source file")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "uri-path"), []byte(target), 0600); err != nil {
+		return err
+	}
+	if _, err := os.Stat(filepath.Join(dir, "fail")); err == nil {
+		return fmt.Errorf("failure: %s %s", uri, source)
+	}
+	task := nativeBootstrapTestTask()
+	return json.NewEncoder(os.Stdout).Encode(nativeBootstrapHandoff{ClusterID: 321, Keyspace: "default", StartTS: 412, FeedID: task.TiDBChangefeedID, Routes: nativeBootstrapRoutes(task)})
+}
+
 func TestNativeBootstrapChildHandoffAndRedaction(t *testing.T) {
 	task := nativeBootstrapTestTask()
 	task.SnapshotConcurrency = 4
 	dir := t.TempDir()
-	binary := filepath.Join(dir, "engine")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("TIBRIDGE_TEST_BOOTSTRAP_DIR", dir)
-	script := `#!/bin/sh
-set -eu
-workers=missing
-while [ "$#" -gt 0 ]; do
-  case "$1" in
-    --snapshot-concurrency) workers="$2"; shift ;;
-    --target-uri-file) target="$2"; shift ;;
-    --source-password-file) source="$2"; shift ;;
-    --start-ts) test "$2" = 412; shift ;;
-    --state-file) test "$2" = "$TIBRIDGE_TEST_BOOTSTRAP_DIR/tidb-native-bootstrap.db"; shift ;;
-    *source-test-secret*|*target-test-secret*) exit 77 ;;
-  esac
-  shift
-done
-test "$workers" = 4
-test "$(cat "$source")" = source-test-secret
-test "$(ls -l "$target" | cut -c1-10)" = "-rw-r-----"
-grep -q 'postgres://replicator:target-test-secret@target.test:5432/sales' "$target"
-printf '%s' "$target" > "$TIBRIDGE_TEST_BOOTSTRAP_DIR/uri-path"
-if [ -e "$TIBRIDGE_TEST_BOOTSTRAP_DIR/fail" ]; then
-  printf 'failure: %s source-test-secret\n' "$(cat "$target")" >&2
-  exit 1
-fi
-printf '%s\n' '{"source_cluster_id":321,"keyspace":"default","start_ts":412,"changefeed":"web-test","routes":[{"source":"sales.orders","target_schema":"public","target_table":"orders"}]}'
-`
-	for name, content := range map[string]string{"engine": script, "source.pwd": "source-test-secret"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0700); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(dir, "source.pwd"), []byte("source-test-secret"), 0600); err != nil {
+		t.Fatal(err)
 	}
 	state := nativeState{FeedID: task.TiDBChangefeedID, ClusterID: 321, StartTS: 412}
 	run := func() error {
@@ -195,14 +222,14 @@ func TestNativeParallelSnapshot(t *testing.T) {
 		reads.ExpectExec("SET SESSION tidb_snapshot='412'").WillReturnResult(sqlmock.NewResult(0, 0))
 	}
 	for _, name := range []string{"orders", "items", "customers"} {
-		task.Objects = append(task.Objects, Object{Source: "app." + name, TargetSchema: "app", TargetTable: name})
+		task.Objects = append(task.Objects, Object{Source: "app." + name, TargetSchema: "archive", TargetTable: name})
 		reads.ExpectQuery("SELECT s.INDEX_NAME").WithArgs("app", name, "app", name).
 			WillReturnRows(sqlmock.NewRows([]string{"INDEX_NAME", "COLUMN_NAME"}).AddRow("PRIMARY", "id"))
 		reads.ExpectQuery("SELECT COLUMN_NAME").WithArgs("app", name).
 			WillReturnRows(sqlmock.NewRows([]string{"COLUMN_NAME"}).AddRow("id"))
 		reads.ExpectQuery("SELECT .* FROM .*" + name + ".* ORDER BY .* LIMIT 256").
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
-		writes.ExpectExec("REPLACE INTO .*" + name).WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
+		writes.ExpectExec("REPLACE INTO " + quoteNativeIdentifier("archive") + "[.]" + quoteNativeIdentifier(name)).WithArgs(int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	}
 	total, err := copyNativeTables(context.Background(), source, target, task, "", 412)
 	if err != nil || total != 3 {
@@ -229,6 +256,7 @@ func TestNativeTiDBRecoveryTargetCluster(t *testing.T) {
 	}
 	feed := nativeFeed{ID: fresh.FeedID, UpstreamID: 11, StartTS: 123, SinkURI: targetSinkURL(task).String()}
 	feed.Config.Filter.Rules = nativeRules(task)
+	feed.Config.Sink.Dispatchers = nativeDispatchers(task)
 	if nativeFeedMatches(feed, fresh, task) {
 		t.Fatal("fresh binding adopted an existing remote feed")
 	}
@@ -438,5 +466,87 @@ func TestNativeBootstrapPauseStatus(t *testing.T) {
 				t.Fatalf("pause created an Engine state file: %v", err)
 			}
 		})
+	}
+}
+
+func TestNativeRetryPolicyPreservesMappedFeed(t *testing.T) {
+	task := nativeBootstrapTestTask()
+	task.TargetEngine = "tidb"
+	for _, minutes := range []int{0, 30, 60} {
+		task.ErrorStuckMinutes = minutes
+		state := nativeState{FeedID: task.TiDBChangefeedID, StartTS: 123, ClusterID: 12, Complete: true}
+		feed := nativeFeed{ID: state.FeedID, StartTS: 123, UpstreamID: 12, CheckpointTS: 234, State: "normal", SinkURI: targetSinkURL(task).String()}
+		feed.Config.Filter.Rules = nativeRules(task)
+		feed.Config.Sink.Dispatchers = nativeDispatchers(task)
+		var updates int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET":
+				json.NewEncoder(w).Encode(feed)
+			case strings.HasSuffix(r.URL.Path, "/pause"):
+				feed.State = "stopped"
+			case r.Method == "PUT":
+				var body struct {
+					Config struct {
+						Duration time.Duration `json:"changefeed_error_stuck_duration"`
+						Sink     struct {
+							Rules []nativeDispatcher `json:"dispatchers"`
+						} `json:"sink"`
+					} `json:"replica_config"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Config.Duration != time.Duration(minutes)*time.Minute ||
+					feed.State != "stopped" || len(body.Config.Sink.Rules) != 1 || body.Config.Sink.Rules[0].TargetSchema != "public" {
+					t.Errorf("wrong retry update for %d minutes: %+v, %v", minutes, body, err)
+				}
+				updates++
+			case strings.HasSuffix(r.URL.Path, "/resume"):
+				feed.State = "normal"
+			default:
+				http.Error(w, "unexpected", 400)
+			}
+		}))
+		err := configureNativeRetries(t.Context(), newNativeHTTP(srv.URL), task, state)
+		srv.Close()
+		if err != nil || updates != 1 || feed.State != "normal" {
+			t.Fatalf("retry policy %d: updates=%d state=%s err=%v", minutes, updates, feed.State, err)
+		}
+	}
+}
+
+func TestNativeTargetColumnsFeedBinding(t *testing.T) {
+	task := nativeBootstrapTestTask()
+	task.Objects[0].IgnoreTargetColumns = []string{"remark"}
+	var feed nativeFeed
+	feed.Config.Sink.Dispatchers = nativeDispatchers(task)
+	if nativeDispatchersMatch(feed, task) {
+		t.Fatal("feed missing the write policy was accepted")
+	}
+	feed.Config.Sink.IgnoreTargetColumns = nativeTargetColumns(task)
+	if !nativeDispatchersMatch(feed, task) {
+		t.Fatal("matching policy was rejected")
+	}
+	task.Objects[0].IgnoreTargetColumns = []string{"different"}
+	if nativeDispatchersMatch(feed, task) {
+		t.Fatal("changed policy was accepted")
+	}
+}
+
+func TestNativeTargetPreparationModes(t *testing.T) {
+	for _, engine := range []string{"tidb", "mysql", "postgres", "mssql", "oracle"} {
+		for _, mode := range []string{TargetTableModeExisting, TargetTableModeAuto, TargetTableModeManaged} {
+			task := nativeBootstrapTestTask()
+			task.Objects[0].IgnoreTargetColumns = []string{"remark"}
+			task.TargetEngine, task.TargetTableMode = engine, mode
+			task.Target.Service = "sales"
+			if mode == TargetTableModeManaged {
+				task.TargetTableDDL = "CREATE TABLE public.orders(id INT PRIMARY KEY)"
+			}
+			if err := validateTaskTarget(task); err != nil {
+				t.Fatalf("%s %s: %v", engine, mode, err)
+			}
+			if err := validateTiDBSourceTask(task); err != nil {
+				t.Fatalf("%s %s: %v", engine, mode, err)
+			}
+		}
 	}
 }

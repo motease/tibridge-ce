@@ -584,6 +584,7 @@ func (c *ReplicaConfig) toInternalReplicaConfigWithOriginConfig(
 		}
 
 		res.Sink = &config.SinkConfig{
+			IgnoreTargetColumns:              c.Sink.IgnoreTargetColumns,
 			DispatchRules:                    dispatchRules,
 			Protocol:                         c.Sink.Protocol,
 			CSVConfig:                        csvConfig,
@@ -971,6 +972,7 @@ func ToAPIReplicaConfig(c *config.ReplicaConfig) *ReplicaConfig {
 		res.Sink = &SinkConfig{
 			Protocol:                         cloned.Sink.Protocol,
 			SchemaRegistry:                   cloned.Sink.SchemaRegistry,
+			IgnoreTargetColumns:              cloned.Sink.IgnoreTargetColumns,
 			DispatchRules:                    dispatchRules,
 			CSVConfig:                        csvConfig,
 			ColumnSelectors:                  columnSelectors,
@@ -1233,6 +1235,7 @@ type Table struct {
 // SinkConfig represents sink config for a changefeed
 // This is a duplicate of config.SinkConfig
 type SinkConfig struct {
+	IgnoreTargetColumns      map[string][]string   `json:"ignore_target_columns,omitempty" toml:"ignore-target-columns"`
 	Protocol                 *string               `json:"protocol,omitempty" toml:"protocol,omitempty"`
 	SchemaRegistry           *string               `json:"schema_registry,omitempty" toml:"schema-registry,omitempty"`
 	CSVConfig                *CSVConfig            `json:"csv,omitempty" toml:"csv,omitempty"`
@@ -1537,13 +1540,14 @@ type ProcessorDetail struct {
 
 // ServerStatus holds some common information of a server
 type ServerStatus struct {
-	Version   string            `json:"version"`
-	GitHash   string            `json:"git_hash"`
-	ID        string            `json:"id"`
-	ClusterID string            `json:"cluster_id"`
-	Pid       int               `json:"pid"`
-	IsOwner   bool              `json:"is_owner"`
-	Liveness  liveness.Liveness `json:"liveness"`
+	SupportsIgnoreTargetColumns bool              `json:"supports_ignore_target_columns,omitempty"`
+	Version                     string            `json:"version"`
+	GitHash                     string            `json:"git_hash"`
+	ID                          string            `json:"id"`
+	ClusterID                   string            `json:"cluster_id"`
+	Pid                         int               `json:"pid"`
+	IsOwner                     bool              `json:"is_owner"`
+	Liveness                    liveness.Liveness `json:"liveness"`
 	// UpstreamID is the cluster ID of the PD of the upstream the server
 	// serves, and PDEndpoints its PD endpoints: those the server was
 	// started with (--pd) and the members PD lists, once each.

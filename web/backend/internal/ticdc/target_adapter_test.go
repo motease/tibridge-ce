@@ -137,7 +137,6 @@ func TestTargetAdmissionPrecreatedTables(t *testing.T) {
 	}{
 		{"unknown target", func(task *Task) { task.TargetEngine = "unknown" }, "不支持的目标库类型"},
 		{"missing database", func(task *Task) { task.Target.Database = "" }, "目标数据库名必填"},
-		{"native bootstrap with inferred schema", func(task *Task) { task.Engine = "tidb"; task.TargetTableMode = TargetTableModeAuto }, "预建"},
 		{"non-log capture", func(task *Task) { task.CaptureMode = CaptureModeWatermark }, "单向日志增量"},
 		{"automatic schema rewrite", func(task *Task) { task.MSSQLAddedColumns = "follow" }, "遇新增列停止"},
 	} {

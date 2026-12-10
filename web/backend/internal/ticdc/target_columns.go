@@ -14,9 +14,6 @@ func validateIgnoreTargetColumns(task Task) error {
 		if len(object.IgnoreTargetColumns) == 0 {
 			continue
 		}
-		if nativeTiDBTask(task) {
-			return fmt.Errorf("TiDB 原生链路暂不支持下游维护字段")
-		}
 		seen := map[string]bool{}
 		for _, column := range object.IgnoreTargetColumns {
 			name := strings.ToLower(column)

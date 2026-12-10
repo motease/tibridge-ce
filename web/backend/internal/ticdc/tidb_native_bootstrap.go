@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -39,9 +40,10 @@ type nativeDispatcher struct {
 }
 
 type nativeBootstrapRoute struct {
-	Source       string `json:"source"`
-	TargetSchema string `json:"target_schema"`
-	TargetTable  string `json:"target_table"`
+	IgnoreTargetColumns []string `json:"ignore_target_columns,omitempty"`
+	Source              string   `json:"source"`
+	TargetSchema        string   `json:"target_schema"`
+	TargetTable         string   `json:"target_table"`
 }
 
 type nativeBootstrapHandoff struct {
@@ -63,7 +65,7 @@ func validNativeBootstrapRoute(object Object) bool {
 func nativeBootstrapRoutes(t Task) []nativeBootstrapRoute {
 	routes := make([]nativeBootstrapRoute, 0, len(t.Objects))
 	for _, o := range t.Objects {
-		routes = append(routes, nativeBootstrapRoute{Source: o.Source, TargetSchema: o.TargetSchema, TargetTable: o.TargetTable})
+		routes = append(routes, nativeBootstrapRoute{IgnoreTargetColumns: o.IgnoreTargetColumns, Source: o.Source, TargetSchema: o.TargetSchema, TargetTable: o.TargetTable})
 	}
 	slices.SortFunc(routes, func(a, b nativeBootstrapRoute) int { return strings.Compare(a.Source, b.Source) })
 	return routes
@@ -91,31 +93,71 @@ func nativeBootstrapFeedMatches(f nativeFeed, s nativeState, t Task) bool {
 	if !slices.Equal(gotRules, nativeRules(t)) {
 		return false
 	}
-	expected := map[string]nativeBootstrapRoute{}
+	return nativeDispatchersMatch(f, t)
+}
+
+func nativeDispatchers(t Task) []nativeDispatcher {
+	rules := []nativeDispatcher{}
 	for _, route := range nativeBootstrapRoutes(t) {
 		if route.Source != route.TargetSchema+"."+route.TargetTable {
-			expected[route.Source] = route
+			rules = append(rules, nativeDispatcher{[]string{route.Source}, route.TargetSchema, route.TargetTable})
 		}
+	}
+	return rules
+}
+
+func nativeTargetColumns(t Task) map[string][]string {
+	var cols map[string][]string
+	for _, o := range t.Objects {
+		if len(o.IgnoreTargetColumns) > 0 {
+			if cols == nil {
+				cols = make(map[string][]string)
+			}
+			cols[o.Source] = o.IgnoreTargetColumns
+		}
+	}
+	return cols
+}
+
+func nativeSinkConfig(t Task) map[string]any {
+	cfg := map[string]any{"dispatchers": nativeDispatchers(t)}
+	if cols := nativeTargetColumns(t); len(cols) > 0 {
+		cfg["ignore_target_columns"] = cols
+	}
+	return cfg
+}
+
+func nativeDispatchersMatch(f nativeFeed, t Task) bool {
+	// A feed can point to the right table and still overwrite columns owned by
+	// the target. Verify its write policy before resuming from its checkpoint.
+	if !maps.EqualFunc(f.Config.Sink.IgnoreTargetColumns, nativeTargetColumns(t), slices.Equal[[]string]) {
+		return false
+	}
+	expected := map[string]nativeDispatcher{}
+	for _, rule := range nativeDispatchers(t) {
+		expected[rule.Matcher[0]] = rule
 	}
 	if len(f.Config.Sink.Dispatchers) != len(expected) {
 		return false
 	}
-	for _, d := range f.Config.Sink.Dispatchers {
-		if len(d.Matcher) != 1 {
+	for _, rule := range f.Config.Sink.Dispatchers {
+		if len(rule.Matcher) != 1 {
 			return false
 		}
-		route, ok := expected[d.Matcher[0]]
-		if !ok || d.TargetSchema != route.TargetSchema || d.TargetTable != route.TargetTable {
+		want, ok := expected[rule.Matcher[0]]
+		if !ok || want.TargetSchema != rule.TargetSchema || want.TargetTable != rule.TargetTable {
 			return false
 		}
-		delete(expected, d.Matcher[0])
+		delete(expected, rule.Matcher[0])
 	}
 	return true
 }
 
 func (h nativeBootstrapHandoff) matches(s nativeState, t Task) bool {
 	return h.ClusterID == s.ClusterID && h.Keyspace == "default" && h.StartTS == s.StartTS &&
-		h.FeedID == s.FeedID && slices.Equal(h.Routes, nativeBootstrapRoutes(t))
+		h.FeedID == s.FeedID && slices.EqualFunc(h.Routes, nativeBootstrapRoutes(t), func(a, b nativeBootstrapRoute) bool {
+		return a.Source == b.Source && a.TargetSchema == b.TargetSchema && a.TargetTable == b.TargetTable && slices.Equal(a.IgnoreTargetColumns, b.IgnoreTargetColumns)
+	})
 }
 
 // After the bootstrap child exits, inspect the Engine's durable create intent.
@@ -178,7 +220,7 @@ func resumeBootstrapFeed(ctx context.Context, c nativeHTTP, s nativeState, t Tas
 	if s.Generation == nil || !nativeBootstrapFeedMatches(f, s, t) {
 		return errors.New("原生 changefeed 已变化，不能从现有检查点恢复")
 	}
-	if f.State == "stopped" {
+	if f.State == "stopped" || f.State == "failed" {
 		return c.request(ctx, "POST", "/api/v2/changefeeds/"+s.FeedID+"/resume", map[string]any{}, nil)
 	}
 	return nil
@@ -218,6 +260,14 @@ func nativeBootstrapSinkURL(t Task, password string) *url.URL {
 		sink.RawQuery = q.Encode()
 	}
 	return sink
+}
+
+// Snapshot pacing is mutable; the sink URI is part of the bootstrap digest.
+func (s nativeState) bootstrapSinkURL(t Task, password string) *url.URL {
+	if s.BootstrapSinkSpeed != nil {
+		t.SnapshotSpeed = *s.BootstrapSinkSpeed
+	}
+	return nativeBootstrapSinkURL(t, password)
 }
 
 func nativeBootstrapStartTS(ctx context.Context, db *sql.DB) (uint64, error) {
@@ -262,13 +312,16 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 			}
 			return errors.New("原生 changefeed 已存在，拒绝覆盖或接管")
 		}
+		if err := prepareNativeCrossTarget(ctx, t, dir, binary, targetPassword); err != nil {
+			return err
+		}
 		tso, err := nativeBootstrapStartTS(ctx, db)
 		if err != nil {
 			return err
 		}
 		s = nativeState{
 			FeedID: t.TiDBChangefeedID, Fingerprint: nativeFingerprint(t), ClusterID: cluster,
-			StartTS: tso, SnapshotTS: tso,
+			StartTS: tso, SnapshotTS: tso, BootstrapSinkSpeed: &t.SnapshotSpeed,
 		}
 		if err = writeNativeState(stateFile, s); err != nil {
 			return err
@@ -278,6 +331,12 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 	}
 	if s.FeedID != t.TiDBChangefeedID || s.Fingerprint != nativeFingerprint(t) || s.ClusterID != cluster || s.StartTS <= 1 {
 		return errors.New("任务端点、对象或源 PD 集群已变化；不能复用原有跨库引导起点")
+	}
+	if s.BootstrapSinkSpeed == nil && !s.Complete {
+		s.BootstrapSinkSpeed = &t.SnapshotSpeed
+		if err := writeNativeState(stateFile, s); err != nil {
+			return err
+		}
 	}
 	defer func() {
 		if ctx.Err() != nil && errors.Is(retErr, context.Canceled) {
@@ -328,6 +387,35 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 	return watchNativeFeed(ctx, c, t, s)
 }
 
+// Prepare once before establishing the snapshot TSO. The bootstrap state owns
+// all later retries: a resume must never recreate a missing target.
+func prepareNativeCrossTarget(ctx context.Context, t Task, dir, binary, password string) error {
+	switch targetTableMode(t) {
+	case TargetTableModeManaged:
+		db, err := openTaskTarget(ctx, t, password)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		return executeManagedDDL(ctx, db, t, password)
+	case TargetTableModeAuto:
+		// TiDB exposes its source catalog over the MySQL SQL interface.
+		t.Engine = "mysql"
+		args := []string{"source", "mysql", "sync", "--create-target-tables", "--prepare-target-tables-only", "--source-id", "tidb:" + t.ID + ":table", "--mapping", filepath.Join(dir, "tables.json")}
+		args = append(args, sourceArgs(t, filepath.Join(dir, "source.pwd"))...)
+		if targetEngine(t) == "oracle" {
+			args = append(args, "--checkpoint-schema", targetCheckpointSchema(t))
+		}
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Env = append(os.Environ(), sinkEnv("mysql")+"="+sinkURI(t, password))
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("自动建表失败: %w: %s", err, RedactPublicText(string(output), password))
+		}
+	}
+	return nil
+}
+
 func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, sourcePassword, targetPassword string, state nativeState) error {
 	mapping := struct {
 		Tables []nativeBootstrapRoute `json:"tables"`
@@ -340,7 +428,7 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 	if err := os.WriteFile(mappingPath, payload, 0600); err != nil {
 		return err
 	}
-	sink := nativeBootstrapSinkURL(t, targetPassword)
+	sink := state.bootstrapSinkURL(t, targetPassword)
 	if sink == nil {
 		return errors.New("TiDB 跨库目标地址不可用")
 	}
@@ -361,6 +449,7 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 		"--source-password-file", filepath.Join(dir, "source.pwd"), "--target-uri-file", secretPath,
 		"--mapping", mappingPath, "--state-file", filepath.Join(dir, nativeBootstrapFile),
 		"--changefeed-id", state.FeedID, "--start-ts", strconv.FormatUint(state.StartTS, 10))
+	cmd.Args = append(cmd.Args, "--snapshot-speed-file", filepath.Join(dir, "task.json"))
 	cmd.Args = append(cmd.Args, snapshotConcurrencyArgs(t, "snapshot-concurrency")...)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 8 * time.Second

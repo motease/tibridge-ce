@@ -67,8 +67,9 @@ func NewBackend(
 		plans:        newPlanCache(opts.CarrierIsTarget),
 		store:        newDDLTsStore(db, d, cfg),
 	}
+	b.plans.ignoreTargetColumns = opts.IgnoreTargetColumns
 	b.plans.validate = opts.ValidateTarget
-	b.verifier = &ddlVerifier{db: db, dialect: d, store: b.store, forceReplicate: opts.ForceReplicate}
+	b.verifier = &ddlVerifier{ignoreTargetColumns: opts.IgnoreTargetColumns, db: db, dialect: d, store: b.store, forceReplicate: opts.ForceReplicate}
 	if cfg.AutoDDL {
 		b.auto = &autoDDL{db: db, dialect: d, forceReplicate: opts.ForceReplicate}
 		b.plans.auto = b.auto

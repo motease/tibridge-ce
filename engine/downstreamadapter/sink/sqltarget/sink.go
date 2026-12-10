@@ -59,12 +59,20 @@ type Sink struct {
 }
 
 // Verify checks that the target is reachable.
+func nativeOptions(cfg *config.ChangefeedConfig) sqltarget.Options {
+	opts := sqltarget.Options{ForceReplicate: cfg.ForceReplicate}
+	if cfg.SinkConfig != nil {
+		opts.IgnoreTargetColumns = cfg.SinkConfig.IgnoreTargetColumns
+	}
+	return opts
+}
+
 func Verify(ctx context.Context, uri *url.URL, cfg *config.ChangefeedConfig) error {
 	d, ok := DialectOf(config.GetScheme(uri))
 	if !ok {
 		return errors.ErrSinkURIInvalid.GenWithStackByArgs(util.MaskSensitiveDataInURIForError(uri.String()))
 	}
-	b, err := sqltarget.NewBackend(ctx, d, cfg.ChangefeedID, uri, sqltarget.Options{ForceReplicate: cfg.ForceReplicate})
+	b, err := sqltarget.NewBackend(ctx, d, cfg.ChangefeedID, uri, nativeOptions(cfg))
 	if err != nil {
 		return err
 	}
@@ -76,7 +84,7 @@ func Verify(ctx context.Context, uri *url.URL, cfg *config.ChangefeedConfig) err
 func New(ctx context.Context, changefeedID common.ChangeFeedID, cfg *config.ChangefeedConfig,
 	uri *url.URL, keyspaceID uint32,
 ) (*Sink, error) {
-	return NewWithOptions(ctx, changefeedID, uri, keyspaceID, sqltarget.Options{ForceReplicate: cfg.ForceReplicate})
+	return NewWithOptions(ctx, changefeedID, uri, keyspaceID, nativeOptions(cfg))
 }
 
 // NewWithOptions creates a sink with options of its caller, such as an

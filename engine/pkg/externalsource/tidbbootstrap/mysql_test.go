@@ -6,8 +6,13 @@ package tidbbootstrap
 import (
 	"context"
 	"database/sql"
+	"fmt"
+	commonEvent "github.com/pingcap/ticdc/pkg/common/event"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"net/url"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/pingcap/ticdc/pkg/common"
@@ -191,4 +196,73 @@ func TestMySQLBootstrapWriterChecksActualTransactionBeforeReplace(t *testing.T) 
 		w.Close()
 		_ = db.Close()
 	}
+}
+
+// Exercise the native SQL sink against an isolated schema in a test MySQL-compatible database.
+func TestNativeTargetColumnsWriter(t *testing.T) {
+	dsn := os.Getenv("TIBRIDGE_TEST_MYSQL_DSN")
+	if dsn == "" {
+		t.Skip("test SQL endpoint not configured")
+	}
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	schema := fmt.Sprintf("tb_owned_%d", time.Now().UnixNano())
+	_, err = db.Exec("CREATE DATABASE " + schema)
+	require.NoError(t, err)
+	defer func() { _, err := db.Exec("DROP DATABASE " + schema); require.NoError(t, err) }()
+	const shape = " (id bigint PRIMARY KEY COMMENT 'Stable identity', amount bigint COMMENT 'Replicated value',remark varchar(30) DEFAULT 'new' COMMENT 'Downstream note') COMMENT='Managed column replication fixture'"
+	_, err = db.Exec("CREATE TABLE " + schema + ".replica" + shape)
+	require.NoError(t, err)
+	model, err := externalsource.TableInfoFromCreateSQL("CREATE TABLE original"+shape, 1)
+	require.NoError(t, err)
+	info := common.WrapTableInfo("app", model).CloneWithRouting(schema, "replica")
+	_, err = info.TargetColumnMask([]string{"ID"})
+	require.Error(t, err)
+	cfg := mysql.New()
+	cfg.SafeMode = true
+	cfg.MultiStmtEnable = false
+	cfg.CachePrepStmts = false
+	cfg.DMLMaxRetry = 1
+	cfg.IgnoreTargetColumns = map[string][]string{"app.original": {"REMARK"}}
+	id := common.NewChangeFeedIDWithName("owned-test", common.DefaultKeyspaceName)
+	stats := metrics.NewStatistics(id, common.DefaultKeyspaceID, "TiDB")
+	defer stats.Close()
+	w := mysql.NewWriter(t.Context(), 0, db, cfg, id, stats, nil)
+	defer w.Close()
+	write := func(kind common.RowType, amounts ...int64) {
+		ev := commonEvent.NewDMLEvent(common.NewDispatcherID(), 1, 123, 124, info)
+		data := chunk.NewChunkWithCapacity(info.GetFieldSlice(), len(amounts))
+		for _, v := range amounts {
+			data.AppendInt64(0, 1)
+			data.AppendInt64(1, v)
+			data.AppendString(2, "source")
+		}
+		ev.RowTypes = []common.RowType{kind}
+		if kind == common.RowTypeUpdate {
+			ev.RowTypes = append(ev.RowTypes, kind)
+		}
+		ev.Length = 1
+		ev.SetRows(data)
+		require.NoError(t, w.Flush([]*commonEvent.DMLEvent{ev}))
+	}
+	check := func(n int, want string) {
+		var v int
+		var note string
+		require.NoError(t, db.QueryRow("SELECT amount,remark FROM "+schema+".replica WHERE id=1").Scan(&v, &note))
+		require.Equal(t, n, v)
+		require.Equal(t, want, note)
+	}
+	write(common.RowTypeInsert, 10)
+	check(10, "new")
+	_, err = db.Exec("UPDATE " + schema + ".replica SET remark='local' WHERE id=1")
+	require.NoError(t, err)
+	write(common.RowTypeUpdate, 10, 12)
+	check(12, "local")
+	write(common.RowTypeInsert, 12)
+	check(12, "local")
+	write(common.RowTypeDelete, 12)
+	var count int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM "+schema+".replica").Scan(&count))
+	require.Zero(t, count)
 }

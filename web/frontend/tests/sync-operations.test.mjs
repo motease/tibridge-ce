@@ -311,7 +311,7 @@ test('the five targets are independent of the source and use matching saved conn
   assert.deepEqual(value('targetOverrideFields()'), ['address', 'user', 'service']);
   page.setEngine('tidb');
   assert.equal(form.targetEngine, 'oracle');
-  assert.equal(form.targetTableMode, 'existing');
+  assert.equal(form.targetTableMode, 'auto');
   form.tidbTimeZone = 'Asia/Shanghai';
   assert.match(page.sourceStepErrors().tidbTimeZone, /UTC/);
   form.tidbTimeZone = 'UTC';
@@ -354,7 +354,7 @@ test('saved MySQL and TiDB databases fill the target schema without overwriting 
   form.engine = 'tidb';
   form.targetDataSourceID = 'warehouse';
   page.applyTargetDataSource();
-  assert.equal(form.targetSchema, '');
+  assert.equal(form.targetSchema, 'warehouse');
 });
 
 test('a failed connection save retains the modal and reports an error next to its save action', async () => {
@@ -972,8 +972,18 @@ test('CE full copy stays selected across target changes and does not need waterm
   page.setCaptureMode('snapshot');
   page.setTargetEngine('postgres');
   assert.equal(form.captureMode, 'snapshot');
-  assert.equal(form.targetTableMode, 'existing');
+  assert.equal(form.targetTableMode, 'auto');
   assert.equal(page.captureModeSupport('watermark'), false);
   assert.match(source, /<SyncDeleteFields v-if="!formSnapshot"/);
   assert.match(source, /v-if="!formSnapshot && \(formRowKey\(object\)/);
+});
+
+test('a TiDB default schema edit reaches loaded objects and preserves per-table overrides', () => {
+  const form = {engine:'tidb',targetSchema:'',targetSchemaDefault:''};
+  const catalog = ref([{name:'sales.orders',targetSchema:'sales'}, {name:'audit.log',targetSchema:'manual'}]);
+  const page = panel(['changeTargetSchema'], {form,catalog});
+  page.changeTargetSchema({target:{value:'archive'}});
+  assert.deepEqual(catalog.value.map(o=>o.targetSchema),['archive','manual']);
+  page.changeTargetSchema({target:{value:''}});
+  assert.deepEqual(catalog.value.map(o=>o.targetSchema),['sales','manual']);
 });

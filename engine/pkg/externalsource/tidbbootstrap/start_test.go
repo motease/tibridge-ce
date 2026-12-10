@@ -37,7 +37,7 @@ func TestNativeBootstrapMatchesServerRoundTrip(t *testing.T) {
 			uri, err = normalizeTargetURI(uri)
 			require.NoError(t, err)
 			cfg := Config{StartTS: 5000, Changefeed: "bootstrap-1", Keyspace: common.DefaultKeyspaceName,
-				Routes: []Route{{Source: "source.original", TargetSchema: test.schema, TargetTable: "replica"}}}
+				Routes: []Route{{IgnoreTargetColumns: []string{"remark"}, Source: "source.original", TargetSchema: test.schema, TargetTable: "replica"}}}
 			req, err := nativeChangefeedRequest(cfg, uri)
 			require.NoError(t, err)
 			require.Equal(t, []string{"source.original"}, req.ReplicaConfig.Filter.Rules)
@@ -56,6 +56,7 @@ func TestNativeBootstrapMatchesServerRoundTrip(t *testing.T) {
 			reloaded.VerifyAndComplete()
 			feed.Config = apiv2.ToAPIReplicaConfig(reloaded.Config)
 			require.NoError(t, verifyNativeFeed(feed, req, 12, ""))
+			require.Equal(t, []string{"remark"}, feed.Config.Sink.IgnoreTargetColumns["source.original"])
 			feed.Config.Sink.DispatchRules[0].TargetTable = "wrong_target"
 			require.ErrorContains(t, verifyNativeFeed(feed, req, 12, ""), "replica configuration does not match")
 			feed.Config.Sink.DispatchRules[0].TargetTable = "replica"

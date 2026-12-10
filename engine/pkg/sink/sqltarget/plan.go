@@ -73,7 +73,11 @@ func targetName(schema, table string) string {
 // buildPlan matches an upstream table with its target table and checks
 // that the target table keeps every row of it. The error lists every
 // mismatch at once, so that the operator can fix the target in one go.
-func buildPlan(ctx context.Context, d Dialect, q Querier, ti *common.TableInfo, carrierIsTarget bool) (*tablePlan, error) {
+func buildPlan(ctx context.Context, d Dialect, q Querier, ti *common.TableInfo, carrierIsTarget bool, names ...string) (*tablePlan, error) {
+	mask, err := ti.TargetColumnMask(names)
+	if err != nil {
+		return nil, err
+	}
 	schema, name := ti.GetTargetSchemaName(), ti.GetTargetTableName()
 	target, err := d.LoadTable(ctx, q, schema, name)
 	if err != nil {
@@ -95,6 +99,9 @@ func buildPlan(ctx context.Context, d Dialect, q Querier, ti *common.TableInfo, 
 	matched := make([]bool, len(target.Columns))
 	srcToCol := make(map[int]int, len(src.Columns))
 	for i, col := range src.Columns {
+		if mask[strings.ToLower(col.Name)] {
+			continue
+		}
 		dstIdx := matchColumn(target, col.Name)
 		if dstIdx < 0 {
 			problems = append(problems, fmt.Sprintf("column %s is missing", col.Name))
@@ -137,6 +144,13 @@ func buildPlan(ctx context.Context, d Dialect, q Querier, ti *common.TableInfo, 
 	for i, dst := range target.Columns {
 		if !matched[i] && !dst.Nullable && !dst.HasDefault && !dst.Generated && !dst.Identity {
 			problems = append(problems, fmt.Sprintf("column %s has no upstream column, no default and is NOT NULL", dst.Name))
+		}
+	}
+	for _, uk := range target.UniqueKeys {
+		for _, i := range uk {
+			if mask[strings.ToLower(target.Columns[i].Name)] {
+				problems = append(problems, "downstream-maintained column belongs to target unique key: "+target.Columns[i].Name)
+			}
 		}
 	}
 	for _, k := range src.HandleKey {
@@ -302,8 +316,9 @@ type planKey struct {
 // planCache shares table plans between the writers. Upstream DDL clears it;
 // failed writes retain guarded plans so target drift cannot reset admission.
 type planCache struct {
-	validate        func(*TargetTable) error
-	carrierIsTarget bool
+	ignoreTargetColumns map[string][]string
+	validate            func(*TargetTable) error
+	carrierIsTarget     bool
 	// auto, when set, creates or completes a target table that cannot take
 	// the rows of an upstream table no DDL announced.
 	auto *autoDDL
@@ -324,7 +339,7 @@ func (c *planCache) get(ctx context.Context, d Dialect, q Querier, ti *common.Ta
 	if ok {
 		return p, nil
 	}
-	p, err := buildPlan(ctx, d, q, ti, c.carrierIsTarget)
+	p, err := buildPlan(ctx, d, q, ti, c.carrierIsTarget, c.ignoreTargetColumns[ti.TableName.Schema+"."+ti.TableName.Table]...)
 	if err != nil && c.auto != nil && !c.carrierIsTarget && errors.ErrSQLTargetTable.Equal(err) {
 		stmts, ferr := c.auto.followTable(ctx, ti)
 		if ferr != nil {
@@ -332,7 +347,7 @@ func (c *planCache) get(ctx context.Context, d Dialect, q Querier, ti *common.Ta
 		}
 		log.Info("SQL target created or changed a table for its rows",
 			zap.String("table", ti.GetTargetSchemaName()+"."+ti.GetTargetTableName()), zap.Strings("statements", stmts))
-		p, err = buildPlan(ctx, d, q, ti, c.carrierIsTarget)
+		p, err = buildPlan(ctx, d, q, ti, c.carrierIsTarget, c.ignoreTargetColumns[ti.TableName.Schema+"."+ti.TableName.Table]...)
 	}
 	if err == nil && c.validate != nil {
 		err = c.validate(p.target)

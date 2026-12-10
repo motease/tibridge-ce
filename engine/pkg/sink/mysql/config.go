@@ -100,8 +100,9 @@ const (
 )
 
 type Config struct {
-	sinkURI     *url.URL
-	WorkerCount int
+	IgnoreTargetColumns map[string][]string
+	sinkURI             *url.URL
+	WorkerCount         int
 	// workerCountSpecified indicates whether WorkerCount is explicitly set by user via sink URI or changefeed config.
 	// It is used to avoid overriding user configuration when applying downstream-specific defaults.
 	workerCountSpecified   bool
@@ -209,6 +210,7 @@ func New() *Config {
 
 func (c *Config) mergeConfig(cfg *config.ChangefeedConfig) {
 	if cfg.SinkConfig != nil {
+		c.IgnoreTargetColumns = cfg.SinkConfig.IgnoreTargetColumns
 		merge(&c.SafeMode, cfg.SinkConfig.SafeMode)
 		if cfg.SinkConfig.MySQLConfig != nil {
 			mConfig := cfg.SinkConfig.MySQLConfig

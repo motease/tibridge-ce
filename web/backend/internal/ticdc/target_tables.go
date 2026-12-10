@@ -5,15 +5,20 @@ package ticdc
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+	"github.com/lib/pq"
+	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/sijms/go-ora/v2/network"
 )
 
 const maxTargetTableDDLBytes = 256 * 1024
@@ -44,7 +49,7 @@ func targetTableMode(task Task) string {
 	return mode
 }
 
-func validateTargetTableConfig(mode, ddl string) error {
+func validateTargetDDL(engine, mode, ddl string) error {
 	mode = normalizeTargetTableMode(mode)
 	if mode != TargetTableModeAuto && mode != TargetTableModeExisting && mode != TargetTableModeManaged {
 		return errors.New("目标表准备方式只能是 auto、existing 或 managed")
@@ -55,7 +60,7 @@ func validateTargetTableConfig(mode, ddl string) error {
 	if targetTableMode(Task{TargetTableMode: mode, TargetTableDDL: ddl}) != TargetTableModeManaged {
 		return nil
 	}
-	statements, err := splitTargetDDL(ddl)
+	statements, err := splitDialectDDL(ddl, engine)
 	if err != nil {
 		return err
 	}
@@ -69,6 +74,9 @@ func validateTargetTableConfig(mode, ddl string) error {
 		if !allowed {
 			return errors.New("预置 SQL 只允许 CREATE DATABASE、CREATE SCHEMA、CREATE TABLE 和 CREATE INDEX")
 		}
+		if engine == "mssql" && !singleSQLServerCreate(statement) {
+			return errors.New("SQL Server 预置 SQL 每条须为独立的普通库、Schema、表或索引定义")
+		}
 		if strings.HasPrefix(normalized, "CREATE TABLE ") {
 			hasTable = true
 		}
@@ -79,7 +87,55 @@ func validateTargetTableConfig(mode, ddl string) error {
 	return nil
 }
 
-func splitTargetDDL(ddl string) ([]string, error) {
+// SQL Server permits multiple statements without a semicolon. Match the outer
+// CREATE grammar; the server validates the balanced column/index definitions.
+var sqlServerCreateShape = regexp.MustCompile(`(?i)^CREATE\s+(?:(?:DATABASE|SCHEMA)\s+\w+(?:\s+AUTHORIZATION\s+\w+)?|TABLE\s+[\w.]+\s*\(\)|(?:UNIQUE\s+)?INDEX\s+\w+\s+ON\s+[\w.]+\s*\(\)(?:\s+INCLUDE\s*\(\))?)(?:\s+WITH\s*\(\))?(?:\s+ON\s+\w+(?:\s*\(\))?)?\s*$`)
+
+func singleSQLServerCreate(sql string) bool {
+	var shape strings.Builder
+	var quote byte
+	depth := 0
+	for i := 0; i < len(sql); i++ {
+		ch := sql[i]
+		if quote != 0 {
+			if ch == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					i++
+				} else {
+					quote = 0
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '[', '"', '\'':
+			quote = ch
+			if ch == '[' {
+				quote = ']'
+			}
+			if depth == 0 {
+				shape.WriteString("quoted")
+			}
+		case '(':
+			if depth == 0 {
+				shape.WriteString("()")
+			}
+			depth++
+		case ')':
+			depth--
+			if depth < 0 {
+				return false
+			}
+		default:
+			if depth == 0 {
+				shape.WriteByte(ch)
+			}
+		}
+	}
+	return depth == 0 && quote == 0 && sqlServerCreateShape.MatchString(strings.TrimSpace(shape.String()))
+}
+
+func splitDialectDDL(ddl, engine string) ([]string, error) {
 	var statements []string
 	var quote byte
 	start := 0
@@ -93,7 +149,7 @@ func splitTargetDDL(ddl string) ([]string, error) {
 				} else {
 					quote = 0
 				}
-			case ch == '\\' && quote != '`':
+			case ch == '\\' && quote != '`' && (engine == "mysql" || engine == "tidb"):
 				i++ // MySQL strings also allow backslash escapes.
 			}
 			continue
@@ -101,6 +157,10 @@ func splitTargetDDL(ddl string) ([]string, error) {
 		switch ch {
 		case '\'', '"', '`':
 			quote = ch
+		case '[':
+			if engine == "mssql" {
+				quote = ']'
+			}
 		case ';':
 			if statement := strings.TrimSpace(ddl[start:i]); statement != "" {
 				statements = append(statements, statement)
@@ -139,32 +199,51 @@ func (r *runner) prepareTargetTables(ctx context.Context, task Task) error {
 	if targetTableMode(task) != TargetTableModeManaged {
 		return nil
 	}
-	if err := validateTargetTableConfig(task.TargetTableMode, task.TargetTableDDL); err != nil {
-		return errors.New(structureFailureSummary([]structureFailure{{"预置建表 SQL", err.Error()}}))
-	}
 	password, err := os.ReadFile(r.store.path(task.ID, "target.pwd"))
 	if err != nil {
 		return err
 	}
-	target := task.Target
-	target.Password = string(password)
-	db, err := openDB(ctx, "tidb", target)
+	db, err := openTaskTarget(ctx, task, string(password))
 	if err != nil {
-		return fmt.Errorf("连接 TiDB 失败: %w", redactDBError(err, target.Password))
+		return fmt.Errorf("连接目标库失败: %w", redactDBError(err, string(password)))
 	}
 	defer db.Close()
-	statements, _ := splitTargetDDL(task.TargetTableDDL)
+	return executeManagedDDL(ctx, db, task, string(password))
+}
+
+func targetDDLObjectExists(err error) bool {
+	var my *mysql.MySQLError
+	var pg *pq.Error
+	var ms mssql.Error
+	var ora *network.OracleError
+	switch {
+	case errors.As(err, &my):
+		return my.Number == 1007 || my.Number == 1050 || my.Number == 1061
+	case errors.As(err, &pg):
+		return pg.Code == "42P04" || pg.Code == "42P06" || pg.Code == "42P07"
+	case errors.As(err, &ms):
+		return ms.Number == 1801 || ms.Number == 2714 || ms.Number == 1913
+	case errors.As(err, &ora):
+		return ora.ErrCode == 955
+	}
+	return false
+}
+
+func executeManagedDDL(ctx context.Context, db *sql.DB, task Task, password string) error {
+	if err := validateTargetDDL(targetEngine(task), task.TargetTableMode, task.TargetTableDDL); err != nil {
+		return errors.New(structureFailureSummary([]structureFailure{{"预置建表 SQL", err.Error()}}))
+	}
+	statements, _ := splitDialectDDL(task.TargetTableDDL, targetEngine(task))
 	var failures []structureFailure
 	for index, statement := range statements {
 		if _, err := db.ExecContext(ctx, statement); err != nil {
-			var mysqlErr *mysql.MySQLError
-			if errors.As(err, &mysqlErr) && (mysqlErr.Number == 1007 || mysqlErr.Number == 1050 || mysqlErr.Number == 1061) {
+			if targetDDLObjectExists(err) {
 				continue
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			failures = append(failures, structureFailure{fmt.Sprintf("第 %d 条预置建表 SQL", index+1), redactDBError(err, target.Password).Error()})
+			failures = append(failures, structureFailure{fmt.Sprintf("第 %d 条预置建表 SQL", index+1), redactDBError(err, password).Error()})
 		}
 	}
 	if len(failures) > 0 {
@@ -290,24 +369,41 @@ func tidbTargetTablesCheck(ctx context.Context, target Endpoint, task Task) Chec
 }
 
 func (r *runner) updateTargetTables(id string, config TargetTableConfig) (Task, error) {
-	if err := validateTargetTableConfig(config.Mode, config.DDL); err != nil {
-		return Task{}, err
-	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.processes[id]) > 0 || r.preflight[id] || r.restarting[id] || r.comparing[id] || r.resyncing[id] {
 		return Task{}, errors.New("请先暂停或停止任务，再修改目标表准备方式")
 	}
 	if err := r.store.update(id, func(task *Task) error {
-		if targetEngine(*task) != "tidb" {
+		if err := validateTargetDDL(targetEngine(*task), config.Mode, config.DDL); err != nil {
+			return err
+		}
+		if targetEngine(*task) != "tidb" && task.Engine != "tidb" {
 			return errPrecreatedTargetDDL
 		}
 		if task.State == "running" || task.State == "starting" || task.State == "stopping" || task.State == "pausing" {
 			return errors.New("请先暂停或停止任务，再修改目标表准备方式")
 		}
+		if task.Engine == "tidb" {
+			if config.Mode == TargetTableModeManaged && strings.TrimSpace(config.DDL) == "" {
+				return errors.New("系统执行建表 SQL 模式必须填写 DDL")
+			}
+			if nativeTiDBTask(*task) {
+				state, err := readNativeState(r.store.path(id, "tidb-native.json"))
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				if state.StartTS != 0 || state.SnapshotTS != 0 || state.FeedCreationPending || state.Complete {
+					return errors.New("TiDB 原生任务已绑定起点，须保留原建表策略")
+				}
+				if len(state.TablePreparation) > 0 && targetTableMode(*task) != targetTableMode(Task{TargetTableMode: config.Mode, TargetTableDDL: config.DDL}) {
+					return errors.New("已有原生建表记录，可修订当前模式的 SQL")
+				}
+			}
+		}
 		task.TargetTableMode = targetTableMode(Task{TargetTableMode: config.Mode, TargetTableDDL: config.DDL})
 		task.TargetTableDDL = strings.TrimSpace(config.DDL)
-		return validateTargetTableConfig(task.TargetTableMode, task.TargetTableDDL)
+		return nil
 	}); err != nil {
 		return Task{}, err
 	}

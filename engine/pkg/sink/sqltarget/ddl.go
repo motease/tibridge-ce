@@ -86,10 +86,11 @@ func classifyDDL(t model.ActionType) ddlCheck {
 
 // ddlVerifier lets a DDL pass once the target matches it.
 type ddlVerifier struct {
-	db             *sql.DB
-	dialect        Dialect
-	store          *ddlTsStore
-	forceReplicate bool
+	ignoreTargetColumns map[string][]string
+	db                  *sql.DB
+	dialect             Dialect
+	store               *ddlTsStore
+	forceReplicate      bool
 }
 
 // verify returns ErrSQLTargetDDLPending while the target does not match the
@@ -193,7 +194,7 @@ func (v *ddlVerifier) checkTableMatches(ctx context.Context, ti *common.TableInf
 	if ti == nil || ti.IsView() || ti.IsSequence() || !ti.IsEligible(v.forceReplicate) {
 		return nil, nil
 	}
-	_, err := buildPlan(ctx, v.dialect, v.db, ti, false)
+	_, err := buildPlan(ctx, v.dialect, v.db, ti, false, v.ignoreTargetColumns[ti.TableName.Schema+"."+ti.TableName.Table]...)
 	if err == nil {
 		return nil, nil
 	}

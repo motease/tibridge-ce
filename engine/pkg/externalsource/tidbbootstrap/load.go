@@ -52,6 +52,7 @@ type Config struct {
 	SourcePDTLS                           *tls.Config
 	ReadTimeout                           time.Duration
 	SnapshotConcurrency                   int // Zero uses one reader, as in existing tasks.
+	SnapshotPacing                        func() externalsource.SnapshotPacer
 	TargetURI                             *url.URL
 	Routes                                []Route
 	VerifySourceAndLease                  func(context.Context) error
@@ -143,11 +144,17 @@ func loadSnapshot(ctx context.Context, cfg Config, binding Handoff, uri *url.URL
 			if err := cfg.VerifySourceAndLease(ctx); err != nil {
 				return err
 			}
-			event, err := snapshotEvent(converter, plans[i], rows, binding.StartTS, uri.Scheme == config.OracleScheme)
+			event, err := snapshotEvent(converter, plans[i], rows, binding.StartTS, uri.Scheme == config.OracleScheme, route.IgnoreTargetColumns...)
 			if err != nil {
 				return err
 			}
-			return saved.recordPage(db, i, cursor.Key, func() error { return flush(event) })
+			if err := saved.recordPage(db, i, cursor.Key, func() error { return flush(event) }); err != nil {
+				return err
+			}
+			if cfg.SnapshotPacing != nil {
+				return cfg.SnapshotPacing().AfterBatch(ctx)
+			}
+			return nil
 		})
 		if err != nil {
 			return err
@@ -167,7 +174,14 @@ func loadSnapshot(ctx context.Context, cfg Config, binding Handoff, uri *url.URL
 		group.Go(func() error {
 			flush, closeWriter := backend.writer(readCtx, statistics)
 			defer closeWriter()
+			first := true
 			for i := range tables {
+				if !first && cfg.SnapshotPacing != nil {
+					if err := cfg.SnapshotPacing().BetweenObjects(readCtx); err != nil {
+						return err
+					}
+				}
+				first = false
 				if err := readCtx.Err(); err != nil {
 					return err
 				}
@@ -225,7 +239,7 @@ func bindSnapshotTarget(ctx context.Context, binding *Handoff, uri *url.URL) (sn
 func openSnapshotBackend(ctx context.Context, binding Handoff, uri *url.URL) (*sqltarget.Backend, error) {
 	dialect, _ := dialects.Of(uri.Scheme)
 	id := common.NewChangeFeedIDWithName(binding.Changefeed, binding.Keyspace)
-	return sqltarget.NewBackend(ctx, dialect, id, uri, sqltarget.Options{WallClockTimeZone: true})
+	return sqltarget.NewBackend(ctx, dialect, id, uri, sqltarget.Options{WallClockTimeZone: true, IgnoreTargetColumns: targetColumns(binding.Routes)})
 }
 
 func bootstrapConfigError(message string) error {
@@ -365,6 +379,9 @@ func preflight(ctx context.Context, source *mysqlbinlog.TiDBSnapshot, target sna
 			}
 		}
 		info := common.WrapTableInfo(table.Schema, model).CloneWithRouting(route.TargetSchema, route.TargetTable)
+		if _, err := info.TargetColumnMask(route.IgnoreTargetColumns); err != nil {
+			return err
+		}
 		if err := sourceShape(table, info); err != nil {
 			return err
 		}
@@ -395,7 +412,22 @@ func (target *sqlSnapshotTarget) admit(ctx context.Context, table *mysqlbinlog.T
 	if err != nil {
 		return tableShape{}, err
 	}
-	if len(catalog.Columns) != len(table.Columns) || len(catalog.UniqueKeys) != 1 {
+	mask, err := info.TargetColumnMask(target.Config.IgnoreTargetColumns[table.String()])
+	if err != nil {
+		return tableShape{}, err
+	}
+	sourceCount, targetCount := 0, 0
+	for _, col := range table.Columns {
+		if !mask[strings.ToLower(col.Name)] {
+			sourceCount++
+		}
+	}
+	for _, col := range catalog.Columns {
+		if !mask[strings.ToLower(col.Name)] {
+			targetCount++
+		}
+	}
+	if sourceCount != targetCount || len(catalog.UniqueKeys) != 1 {
 		return tableShape{}, bootstrapConfigError("target must match all source columns and have one usable key: " + table.String())
 	}
 	for _, index := range catalog.Indexes {
@@ -404,6 +436,9 @@ func (target *sqlSnapshotTarget) admit(ctx context.Context, table *mysqlbinlog.T
 		}
 	}
 	for _, column := range catalog.Columns {
+		if mask[strings.ToLower(column.Name)] {
+			continue
+		}
 		if d, ok := target.Dialect.(*oracle.Dialect); ok &&
 			(column.Type.Kind == ir.KindString || column.Type.Kind == ir.KindBytes) && !d.RejectsNonNullEmpty(&column) {
 			return tableShape{}, bootstrapConfigError("Oracle character and binary targets require VARCHAR2, NVARCHAR2 or RAW: " + table.String() + "." + column.Name)
@@ -453,10 +488,14 @@ func sourceShape(table *mysqlbinlog.Table, info *common.TableInfo) error {
 }
 
 func snapshotEvent(converter *externalsource.Converter, info *common.TableInfo, rows []externalsource.RowChange,
-	tso uint64, oracle bool,
+	tso uint64, oracle bool, names ...string,
 ) (*commonEvent.DMLEvent, error) {
 	event := commonEvent.NewDMLEvent(common.NewDispatcherID(), info.TableName.TableID, tso, tso, info)
 	columns := info.GetColumns()
+	mask, err := info.TargetColumnMask(names)
+	if err != nil {
+		return nil, err
+	}
 	data := chunk.NewChunkWithCapacity(info.GetFieldSlice(), len(rows))
 	for _, row := range rows {
 		if row.Op != externalsource.OpInsert || row.SourceTable != info.TableName.Schema+"."+info.TableName.Table || len(row.After) != len(columns) {
@@ -466,6 +505,10 @@ func snapshotEvent(converter *externalsource.Converter, info *common.TableInfo, 
 			column := columns[i]
 			if v.Name != column.Name.O {
 				return nil, bootstrapConfigError("historical row column does not match its DDL: " + v.Name)
+			}
+			if mask[column.Name.L] {
+				data.AppendNull(i)
+				continue
 			}
 			kind := ir.FromTiDB(&column.FieldType).Kind
 			if oracle && !v.Null && v.Value == "" && (kind == ir.KindString || kind == ir.KindBytes) {

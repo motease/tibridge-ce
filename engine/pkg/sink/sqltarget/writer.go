@@ -150,6 +150,9 @@ func (w *Writer) prepare(events []*commonEvent.DMLEvent, replace bool) ([]statem
 			guarded[plan] = true
 			guards = append(guards, statement{apply: plan.target.VerifyWrite})
 		}
+		if names := w.plans.ignoreTargetColumns[event.TableInfo.TableName.Schema+"."+event.TableInfo.TableName.Table]; len(names) > 0 && replace {
+			return nil, 0, 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("unique key collision on a table with downstream-maintained columns")
+		}
 		columns := event.TableInfo.GetColumns()
 		writeCols, dstCols := allColumns(plan), plan.dstCols
 		if event.ExternalWrite != nil {

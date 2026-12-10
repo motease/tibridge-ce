@@ -220,6 +220,9 @@ func verifyNativeSource(ctx context.Context, cfg Config, pdURL string, pd PDClie
 	if err != nil || detail == nil || detail.UpstreamID != clusterID {
 		return 0, bootstrapConfigError("TiCDC API is unavailable or does not serve the declared TiDB source cluster")
 	}
+	if len(targetColumns(cfg.Routes)) != 0 && !detail.SupportsIgnoreTargetColumns {
+		return 0, bootstrapConfigError("source TiCDC does not support downstream-maintained columns")
+	}
 	return clusterID, nil
 }
 
@@ -238,6 +241,7 @@ func nativeChangefeedRequest(cfg Config, uri *url.URL) (*apiv2.ChangefeedConfig,
 	replica := config.GetDefaultReplicaConfig()
 	caseSensitive := true
 	replica.CaseSensitive = &caseSensitive
+	replica.Sink.IgnoreTargetColumns = targetColumns(routes)
 	replica.Filter.Rules = nil
 	for _, route := range routes {
 		schema, table, ok := strings.Cut(route.Source, ".")

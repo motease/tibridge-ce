@@ -133,6 +133,168 @@ func nativeDefinitionShape(s string) string {
 	return b.String()
 }
 
+func nativeOwnedColumn(names []string, col string) bool {
+	for _, n := range names {
+		if strings.EqualFold(n, col) {
+			return true
+		}
+	}
+	return false
+}
+
+// TiDB SHOW CREATE emits one definition per top-level comma. Keep constraints,
+// options and unowned columns intact, including commas in literals or expressions.
+func nativeOwnedShape(ddl string, names []string) string {
+	ddl = nativeDefinitionShape(ddl)
+	if len(names) == 0 {
+		return ddl
+	}
+	start := strings.IndexByte(ddl, '(')
+	if start < 0 {
+		return ddl
+	}
+	parts := []string{}
+	keep := func(part string) {
+		part = strings.TrimSpace(part)
+		for _, name := range names {
+			if strings.HasPrefix(strings.ToLower(part), strings.ToLower(quoteNativeIdentifier(name))+" ") {
+				return
+			}
+		}
+		parts = append(parts, part)
+	}
+	var quote byte
+	depth, begin := 1, start+1
+	for i := begin; i < len(ddl); i++ {
+		c := ddl[i]
+		if quote != 0 {
+			if c == 92 && quote != 96 {
+				i++
+				continue
+			}
+			if c == quote {
+				if i+1 < len(ddl) && ddl[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case 39, 34, 96:
+			quote = c
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				keep(ddl[begin:i])
+				return ddl[:start+1] + strings.Join(parts, ",") + ddl[i:]
+			}
+		case ',':
+			if depth == 1 {
+				keep(ddl[begin:i])
+				begin = i + 1
+			}
+		}
+	}
+	return ddl
+}
+
+// A native feed derives its keys from the catalog, independently of Web object.Key.
+func checkNativeOwnedColumns(ctx context.Context, db *sql.DB, r sourceRelation, names []string, target bool) error {
+	if len(names) == 0 {
+		return nil
+	}
+	rows, err := db.QueryContext(ctx, "SELECT DISTINCT COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND NON_UNIQUE=0 AND COLUMN_NAME IS NOT NULL", r.schema, r.name)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var col string
+		if err := rows.Scan(&col); err != nil {
+			return err
+		}
+		if nativeOwnedColumn(names, col) {
+			return fmt.Errorf("%s 的下游维护字段不能是唯一键 %s", r.label(), col)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if !target {
+		return nil
+	}
+	required, err := db.QueryContext(ctx, "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND IS_NULLABLE='NO' AND COLUMN_DEFAULT IS NULL AND COALESCE(GENERATION_EXPRESSION,'')='' AND EXTRA NOT LIKE '%auto_increment%'", r.schema, r.name)
+	if err != nil {
+		return err
+	}
+	defer required.Close()
+	for required.Next() {
+		var col string
+		if err := required.Scan(&col); err != nil {
+			return err
+		}
+		if nativeOwnedColumn(names, col) {
+			return fmt.Errorf("%s 的下游维护字段 %s 需要允许 NULL、默认值或由目标库生成", r.label(), col)
+		}
+	}
+	return required.Err()
+}
+
+func prepareNativeTable(ctx context.Context, source, target *sql.DB, t Task, o Object, s *nativeState, stateFile string) error {
+	src, err := relationFromObject(t, o)
+	if err != nil {
+		return err
+	}
+	if err = checkNativeOwnedColumns(ctx, source, src, o.IgnoreTargetColumns, false); err != nil {
+		return err
+	}
+	if targetTableMode(t) == TargetTableModeAuto {
+		return prepareNativeTarget(ctx, source, target, o, s, stateFile)
+	}
+	dst := sourceRelation{o.TargetSchema, o.TargetTable}
+	id, err := nativePhysicalTableID(ctx, target, dst)
+	if err != nil {
+		return err
+	}
+	if id == 0 || s.Prepared[o.Source] && s.TablePreparation[o.Source].TableID != id {
+		return fmt.Errorf("目标表 %s 缺失或已替换", dst.label())
+	}
+	want, err := nativeTableDefinition(ctx, source, src)
+	if err != nil {
+		return err
+	}
+	got, err := nativeTableDefinition(ctx, target, dst)
+	if err != nil {
+		return err
+	}
+	if err := checkNativeOwnedColumns(ctx, target, dst, o.IgnoreTargetColumns, true); err != nil {
+		return err
+	}
+	if nativeOwnedShape(want, o.IgnoreTargetColumns) != nativeOwnedShape(got, o.IgnoreTargetColumns) {
+		return fmt.Errorf("目标 %s 与源表结构不一致", dst.label())
+	}
+	var occupied bool
+	if err := target.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+dst.quoted("tidb")+" LIMIT 1)").Scan(&occupied); err != nil {
+		return err
+	}
+	if occupied {
+		return fmt.Errorf("首次同步需要空目标表 %s", dst.label())
+	}
+	if s.Prepared == nil {
+		s.Prepared = map[string]bool{}
+	}
+	if s.TablePreparation == nil {
+		s.TablePreparation = map[string]nativeTablePreparation{}
+	}
+	s.Prepared[o.Source] = true
+	s.TablePreparation[o.Source] = nativeTablePreparation{TableID: id}
+	return writeNativeState(stateFile, *s)
+}
+
 func prepareNativeTarget(ctx context.Context, source, target *sql.DB, o Object, s *nativeState, stateFile string) error {
 	final := sourceRelation{o.TargetSchema, o.TargetTable}
 	if _, err := target.ExecContext(ctx, "CREATE DATABASE IF NOT EXISTS "+quoteNativeIdentifier(final.schema)); err != nil {
@@ -150,7 +312,11 @@ func prepareNativeTarget(ctx context.Context, source, target *sql.DB, o Object, 
 	if owned && id == 0 {
 		return fmt.Errorf("已准备的目标表 %s 已丢失", final.label())
 	}
-	ddl, err := nativeTableDefinition(ctx, source, final)
+	src, err := relationFromObject(Task{Engine: "tidb"}, o)
+	if err != nil {
+		return err
+	}
+	ddl, err := nativeTableDefinition(ctx, source, src)
 	if err != nil {
 		return err
 	}
@@ -159,7 +325,10 @@ func prepareNativeTarget(ctx context.Context, source, target *sql.DB, o Object, 
 		if err != nil {
 			return err
 		}
-		if nativeDefinitionShape(got) != nativeDefinitionShape(ddl) {
+		if err := checkNativeOwnedColumns(ctx, target, r, o.IgnoreTargetColumns, true); err != nil {
+			return err
+		}
+		if nativeOwnedShape(got, o.IgnoreTargetColumns) != nativeOwnedShape(ddl, o.IgnoreTargetColumns) {
 			return fmt.Errorf("目标 %s 与源表结构不一致", r.label())
 		}
 		return nil

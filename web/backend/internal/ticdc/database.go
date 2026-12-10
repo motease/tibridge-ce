@@ -334,7 +334,7 @@ func sourcePreflight(ctx context.Context, engine string, e Endpoint, checkOracle
 		c := tidbTargetCheck(ctx, e)
 		c.Name = "TiDB 源库版本"
 		p.Checks = append(p.Checks, c)
-		p.Advice = append(p.Advice, "使用原生 TiCDC 服务，平台从 information_schema.CLUSTER_INFO 自动发现源库 PD；首轮仅支持保持同名的基表，目标表须为空", "GC 保留窗口必须覆盖全量与停机时间；不要删除平台创建的 changefeed")
+		p.Advice = append(p.Advice, "使用原生 TiCDC 服务，平台从 information_schema.CLUSTER_INFO 自动发现源库 PD；全量与增量使用同一组普通表映射，首次装载要求目标表为空", "GC 保留窗口必须覆盖全量与停机时间；不要删除平台创建的 changefeed")
 	case "mysql":
 		p.Checks = append(p.Checks, mysqlServerVersionCheck(ctx, db))
 		check("binlog 已开启", "SELECT @@log_bin", "1")

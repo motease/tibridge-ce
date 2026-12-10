@@ -844,7 +844,10 @@ func validateTask(t *Task) error {
 	if err := validatePerformanceConfig(*t); err != nil {
 		return err
 	}
-	if err := validateTargetTableConfig(t.TargetTableMode, t.TargetTableDDL); err != nil {
+	if t.Engine == "tidb" && t.TargetTableMode == TargetTableModeManaged && strings.TrimSpace(t.TargetTableDDL) == "" {
+		return errors.New("系统执行建表 SQL 模式必须填写 DDL")
+	}
+	if err := validateTargetDDL(targetEngine(*t), t.TargetTableMode, t.TargetTableDDL); err != nil {
 		return err
 	}
 	t.TargetTableMode = targetTableMode(*t)
@@ -1062,6 +1065,9 @@ func validateRecoveryConfig(t *Task) error {
 	}
 	if t.SelfHealMode != "off" && t.SelfHealMode != "auto" && t.SelfHealIntervalMin > 0 && t.SchemaRecovery != "follow" {
 		return errors.New("数据漂移自愈仅在结构恢复为自动重新全量时可用")
+	}
+	if nativeTiDBTask(*t) && t.ErrorStuckMinutes > 0 && t.ErrorStuckMinutes < 30 {
+		return errors.New("原生 TiCDC 的持续错误重试窗口至少为 30 分钟，0 表示持续重试")
 	}
 	if t.ErrorStuckMinutes < 0 || t.ErrorStuckMinutes > 1440 || (t.ErrorStuckMinutes > 0 && t.ErrorStuckMinutes < 5) {
 		return errors.New("持续错误退出时间须为 0 或 5-1440 分钟")

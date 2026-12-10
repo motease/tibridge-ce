@@ -58,17 +58,11 @@ func validateTiDBSourceTask(t Task) error {
 	if t.SchemaRecovery == "follow" || t.PprofAddr != "" || len(t.ChaosProxies) > 0 {
 		return errors.New("TiDB 原生链路不支持外部源的自动重建、进程分析或连接故障代理选项")
 	}
-	if legacyTarget && (targetTableMode(t) != TargetTableModeAuto || t.TargetTableDDL != "") {
-		return errors.New("TiDB 原生链路首轮须自动推导结构，并使用空目标表")
-	}
 	if !legacyTarget {
 		switch targetEngine(t) {
 		case "mysql", "oracle", "postgres", "mssql":
 		default:
 			return errors.New("TiDB 原生链路目标类型无效")
-		}
-		if targetTableMode(t) != TargetTableModeExisting || t.TargetTableDDL != "" {
-			return errors.New("TiDB 跨库链路须使用已预建的空目标表")
 		}
 		if taskTimeZone(t) != "UTC" {
 			return errors.New("TiDB 跨库引导与原生 TiCDC 服务须使用 UTC")
@@ -78,16 +72,13 @@ func validateTiDBSourceTask(t Task) error {
 		if o.Kind != "table" {
 			return errors.New("TiDB 原生 TiCDC 仅支持基表；不能选择视图")
 		}
-		if legacyTarget && o.Source != o.TargetSchema+"."+o.TargetTable {
-			return errors.New("TiDB 原生链路暂须保持源 Schema 和表名；不支持对象改名")
-		}
-		if !legacyTarget && !validNativeBootstrapRoute(o) {
+		if (!legacyTarget || o.Source != o.TargetSchema+"."+o.TargetTable) && !validNativeBootstrapRoute(o) {
 			return errors.New("TiDB 跨库引导要求源和目标 Schema、表名为普通标识符")
 		}
 		if o.ExchangeType != nil {
 			return errors.New("TiDB 原生链路暂不支持软删除操作标记")
 		}
-		if len(o.Columns)+len(o.IgnoreColumns)+len(o.IgnoreTargetColumns)+len(o.ColumnTypes)+len(o.Key) > 0 {
+		if len(o.Columns)+len(o.IgnoreColumns)+len(o.ColumnTypes)+len(o.Key) > 0 {
 			return errors.New("TiDB 原生链路使用源表唯一键与完整列，不支持列映射、类型覆盖或键覆盖")
 		}
 	}
@@ -100,10 +91,11 @@ type nativeHTTP struct {
 }
 
 type nativeStatus struct {
-	Version     string   `json:"version"`
-	Liveness    int      `json:"liveness"`
-	UpstreamID  uint64   `json:"upstream_id,omitempty"`
-	PDEndpoints []string `json:"pd_endpoints,omitempty"`
+	TargetColumns bool     `json:"supports_ignore_target_columns"`
+	Version       string   `json:"version"`
+	Liveness      int      `json:"liveness"`
+	UpstreamID    uint64   `json:"upstream_id,omitempty"`
+	PDEndpoints   []string `json:"pd_endpoints,omitempty"`
 }
 
 func (c nativeHTTP) status(ctx context.Context) (nativeStatus, error) {
@@ -221,7 +213,8 @@ type nativeFeed struct {
 			Rules []string `json:"rules"`
 		} `json:"filter"`
 		Sink struct {
-			Dispatchers []nativeDispatcher `json:"dispatchers"`
+			IgnoreTargetColumns map[string][]string `json:"ignore_target_columns"`
+			Dispatchers         []nativeDispatcher  `json:"dispatchers"`
 		} `json:"sink"`
 	} `json:"config"`
 	Error *struct {
@@ -292,6 +285,7 @@ func (c nativeHTTP) pauseFeed(ctx context.Context, f nativeFeed) (nativeFeed, er
 }
 
 type nativeState struct {
+	BootstrapSinkSpeed  *string                           `json:"bootstrap_sink_speed,omitempty"`
 	FeedID              string                            `json:"feed_id"`
 	Fingerprint         string                            `json:"fingerprint"`
 	ClusterID           uint64                            `json:"cluster_id"`
@@ -403,7 +397,7 @@ func nativeFeedMatches(f nativeFeed, s nativeState, t Task) bool {
 		allPrepared = allPrepared && s.Prepared[o.Source]
 	}
 	startMatches := f.StartTS != 0 && (f.StartTS == s.StartTS || s.StartTS == 0 && allPrepared && (s.FeedCreationPending || len(s.TablePreparation) == 0))
-	return sinkMatches && f.ID == s.FeedID && f.UpstreamID == s.ClusterID && startMatches && strings.Join(a, "\n") == strings.Join(b, "\n")
+	return (s.Generation == nil || *s.Generation == f.Generation) && nativeDispatchersMatch(f, t) && sinkMatches && f.ID == s.FeedID && f.UpstreamID == s.ClusterID && startMatches && strings.Join(a, "\n") == strings.Join(b, "\n")
 }
 func pdClusterID(ctx context.Context, address string) (uint64, error) {
 	var r struct {
@@ -614,6 +608,9 @@ func inspectNativeBinding(ctx context.Context, t Task, source Endpoint) (nativeB
 	}
 	binding.Status = status
 	binding.Info.TiCDCVersion = status.Version
+	if hasIgnoreTargetColumns(t) && !status.TargetColumns {
+		return binding, errors.New("源端 TiCDC 服务需要升级至支持下游维护字段的 TiBridge 版本")
+	}
 	binding.Info.Architecture = "旧架构/兼容模式"
 	binding.Info.UpstreamID = status.UpstreamID
 	binding.Info.PDEndpoints = append([]string(nil), status.PDEndpoints...)
@@ -665,8 +662,8 @@ func inspectNativeBinding(ctx context.Context, t Task, source Endpoint) (nativeB
 		binding.Info.PDDiscoverySource = "源库 CLUSTER_INFO 自动发现"
 	}
 	binding.Info.SourceClusterID = sourceID
-	if targetEngine(t) != "tidb" && status.UpstreamID != sourceID {
-		return binding, errors.New("TiDB 跨库引导要求原生 TiCDC API 明确声明所绑定的源 PD 集群")
+	if (targetEngine(t) != "tidb" || len(nativeDispatchers(t)) > 0) && status.UpstreamID != sourceID {
+		return binding, errors.New("TiDB 跨库或改名映射需要支持表路由并声明源 PD 集群的新架构 TiCDC")
 	}
 	if status.UpstreamID != 0 && !tidbVersionAtLeast65(binding.Info.SourceVersion) {
 		return binding, fmt.Errorf("新架构 TiCDC 要求上游 TiDB 6.5 或更高版本；当前源库为 %s", binding.Info.SourceVersion)
@@ -728,7 +725,7 @@ func pauseTiDBTask(ctx context.Context, t Task, path string) error {
 	}
 	if pending {
 		if s.SinkIdentity == "" {
-			want := nativeBootstrapSinkURL(t, "")
+			want := s.bootstrapSinkURL(t, "")
 			if want == nil {
 				return errors.New("引导目标地址无效")
 			}
@@ -940,9 +937,14 @@ func RunTiDBWorker(args []string) (retErr error) {
 		report := func(checked int, source string) {
 			nativeLog("initial structure progress", fmt.Sprintf("[operation=prepare] [source=%q] [checked=%d] [failed=%d] [total=%d]", source, checked, len(failures), len(t.Objects)))
 		}
+		if targetTableMode(t) == TargetTableModeManaged && !s.FeedCreationPending {
+			if err := executeManagedDDL(ctx, out, t, string(dst)); err != nil {
+				return err
+			}
+		}
 		for i, o := range t.Objects {
 			report(i, o.Source)
-			if err := prepareNativeTarget(ctx, db, out, o, &s, stateFile); err != nil {
+			if err := prepareNativeTable(ctx, db, out, t, o, &s, stateFile); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -971,7 +973,7 @@ func RunTiDBWorker(args []string) (retErr error) {
 		q := u.Query()
 		q.Set("safe-mode", "true")
 		u.RawQuery = q.Encode()
-		payload := map[string]any{"changefeed_id": s.FeedID, "start_ts": s.StartTS, "pd_addrs": binding.EffectivePD, "sink_uri": u.String(), "replica_config": map[string]any{"filter": map[string]any{"rules": nativeRules(t)}, "case_sensitive": true}}
+		payload := map[string]any{"changefeed_id": s.FeedID, "start_ts": s.StartTS, "pd_addrs": binding.EffectivePD, "sink_uri": u.String(), "replica_config": map[string]any{"filter": map[string]any{"rules": nativeRules(t)}, "case_sensitive": true, "sink": nativeSinkConfig(t)}}
 		if err := c.request(ctx, "POST", "/api/v2/changefeeds", payload, nil); err != nil {
 			// An explicit validation rejection is not an accepted creation. Allow
 			// correcting the configuration without discarding copied targets.
@@ -1005,7 +1007,10 @@ func RunTiDBWorker(args []string) (retErr error) {
 		}
 		s.StartTS = f.StartTS
 	}
-	if s.FeedCreationPending || s.SnapshotTS == 0 && !s.Complete {
+	if s.FeedCreationPending || s.SnapshotTS == 0 && !s.Complete || s.Generation == nil && f.Generation != (nativeGeneration{}) {
+		if f.Generation != (nativeGeneration{}) {
+			s.Generation = &f.Generation
+		}
 		s.FeedCreationPending = false
 		if err := writeNativeState(stateFile, s); err != nil {
 			return err
@@ -1044,10 +1049,85 @@ func RunTiDBWorker(args []string) (retErr error) {
 	return watchNativeFeed(ctx, c, t, s)
 }
 
+// Older upstream servers reject a zero backoff duration.
+const legacyNativeRetryHorizon = 100 * 365 * 24 * time.Hour
+
+// Only update the replica configuration after durable handoff. Changing the
+// create request during an unfinished bootstrap would invalidate its digest.
+func configureNativeRetries(ctx context.Context, c nativeHTTP, t Task, s nativeState) error {
+	path := "/api/v2/changefeeds/" + s.FeedID
+	var detail struct {
+		Replica map[string]json.RawMessage `json:"config"`
+	}
+	// Preserve unknown replica fields and integer precision across the API update.
+	read := func() (nativeFeed, error) {
+		var raw json.RawMessage
+		if err := c.request(ctx, "GET", path, nil, &raw); err != nil {
+			return nativeFeed{}, err
+		}
+		var f nativeFeed
+		if err := json.Unmarshal(raw, &f); err != nil {
+			return f, err
+		}
+		if !nativeFeedMatches(f, s, t) || !nativeFeedTimeZoneMatches(f, t) {
+			return f, errors.New("原生 changefeed 身份或路由已变化")
+		}
+		detail.Replica = nil
+		return f, json.Unmarshal(raw, &detail)
+	}
+	f, err := read()
+	if err != nil {
+		return err
+	}
+	duration := time.Duration(t.ErrorStuckMinutes) * time.Minute
+	key := "changefeed_error_stuck_duration"
+	want := strconv.FormatInt(int64(duration), 10)
+	if string(detail.Replica[key]) == want || duration == 0 && string(detail.Replica[key]) == strconv.FormatInt(int64(legacyNativeRetryHorizon), 10) {
+		return nil
+	}
+	if detail.Replica == nil {
+		return errors.New("原生服务未返回 changefeed 配置")
+	}
+	generation := f.Generation
+	if _, err = c.pauseFeed(ctx, f); err != nil {
+		return err
+	}
+	f, err = read()
+	if err != nil {
+		return err
+	}
+	if f.State != "stopped" || generation != f.Generation || detail.Replica == nil {
+		return errors.New("更新重试策略前无法确认 changefeed 已暂停")
+	}
+	for _, raw := range detail.Replica {
+		if bytes.Contains(raw, []byte("******")) {
+			return errors.New("原生配置含脱敏字段，无法安全回写重试策略")
+		}
+	}
+	detail.Replica[key] = json.RawMessage(want)
+	update := func() error {
+		return c.request(ctx, "PUT", path, map[string]any{"replica_config": detail.Replica}, nil)
+	}
+	if err := update(); err != nil {
+		var api *nativeAPIError
+		if duration != 0 || !errors.As(err, &api) || !strings.Contains(api.code, "ErrInvalidReplicaConfig") {
+			return err
+		}
+		detail.Replica[key] = json.RawMessage(strconv.FormatInt(int64(legacyNativeRetryHorizon), 10))
+		if err := update(); err != nil {
+			return err
+		}
+	}
+	return c.request(ctx, "POST", path+"/resume", map[string]any{}, nil)
+}
+
 func watchNativeFeed(ctx context.Context, c nativeHTTP, t Task, s nativeState) error {
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
-	failures := 0
+	if err := configureNativeRetries(ctx, c, t, s); err != nil {
+		return err
+	}
+	var retrySince time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -1059,18 +1139,22 @@ func watchNativeFeed(ctx context.Context, c nativeHTTP, t Task, s nativeState) e
 				if ctx.Err() != nil {
 					return nil
 				}
-				failures++
-				if nativeTransient(err) && failures < 3 {
-					fmt.Printf("[%s] [WARN] [%q] [attempt=%d]\n", time.Now().Format("2006/01/02 15:04:05.000 -07:00"), "原生 TiCDC 状态读取暂时失败，正在重试", failures)
-					continue
+				if nativeTransient(err) {
+					if retrySince.IsZero() {
+						retrySince = time.Now()
+						nativeLog("原生 TiCDC 状态读取失败，正在重试", "")
+					}
+					if t.ErrorStuckMinutes == 0 || time.Since(retrySince) < time.Duration(t.ErrorStuckMinutes)*time.Minute {
+						continue
+					}
 				}
 				return err
 			}
-			failures = 0
+			retrySince = time.Time{}
 			if !nativeFeedMatches(f, s, t) || !nativeFeedTimeZoneMatches(f, t) {
 				return errors.New("原生 changefeed 配置在运行期间变化，已停止平台任务")
 			}
-			if f.State == "failed" || f.State == "finished" || f.State == "stopped" || f.Error != nil {
+			if f.State == "failed" || f.State == "finished" || f.State == "stopped" || f.Error != nil && f.State != "warning" {
 				return fmt.Errorf("原生 changefeed 状态 %s，请检查原生服务脱敏日志", f.State)
 			}
 			nativeLog("tidb native checkpoint", fmt.Sprintf("[checkpointPosition=tso:%d] [checkpointLagSeconds=%.3f]", f.CheckpointTS, nonNegative(time.Since(time.UnixMilli(int64(f.CheckpointTS>>18))).Seconds())))
@@ -1134,8 +1218,12 @@ func copyNativeTables(ctx context.Context, source, target *sql.DB, t Task, taskF
 }
 
 func copyNativeSnapshot(ctx context.Context, source *sql.Conn, target *sql.Conn, o Object, t *Task, taskFile string) (int64, error) {
-	rel := sourceRelation{o.TargetSchema, o.TargetTable}
+	rel, err := relationFromObject(Task{Engine: "tidb"}, o)
+	if err != nil {
+		return 0, err
+	}
 	q := rel.quoted("tidb")
+	destination := sourceRelation{o.TargetSchema, o.TargetTable}.quoted("tidb")
 	// Use a non-null unique index. PRIMARY is preferred; nullable indexes are
 	// deliberately excluded, matching native TiCDC's eligible-table contract.
 	rows, err := source.QueryContext(ctx, `SELECT s.INDEX_NAME,s.COLUMN_NAME FROM information_schema.STATISTICS s JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA=s.TABLE_SCHEMA AND c.TABLE_NAME=s.TABLE_NAME AND c.COLUMN_NAME=s.COLUMN_NAME WHERE s.TABLE_SCHEMA=? AND s.TABLE_NAME=? AND s.NON_UNIQUE=0 AND s.INDEX_NAME IN (SELECT s2.INDEX_NAME FROM information_schema.STATISTICS s2 JOIN information_schema.COLUMNS c2 ON c2.TABLE_SCHEMA=s2.TABLE_SCHEMA AND c2.TABLE_NAME=s2.TABLE_NAME AND c2.COLUMN_NAME=s2.COLUMN_NAME WHERE s2.TABLE_SCHEMA=? AND s2.TABLE_NAME=? AND s2.NON_UNIQUE=0 GROUP BY s2.INDEX_NAME HAVING SUM(c2.IS_NULLABLE='YES')=0) ORDER BY (s.INDEX_NAME='PRIMARY') DESC,s.INDEX_NAME,s.SEQ_IN_INDEX`, rel.schema, rel.name, rel.schema, rel.name)
@@ -1175,6 +1263,9 @@ func copyNativeSnapshot(ctx context.Context, source *sql.Conn, target *sql.Conn,
 		if err := projectionRows.Scan(&col); err != nil {
 			projectionRows.Close()
 			return 0, err
+		}
+		if nativeOwnedColumn(o.IgnoreTargetColumns, col) {
+			continue
 		}
 		projection = append(projection, "`"+strings.ReplaceAll(col, "`", "``")+"`")
 	}
@@ -1229,7 +1320,18 @@ func copyNativeSnapshot(ctx context.Context, source *sql.Conn, target *sql.Conn,
 				return copied, errors.New("唯一键列未出现在快照投影")
 			}
 		}
-		insertPrefix := "REPLACE INTO " + q + " (" + strings.Join(columnSQL, ",") + ") VALUES "
+		insertPrefix := "REPLACE INTO " + destination + " (" + strings.Join(columnSQL, ",") + ") VALUES "
+		suffix := ""
+		if len(o.IgnoreTargetColumns) > 0 {
+			// Replaying a snapshot page must preserve values set downstream.
+			// REPLACE would delete the row and reset the omitted columns.
+			insertPrefix = "INSERT INTO " + destination + " (" + strings.Join(columnSQL, ",") + ") VALUES "
+			updates := make([]string, 0, len(columnSQL))
+			for _, col := range columnSQL {
+				updates = append(updates, col+"=VALUES("+col+")")
+			}
+			suffix = " ON DUPLICATE KEY UPDATE " + strings.Join(updates, ",")
+		}
 		rowSQL := "(" + strings.TrimRight(strings.Repeat("?,", len(cols)), ",") + ")"
 		values := []any{}
 		batchRows := 0
@@ -1239,7 +1341,7 @@ func copyNativeSnapshot(ctx context.Context, source *sql.Conn, target *sql.Conn,
 			if batchRows == 0 {
 				return nil
 			}
-			_, e := target.ExecContext(ctx, insertPrefix+strings.TrimRight(strings.Repeat(rowSQL+",", batchRows), ","), values...)
+			_, e := target.ExecContext(ctx, insertPrefix+strings.TrimRight(strings.Repeat(rowSQL+",", batchRows), ",")+suffix, values...)
 			if e != nil {
 				return e
 			}

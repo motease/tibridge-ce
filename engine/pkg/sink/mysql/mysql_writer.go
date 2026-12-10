@@ -268,10 +268,10 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, admit func(context.Contex
 	w.updateIsInErrorCausedSafeMode()
 
 	dmls, err := w.prepareDMLs(events)
-	defer dmlsPool.Put(dmls) // Return dmls to pool after use
 	if err != nil {
 		return errors.Trace(err)
 	}
+	defer dmlsPool.Put(dmls)
 	if admit != nil && (dmls.rowCount == 0 || len(dmls.sqls) == 0) {
 		return errors.ErrMySQLInvalidConfig.GenWithStackByArgs("snapshot event did not produce SQL writes")
 	}

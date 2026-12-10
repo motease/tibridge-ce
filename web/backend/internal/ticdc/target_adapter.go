@@ -133,7 +133,7 @@ func validateTaskTarget(task Task) error {
 		task.SnapshotConsistent || task.IntelligentSync != nil {
 		return errors.New("当前目标库仅支持普通表全量和单向日志增量")
 	}
-	if targetTableMode(task) != TargetTableModeExisting && !externalAutoTarget(task) {
+	if targetTableMode(task) != TargetTableModeExisting && !externalAutoTarget(task) && !(task.Engine == "tidb" && targetTableMode(task) == TargetTableModeManaged) {
 		return errors.New("当前目标库需要使用预建表或外部源普通表自动建表")
 	}
 	if task.ObjectFailurePolicy == "isolate" || task.SchemaRecovery == "follow" || task.SelfHealMode == "auto" {
@@ -146,7 +146,7 @@ func validateTaskTarget(task Task) error {
 		if object.Kind != "table" {
 			return fmt.Errorf("当前目标库仅支持普通表: %s", object.Source)
 		}
-		if object.ExchangeType != nil || objectRowKey(object) || (!externalAutoTarget(task) && (len(object.IgnoreTargetColumns) != 0 || len(object.ColumnTypes) != 0)) {
+		if object.ExchangeType != nil || objectRowKey(object) || (!externalAutoTarget(task) && (task.Engine != "tidb" && len(object.IgnoreTargetColumns) != 0 || len(object.ColumnTypes) != 0)) {
 			return fmt.Errorf("当前目标库使用预建表结构，不支持整行行键、软删除、下游维护字段或目标类型覆盖: %s", object.Source)
 		}
 	}
@@ -156,7 +156,7 @@ func validateTaskTarget(task Task) error {
 // Non-TiDB targets opt in to initial CREATE explicitly. Tasks saved before
 // this option continue to use DBA-maintained targets.
 func externalAutoTarget(task Task) bool {
-	return !nativeTiDBTask(task) && targetEngine(task) != "tidb" && task.TargetTableMode == TargetTableModeAuto && strings.TrimSpace(task.TargetTableDDL) == ""
+	return targetEngine(task) != "tidb" && task.TargetTableMode == TargetTableModeAuto && strings.TrimSpace(task.TargetTableDDL) == ""
 }
 
 func taskUsesPortableTarget(task Task) bool {
@@ -199,7 +199,7 @@ func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, passwor
 	if conflicts := sourceTargetOverlaps(task); len(conflicts) != 0 && sourceTargetSameDatabase(ctx, task, source, db, targetContainer) {
 		return append(result, Check{Name: "源库与目标库对象隔离", Detail: "源表和目标表重合: " + strings.Join(conflicts, "、")})
 	}
-	if externalAutoTarget(task) {
+	if externalAutoTarget(task) || nativeTiDBTask(task) && targetTableMode(task) == TargetTableModeManaged {
 		return result
 	}
 	return append(result, nonTiDBTargetTablesCheck(ctx, db, task, password))

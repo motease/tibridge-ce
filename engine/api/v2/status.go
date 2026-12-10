@@ -41,7 +41,7 @@ func (h *OpenAPIV2) ServerStatus(c *gin.Context) {
 		return
 	}
 	etcdClient := h.server.GetEtcdClient()
-	status := ServerStatus{
+	status := ServerStatus{SupportsIgnoreTargetColumns: true,
 		Version:   version.ReleaseVersion,
 		GitHash:   version.GitHash,
 		Pid:       os.Getpid(),

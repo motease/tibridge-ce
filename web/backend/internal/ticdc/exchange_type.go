@@ -156,7 +156,9 @@ func exchangeBinaryChecks(ctx context.Context, binary string, task Task) []Check
 	}
 	type command struct{ engine, name string }
 	commands := []command{}
-	if ordinarySnapshot(task) {
+	if nativeTiDBTask(task) {
+		commands = append(commands, command{"mysql", "sync-cmp"})
+	} else if ordinarySnapshot(task) {
 		commands = append(commands, command{snapshotDriver(task.Engine), "snapshot"})
 	} else if datafileSnapshotOnly(task) {
 		commands = append(commands, command{"oracle", "datafile-load"})
@@ -171,7 +173,7 @@ func exchangeBinaryChecks(ctx context.Context, binary string, task Task) []Check
 	if taskWatermark(task) && sourceCommandHelp(ctx, binary, "watermark", "sync-cmp", "compare-from") == nil {
 		compareEngine = "watermark"
 	}
-	if !ordinarySnapshot(task) {
+	if !ordinarySnapshot(task) && !nativeTiDBTask(task) {
 		commands = append(commands, command{compareEngine, "sync-cmp"})
 	}
 	seen := map[command]bool{}

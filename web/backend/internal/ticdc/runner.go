@@ -795,8 +795,10 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	if err := r.prepareTaskCheckpoint(prepareCtx, t); err != nil {
 		return err
 	}
-	if err := r.prepareTargetTables(prepareCtx, t); err != nil {
-		return fmt.Errorf("目标表准备失败: %w", err)
+	if !nativeTiDBTask(t) {
+		if err := r.prepareTargetTables(prepareCtx, t); err != nil {
+			return fmt.Errorf("目标表准备失败: %w", err)
+		}
 	}
 	if err := r.resolveDatafile(prepareCtx, &t); err != nil {
 		return err
@@ -1379,14 +1381,17 @@ func (r *runner) updateRecovery(id string, config RecoveryConfig) (Task, error) 
 	if !ok {
 		return Task{}, os.ErrNotExist
 	}
-	if nativeTiDBTask(task) {
-		return Task{}, errors.New("TiDB 原生链路的结构和重试策略由原生服务管理")
-	}
 	if task.State == "starting" || task.State == "running" || task.State == "stopping" || task.State == "pausing" {
 		return Task{}, errors.New("请先暂停或停止任务，再修改自动恢复设置")
 	}
 	err := r.store.update(id, func(current *Task) error {
 		current.ErrorStuckMinutes = config.ErrorStuckMinutes
+		if nativeTiDBTask(*current) {
+			if config.SchemaRecovery == "follow" {
+				return errors.New("原生 TiCDC 管理增量 DDL")
+			}
+			return validateRecoveryConfig(current)
+		}
 		if config.SnapshotSpeed != "" {
 			current.SnapshotSpeed = config.SnapshotSpeed
 		}
@@ -1733,6 +1738,22 @@ func (r *runner) updateSnapshotSpeed(id string, config SnapshotSpeedConfig) (Tas
 		if err := r.store.update(id, func(t *Task) error {
 			if err := checkConcurrencyChange(*t); err != nil {
 				return err
+			}
+			if targetEngine(*t) != "tidb" && t.SnapshotSpeed != config.Speed {
+				path := r.store.path(t.ID, "tidb-native.json")
+				state, err := readNativeState(path)
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				if err == nil && !state.Complete && state.BootstrapSinkSpeed == nil {
+					if t.State == "running" || t.State == "starting" || t.State == "stopping" || t.State == "pausing" {
+						return errors.New("旧版引导正在运行，请先暂停一次以保存原有目标连接参数")
+					}
+					state.BootstrapSinkSpeed = &t.SnapshotSpeed
+					if err := writeNativeState(path, state); err != nil {
+						return err
+					}
+				}
 			}
 			t.SnapshotSpeed, t.SnapshotConcurrency = config.Speed, concurrency
 			return nil

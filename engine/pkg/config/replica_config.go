@@ -372,7 +372,8 @@ func (c *ReplicaConfig) ValidateAndAdjust(sinkURI *url.URL) error { // check sin
 		}
 	}
 
-	if c.ChangefeedErrorStuckDuration != nil &&
+	// A zero MaxElapsedTime keeps retryable changefeed errors on backoff indefinitely.
+	if c.ChangefeedErrorStuckDuration != nil && *c.ChangefeedErrorStuckDuration != 0 &&
 		*c.ChangefeedErrorStuckDuration < minChangeFeedErrorStuckDuration {
 		return cerror.ErrInvalidReplicaConfig.
 			FastGenByArgs(

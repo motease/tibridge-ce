@@ -114,6 +114,7 @@ func bindMySQLTarget(ctx context.Context, binding *Handoff, uri *url.URL) (*mySQ
 	// Bind to the server identity in addition to the password-free target URI.
 	sum := sha256.Sum256([]byte(binding.TargetDigest + "\x00" + identity))
 	binding.TargetDigest = hex.EncodeToString(sum[:])
+	cfg.IgnoreTargetColumns = targetColumns(binding.Routes)
 	cfg.SafeMode = true
 	return target, nil
 }
@@ -191,7 +192,7 @@ func (m *mySQLSnapshotTarget) protectTable(ctx context.Context, tx *sql.Tx, sour
 	if err != nil {
 		return nil, err
 	}
-	if catalog == nil || catalog.String() != name || source == nil || !matchesMySQLShape(source, catalog) {
+	if catalog == nil || catalog.String() != name || source == nil || !matchesMySQLShape(source, catalog, m.cfg.IgnoreTargetColumns[source.String()]...) {
 		return nil, bootstrapConfigError("MySQL-compatible target must match source columns and primary key exactly: " + name)
 	}
 	var secondary, partitions int
@@ -237,7 +238,38 @@ func (m *mySQLSnapshotTarget) verifyTiDBIdentity(ctx context.Context, q sqltarge
 	return nil
 }
 
-func matchesMySQLShape(source, target *mysqlbinlog.Table) bool {
+func matchesMySQLShape(source, target *mysqlbinlog.Table, names ...string) bool {
+	if len(names) > 0 {
+		mask := map[string]bool{}
+		for _, n := range names {
+			mask[strings.ToLower(n)] = true
+		}
+		project := func(t *mysqlbinlog.Table) *mysqlbinlog.Table {
+			filtered := *t
+			filtered.Columns = nil
+			filtered.Key = nil
+			positions := map[int]int{}
+			for i, col := range t.Columns {
+				if mask[strings.ToLower(col.Name)] {
+					continue
+				}
+				positions[i] = len(filtered.Columns)
+				filtered.Columns = append(filtered.Columns, col)
+			}
+			for _, k := range t.Key {
+				pos, ok := positions[k]
+				if !ok {
+					return nil
+				}
+				filtered.Key = append(filtered.Key, pos)
+			}
+			return &filtered
+		}
+		source, target = project(source), project(target)
+		if source == nil || target == nil {
+			return false
+		}
+	}
 	if len(source.Key) == 0 || !slices.Equal(source.Key, target.Key) || len(source.Columns) != len(target.Columns) {
 		return false
 	}

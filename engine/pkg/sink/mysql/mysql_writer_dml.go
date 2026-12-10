@@ -71,6 +71,20 @@ func groupEventsByTable(events []*commonEvent.DMLEvent) map[int64][][]*commonEve
 //     if there is only one rows of the whole group, we generate the sqls for the row.
 //     Otherwise, we batch all the event rows for the same dispatcherID to limited delete / update/ insert query(in order)
 func (w *Writer) prepareDMLs(events []*commonEvent.DMLEvent) (*preparedDMLs, error) {
+	if len(w.cfg.IgnoreTargetColumns) > 0 {
+		for _, ev := range events {
+			info := ev.TableInfo
+			// The feed records ownership under the source name even when this
+			// event is routed to a different target schema or table.
+			if names := w.cfg.IgnoreTargetColumns[info.TableName.Schema+"."+info.TableName.Table]; len(names) > 0 {
+				mask, err := info.TargetColumnMask(names)
+				if err != nil {
+					return nil, err
+				}
+				ev.ExternalWrite = &commonEvent.ExternalWriteOptions{IgnoreColumns: mask, KeyedUpsert: true}
+			}
+		}
+	}
 	dmls := dmlsPool.Get().(*preparedDMLs)
 	dmls.reset()
 

@@ -4,10 +4,15 @@ package ticdc
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
@@ -161,6 +166,141 @@ func TestNativeInitialDDLFeedIntent(t *testing.T) {
 	for _, tc := range cases {
 		if tc.s.canCreateInitialFeed() != tc.allow {
 			t.Fatal(tc.s)
+		}
+	}
+}
+
+func TestNativeExistingMappedTargetMustBeEmpty(t *testing.T) {
+	for _, occupied := range []bool{false, true} {
+		source, reads, _ := sqlmock.New()
+		target, writes, _ := sqlmock.New()
+		task := Task{Engine: "tidb", TargetTableMode: TargetTableModeExisting}
+		object := Object{Source: "sales.orders", TargetSchema: "archive", TargetTable: "order_copy"}
+		writes.ExpectQuery("SELECT TIDB_TABLE_ID").WithArgs("archive", "order_copy").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(12))
+		for _, step := range []struct {
+			m             sqlmock.Sqlmock
+			schema, table string
+		}{{reads, "sales", "orders"}, {writes, "archive", "order_copy"}} {
+			step.m.ExpectQuery("SHOW CREATE TABLE " + quoteNativeIdentifier(step.schema) + "[.]" + quoteNativeIdentifier(step.table)).
+				WillReturnRows(sqlmock.NewRows([]string{"table", "ddl"}).AddRow(step.table, "CREATE TABLE "+quoteNativeIdentifier(step.table)+" (id BIGINT PRIMARY KEY)"))
+		}
+		writes.ExpectQuery("SELECT EXISTS").WillReturnRows(sqlmock.NewRows([]string{"used"}).AddRow(occupied))
+		var state nativeState
+		err := prepareNativeTable(t.Context(), source, target, task, object, &state, filepath.Join(t.TempDir(), "state"))
+		if (err != nil) != occupied || state.Prepared[object.Source] == occupied {
+			t.Fatalf("occupied=%t, state=%+v, err=%v", occupied, state, err)
+		}
+		if err := reads.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		if err := writes.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+		source.Close()
+		target.Close()
+	}
+}
+
+// Runs the SQL part of the native worker in two private schemas of a test TiDB.
+// The changefeed binding itself requires a separate downstream cluster.
+func TestNativeMappedSQLSnapshot(t *testing.T) {
+	var endpoint Endpoint
+	raw := os.Getenv("TIBRIDGE_TEST_TIDB_SQL")
+	if raw == "" {
+		t.Skip("test TiDB endpoint not configured")
+	}
+	if err := json.Unmarshal([]byte(raw), &endpoint); err != nil {
+		t.Fatal("invalid test endpoint")
+	}
+	ctx := t.Context()
+	db, err := openNativeTaskDB(ctx, endpoint, "UTC", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var token [8]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		t.Fatal(err)
+	}
+	suffix := hex.EncodeToString(token[:])
+	src, dst := "tb_route_src_"+suffix, "tb_route_dst_"+suffix
+	for _, schema := range []string{src, dst} {
+		if _, err := db.ExecContext(ctx, "CREATE DATABASE "+schema); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if _, err := db.Exec("DROP DATABASE " + schema); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	const shape = " (id BIGINT NOT NULL PRIMARY KEY COMMENT 'Stable fixture key', amount INT NOT NULL COMMENT 'Snapshot test amount', remark VARCHAR(40) DEFAULT 'new' COMMENT 'Note maintained downstream') COMMENT='Mapped snapshot fixture'"
+	orig := src + ".orders"
+	if _, err := db.ExecContext(ctx, "CREATE TABLE "+orig+shape); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO "+orig+" VALUES (1,21,'source note'),(2,22,'source note')"); err != nil {
+		t.Fatal(err)
+	}
+	tso, err := nativeBootstrapStartTS(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE "+orig+" SET amount=100 WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{TargetTableModeAuto, TargetTableModeExisting, TargetTableModeManaged} {
+		o := Object{Source: orig, Kind: "table", TargetSchema: dst, IgnoreTargetColumns: []string{"REMARK", "downstream_only"}, TargetTable: "orders_" + mode}
+		task := Task{Engine: "tidb", TargetTableMode: mode, Objects: []Object{o}, SnapshotSpeed: "high"}
+		dest := dst + "." + o.TargetTable
+		switch mode {
+		case TargetTableModeExisting:
+			_, err = db.ExecContext(ctx, "CREATE TABLE "+dest+shape)
+		case TargetTableModeManaged:
+			task.TargetTableDDL = "CREATE TABLE " + dest + shape
+			err = executeManagedDDL(ctx, db, task, endpoint.Password)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state nativeState
+		if err := prepareNativeTable(ctx, db, db, task, o, &state, filepath.Join(t.TempDir(), "state.json")); err != nil {
+			t.Fatal(err)
+		}
+		// The worker opens two independent pools (source sessions are pinned to a TSO).
+		reader, err := openNativeTaskDB(ctx, endpoint, "UTC", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode != TargetTableModeAuto {
+			if _, err := db.ExecContext(ctx, "ALTER TABLE "+dest+" ADD downstream_only VARCHAR(30) NULL COMMENT 'Note supplied only at the destination'"); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareNativeTable(ctx, db, db, task, o, &state, filepath.Join(t.TempDir(), "verified.json")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		n, err := copyNativeTables(ctx, reader, db, task, "", tso)
+		defer reader.Close()
+		if err != nil || n != 2 {
+			t.Fatalf("mode %s copied %d: %v", mode, n, err)
+		}
+		var note string
+		if err := db.QueryRowContext(ctx, "SELECT remark FROM "+dest+" WHERE id=1").Scan(&note); err != nil || note != "new" {
+			t.Fatalf("initial default %q: %v", note, err)
+		}
+		if _, err := db.ExecContext(ctx, "UPDATE "+dest+" SET remark='downstream' WHERE id=1"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := copyNativeTables(ctx, reader, db, task, "", tso); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRowContext(ctx, "SELECT remark FROM "+dest+" WHERE id=1").Scan(&note); err != nil || note != "downstream" {
+			t.Fatalf("replayed note %q: %v", note, err)
+		}
+		var sum int
+		if err := db.QueryRowContext(ctx, "SELECT SUM(amount) FROM "+dest).Scan(&sum); err != nil || sum != 43 {
+			t.Fatalf("mode %s: sum=%d err=%v", mode, sum, err)
 		}
 	}
 }

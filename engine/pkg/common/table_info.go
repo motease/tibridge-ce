@@ -116,6 +116,39 @@ type TableInfo struct {
 	} `json:"-"`
 }
 
+// TargetColumnMask resolves target-owned names for a native row with unchanged column names.
+func (ti *TableInfo) TargetColumnMask(names []string) (map[string]bool, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	if len(ti.GetOrderedHandleKeyColumnIDs()) == 0 {
+		return nil, fmt.Errorf("downstream-maintained columns require a row key for %s", ti.TableName.String())
+	}
+	mask := make(map[string]bool, len(names))
+	for _, name := range names {
+		n := strings.ToLower(name)
+		if n == "" || mask[n] {
+			return nil, fmt.Errorf("invalid or duplicate downstream-maintained column %q", name)
+		}
+		mask[n] = true
+	}
+	for _, col := range ti.GetColumns() {
+		if ti.IsHandleKey(col.ID) && mask[col.Name.L] {
+			return nil, fmt.Errorf("downstream-maintained column %s is a row key", col.Name.O)
+		}
+	}
+	for _, idx := range ti.GetIndices() {
+		if idx.Unique || idx.Primary {
+			for _, col := range idx.Columns {
+				if mask[col.Name.L] {
+					return nil, fmt.Errorf("downstream-maintained column %s belongs to unique index %s", col.Name.O, idx.Name.O)
+				}
+			}
+		}
+	}
+	return mask, nil
+}
+
 func (ti *TableInfo) String() string {
 	if ti == nil {
 		return "<nil>"

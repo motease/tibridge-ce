@@ -143,7 +143,8 @@ func (l AtomicityLevel) validate(scheme string) error {
 
 // SinkConfig represents sink config for a changefeed
 type SinkConfig struct {
-	TxnAtomicity *AtomicityLevel `toml:"transaction-atomicity" json:"transaction-atomicity,omitempty"`
+	IgnoreTargetColumns map[string][]string `json:"ignore-target-columns,omitempty" toml:"ignore-target-columns"`
+	TxnAtomicity        *AtomicityLevel     `toml:"transaction-atomicity" json:"transaction-atomicity,omitempty"`
 	// Protocol is NOT available when the downstream is DB.
 	Protocol *string `toml:"protocol" json:"protocol,omitempty"`
 
@@ -811,6 +812,9 @@ func (s *SinkConfig) validateAndAdjust(sinkURI *url.URL) error {
 		return err
 	}
 
+	if len(s.IgnoreTargetColumns) > 0 && (sinkURI == nil || !(IsMySQLCompatibleScheme(sinkURI.Scheme) || IsSQLTargetScheme(sinkURI.Scheme))) {
+		return cerror.ErrInvalidReplicaConfig.FastGenByArgs("downstream-maintained columns require a SQL target")
+	}
 	if err := s.validateTableRoute(); err != nil {
 		return err
 	}

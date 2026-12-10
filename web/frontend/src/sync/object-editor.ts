@@ -193,7 +193,6 @@ export function softDeleteUnavailable(object: EditableCatalogObject, engine: str
 }
 
 export function targetColumnsUnavailable(object: { kind: SyncKind }, engine: string): string {
-  if (engine === 'tidb') return 'TiDB 原生链路暂不支持下游维护字段';
   if (object.kind === 'view' && ['cache', 'dameng'].includes(engine)) return '该视图采用整表清空重载，暂不支持保留下游维护字段';
   return '';
 }

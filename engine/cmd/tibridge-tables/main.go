@@ -48,6 +48,7 @@ pg-table-repair-timeout pg-table-repair-lock-timeout pg-table-repair-max-bytes
 mysql-address mysql-user mysql-password-file mysql-server-id mysql-tls mysql-tls-ca
 mysql-consistent-snapshot mysql-snapshot-lock mysql-snapshot-workers mysql-snapshot-slices
 mysql-snapshot-start-timeout mysql-start-position mysql-snapshot-recovery
+mysql-failover-server-uuids mysql-gtid-state-dir
 mssql-address mssql-database mssql-user mssql-password-file mssql-tls mssql-tls-ca
 mssql-start-lsn mssql-snapshot-wait mssql-snapshot-chunk-rows mssql-added-columns mssql-retire-owned-cdc
 tidb-address tidb-user tidb-password-file tidb-tls-ca fix compare-filters include-lob-values

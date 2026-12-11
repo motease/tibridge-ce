@@ -69,6 +69,13 @@ func TestOracleTableSourceHelp(t *testing.T) {
 	require.NotContains(t, diagnostics.String(), "datafile")
 }
 
+func TestMySQLTableSyncExposesGTIDFailover(t *testing.T) {
+	var out, diagnostics bytes.Buffer
+	require.Zero(t, run(t.Context(), []string{"mysql", "sync", "--help"}, &out, &diagnostics))
+	require.Contains(t, diagnostics.String(), "-mysql-failover-server-uuids")
+	require.Contains(t, diagnostics.String(), "-mysql-gtid-state-dir")
+}
+
 func TestTableSnapshotCommands(t *testing.T) {
 	for _, driver := range []string{"oracle", "mysql", "postgres", "mssql"} {
 		var out, diagnostics bytes.Buffer

@@ -7,7 +7,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math/big"
 	"strings"
 
 	"github.com/pingcap/ticdc/pkg/externalsource/initialddl"
@@ -105,10 +104,8 @@ func defaultMatches(target string, want initialddl.Default, expr sql.NullString)
 	if want.Kind == initialddl.BooleanDefault && got.Kind == initialddl.NumberDefault {
 		return (want.Value == "true" && got.Value == "1") || (want.Value == "false" && got.Value == "0")
 	}
-	if want.Kind == initialddl.NumberDefault && got.Kind == initialddl.NumberDefault {
-		w, ok := new(big.Rat).SetString(want.Value)
-		g, valid := new(big.Rat).SetString(got.Value)
-		return ok && valid && w.Cmp(g) == 0
+	if want.Kind == initialddl.NumberDefault {
+		return want.SameNumber(got)
 	}
 	return want == got
 }

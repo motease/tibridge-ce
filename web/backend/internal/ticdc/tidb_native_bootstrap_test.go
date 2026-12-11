@@ -469,6 +469,91 @@ func TestNativeBootstrapPauseStatus(t *testing.T) {
 	}
 }
 
+func TestNativeBootstrapCanReviseDDLBeforeSnapshotWrites(t *testing.T) {
+	store := newTestStore(t)
+	task := nativeBootstrapTestTask()
+	task.ID, task.Name = "bootstrap_ddl", "bootstrap DDL"
+	task.Source.Password = "source-test"
+	task.TargetTableMode, task.TargetTableDDL = TargetTableModeManaged, "CREATE TABLE public.orders (id INT PRIMARY KEY)"
+	task, err := store.create(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := nativeState{FeedID: task.TiDBChangefeedID, Fingerprint: nativeFingerprint(task), ClusterID: 7, StartTS: 100, SnapshotTS: 100}
+	statePath := store.path(task.ID, "tidb-native.json")
+	if err := writeNativeState(statePath, state); err != nil {
+		t.Fatal(err)
+	}
+	r := newRunner(store, "unused")
+	r.findTaskProcesses = func(Task) ([]taskProcess, error) { return nil, nil }
+	revised := TargetTableConfig{Mode: TargetTableModeManaged, DDL: "CREATE TABLE public.orders (id BIGINT PRIMARY KEY)"}
+	if _, err := r.updateTargetTables(task.ID, revised); err == nil {
+		t.Fatal("missing Engine state file must not prove a snapshot has never written")
+	}
+	path := store.path(task.ID, nativeBootstrapFile)
+	db, err := bbolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.updateTargetTables(task.ID, TargetTableConfig{Mode: TargetTableModeAuto}); err == nil {
+		t.Fatal("an assigned snapshot TSO should still pin the target preparation mode")
+	}
+	updated, err := r.updateTargetTables(task.ID, revised)
+	if err != nil || updated.TargetTableDDL != revised.DDL {
+		t.Fatalf("failed catalog admission should allow DDL correction, got %v", err)
+	}
+	retry, err := nativeBootstrapCanRetryDDL(filepath.Dir(path), state, updated)
+	if err != nil || !retry {
+		t.Fatalf("corrected DDL was not eligible to run again: %v", err)
+	}
+	if saved, err := readNativeState(statePath); err != nil || saved.StartTS != state.StartTS || saved.Fingerprint != state.Fingerprint {
+		t.Fatalf("DDL correction changed the bootstrap binding: %+v, %v", saved, err)
+	}
+	source, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT @@tidb_current_ts").WillReturnRows(sqlmock.NewRows([]string{"tso"}).AddRow(uint64(412)))
+	mock.ExpectRollback()
+	if err := persistNativeBootstrapStartTS(t.Context(), source, statePath, &state); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := readNativeState(statePath)
+	if err != nil || saved.StartTS != 412 || saved.SnapshotTS != 412 || saved.Fingerprint != nativeFingerprint(updated) || state.StartTS != saved.StartTS {
+		t.Fatalf("retry did not persist and use the fresh TSO: %+v, %v", saved, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = bbolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.Update(func(tx *bbolt.Tx) error {
+		bucket, err := tx.CreateBucket([]byte("tidb-bootstrap"))
+		if err != nil {
+			return err
+		}
+		return bucket.Put([]byte("state"), []byte(`{"version":1,"progress":[{}]}`))
+	})
+	closeErr := db.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("could not seed Engine snapshot state: %v, %v", err, closeErr)
+	}
+	if _, err := r.updateTargetTables(task.ID, TargetTableConfig{Mode: TargetTableModeManaged, DDL: task.TargetTableDDL}); err == nil {
+		t.Fatal("editing must be blocked as soon as the Engine records a snapshot shape, even before recorded progress")
+	}
+	retry, err = nativeBootstrapCanRetryDDL(filepath.Dir(path), state, updated)
+	if err != nil || retry {
+		t.Fatalf("DDL must not run after snapshot admission: retry=%v, %v", retry, err)
+	}
+}
+
 func TestNativeRetryPolicyPreservesMappedFeed(t *testing.T) {
 	task := nativeBootstrapTestTask()
 	task.TargetEngine = "tidb"

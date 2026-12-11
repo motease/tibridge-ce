@@ -120,6 +120,13 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, start externalsource
 	// only after all snapshot chunks have been written.
 	cfg.gates = nil
 	cfg.startSeal = boundary.seal
+	cfg.retentionCheckpoint = durable.Persisted
+	if boundary.coverage != "" {
+		cfg.failoverSeed, err = parseFailoverCoverage(boundary.coverage)
+		if err != nil {
+			return err
+		}
+	}
 	// The spool acknowledges capture immediately, hiding a downstream View
 	// sink's buffered group from stream's backpressure-based flush trigger.
 	if cfg.Heartbeat <= 0 || cfg.Heartbeat > heartbeatInterval {
@@ -162,7 +169,7 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, start externalsource
 	closeRead()
 	seq++
 	completion := (position{server: cfg.ServerUUID, file: boundary.file, pos: boundary.pos, seal: boundary.seal}).encode()
-	if err := f.apply(captureCtx, &externalsource.Txn{CommitSeq: seq, Position: completion}, 0); err != nil {
+	if err := f.apply(captureCtx, &externalsource.Txn{CommitSeq: seq, Position: completion, GTIDCoverage: boundary.coverage}, 0); err != nil {
 		return err
 	}
 	if err := waitSnapshotPersisted(captureCtx, durable, completion, seq); err != nil {

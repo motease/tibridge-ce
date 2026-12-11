@@ -107,6 +107,9 @@ func taskBinaryChecks(ctx context.Context, binary string, task Task) (checks []C
 		}
 	}
 	required.sync = append(required.sync, "error-stuck-duration")
+	if task.Engine == "mysql" && task.MySQLFailoverServerUUIDs != "" {
+		required.sync = append(required.sync, "mysql-consistent-snapshot", "mysql-failover-server-uuids", "mysql-gtid-state-dir")
+	}
 
 	if task.ObjectFailurePolicy == "isolate" {
 		required.sync = append(required.sync, "object-failure-policy", "object-state-file", "object-retry-file")
@@ -286,7 +289,7 @@ func (r *runner) capturePreflight(ctx context.Context, task Task) (Preflight, er
 	target.Password = string(targetPassword)
 	if targetEngine(task) != "tidb" {
 		result.Checks = append(result.Checks, targetTableModeCheck(task))
-		result.Checks = append(result.Checks, checkNonTiDBTarget(ctx, task, source, target.Password)...)
+		result.Checks = append(result.Checks, checkNonTiDBTarget(ctx, task, source, target.Password, result.Checks)...)
 		result.Checks = append(result.Checks, r.existingStructureCheck(ctx, task)...)
 		redactChecks(result.Checks, target.Password)
 		return result, nil

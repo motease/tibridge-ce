@@ -496,6 +496,13 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 				args = append(args, "--pg-consistent-snapshot")
 			}
 		}
+		if t.Engine == "mysql" && t.MySQLFailoverServerUUIDs != "" && kind == "table" {
+			if !CommunityEdition {
+				args = append(args, "--mysql-consistent-snapshot")
+			}
+			args = append(args, "--mysql-failover-server-uuids", t.MySQLFailoverServerUUIDs,
+				"--mysql-gtid-state-dir", r.store.path(t.ID, "mysql-gtid-"+kind))
+		}
 		if t.Engine == "oracle" {
 			dictionary := "none"
 			if managedDictionary {
@@ -798,7 +805,7 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		return err
 	}
 	if !nativeTiDBTask(t) {
-		if err := r.prepareTargetTables(prepareCtx, t); err != nil {
+		if err := r.prepareTargetTables(prepareCtx, t, false); err != nil {
 			return fmt.Errorf("目标表准备失败: %w", err)
 		}
 	}

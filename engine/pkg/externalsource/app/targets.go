@@ -55,6 +55,14 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		}
 	}
 	allowCreate := options.CreateTargetTables || !options.BaseTablesOnly
+	ts := options.target()
+	var charset, nationalCharset string
+	if portable, ok := ts.(sqlTarget); allowCreate && ok && portable.kind == targetTSQL && options.Source != SourceYashan {
+		charset, nationalCharset, err = oracleschema.DatabaseCharsets(ctx, conn)
+		if err != nil {
+			return fmt.Errorf("read Oracle character sets for SQL Server column widths: %w", err)
+		}
+	}
 	oracleMajor := 0
 	if allowCreate && (options.Source == SourceLogMiner || options.Source == SourceFingerprint) {
 		oracleMajor, err = oraclelogminer.ServerMajor(ctx, conn)
@@ -106,7 +114,7 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 				return err
 			}
 		}
-		database, srcCols := "Oracle", oracleColumns(cols)
+		database, srcCols := "Oracle", oracleColumns(cols, charset, nationalCharset)
 		if options.Source == SourceYashan {
 			database, srcCols = "YashanDB", yashanColumns(cols)
 		}
@@ -144,7 +152,7 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		}
 		attrs.Source = r.Source
 		attrs.SelectKey(key, r.Key)
-		if ts := options.target(); !ts.mysql() {
+		if !ts.mysql() {
 			if err := preparePortableColumns(ctx, ts, target, rule, r, database, srcCols, key, keys, attrs, allowCreate); err != nil {
 				return err
 			}
@@ -226,8 +234,33 @@ func createTargetTable(ctx context.Context, t targetSQL, target sqltarget.Querie
 }
 
 // oracleColumns describes Oracle columns for createTableSQL and targetIRTable.
-func oracleColumns(cols []oracleschema.Column) []sourceColumn {
-	return oracleFamilyColumns(cols, oracleschema.TiDBType, oracleschema.IRType)
+func oracleColumns(cols []oracleschema.Column, charset, nationalCharset string) []sourceColumn {
+	out := oracleFamilyColumns(cols, oracleschema.TiDBType, oracleschema.IRType)
+	for i, c := range cols {
+		if c.CharLength <= 0 || c.DataLength <= 0 {
+			continue
+		}
+		switch strings.ToUpper(c.DataType) {
+		case "CHAR", "VARCHAR", "VARCHAR2":
+			out[i].sqlServerTextWidth = oracleUTF16Width(c, charset)
+		case "NCHAR", "NVARCHAR", "NVARCHAR2":
+			out[i].sqlServerTextWidth = oracleUTF16Width(c, nationalCharset)
+		}
+	}
+	return out
+}
+
+func oracleUTF16Width(c oracleschema.Column, charset string) int {
+	switch strings.ToUpper(charset) {
+	case "AL16UTF16", "AL16UTF16LE":
+		// DATA_LENGTH is a byte ceiling in the same encoding as the target.
+		return int(c.DataLength / 2)
+	case "ZHS16GBK", "ZHT16BIG5", "US7ASCII":
+		// These character sets use only BMP characters.
+		return int(min(c.CharLength, c.DataLength))
+	default:
+		return int(min(2*c.CharLength, c.DataLength))
+	}
 }
 
 // yashanColumns describes YashanDB columns for createTableSQL and
@@ -266,6 +299,30 @@ type sourceColumn struct {
 	// ir returns the logical type of the column, for a target that is not
 	// MySQL compatible; false when the source type has none.
 	ir func() (ir.Type, bool)
+	// Bound in UTF-16 units for automatically created Oracle text columns.
+	sqlServerTextWidth int
+}
+
+func oracleSQLServerTextWidths(target sqlTarget, database string, rule *externalsource.ResolvedRule,
+	config externalsource.TableRule, cols []sourceColumn,
+) map[string]int {
+	if database != "Oracle" || target.kind != targetTSQL {
+		return nil
+	}
+	explicit := make(map[string]bool, len(config.ColumnTypes))
+	for source := range config.ColumnTypes {
+		explicit[strings.ToUpper(strings.TrimSpace(source))] = true
+	}
+	widths := make(map[string]int)
+	for _, c := range cols {
+		if c.sqlServerTextWidth == 0 || explicit[strings.ToUpper(c.Name)] {
+			continue
+		}
+		if targetName, included := rule.DDLColumn(c.Name, target.dialect.FoldName); included {
+			widths[targetName] = c.sqlServerTextWidth
+		}
+	}
+	return widths
 }
 
 // irTypeOf returns the logical type of a TiDB column type, such as one of
@@ -390,11 +447,45 @@ func exchangeTargetColumn(rule *externalsource.ResolvedRule, cols []sourceColumn
 func createIRTargetTable(ctx context.Context, ts targetSQL, target *sql.DB, rule *externalsource.ResolvedRule,
 	r externalsource.TableRule, database string, cols []sourceColumn, key []string,
 ) error {
-	t, err := targetIRTable(ts.(sqlTarget).dialect.FoldName, rule, r, database, cols, key)
+	targetSQL := ts.(sqlTarget)
+	t, err := targetIRTable(targetSQL.dialect.FoldName, rule, r, database, cols, key)
+	if err != nil {
+		return err
+	}
+	if err := checkOracleSQLServerNumericDDL(targetSQL, database, rule.Source, t); err != nil {
+		return err
+	}
+	t, err = widenOracleSQLServerText(ctx, target, t, oracleSQLServerTextWidths(targetSQL, database, rule, r, cols), targetSQL.dialect, nil)
 	if err != nil {
 		return err
 	}
 	return ts.createIRTable(ctx, target, rule, t, nil)
+}
+
+// Check the mapped columns before generating CREATE TABLE, where the generic
+// SQL Server renderer would otherwise substitute text for an inexact decimal.
+func checkOracleSQLServerNumericDDL(target sqlTarget, sourceDB, source string, table ir.Table) error {
+	if sourceDB != "Oracle" || target.kind != targetTSQL {
+		return nil
+	}
+	var failures []string
+	for _, column := range table.Columns {
+		typ := column.Type
+		if typ.Kind != ir.KindDecimal {
+			continue
+		}
+		switch {
+		case typ.Precision <= 0:
+			failures = append(failures, fmt.Sprintf("%s (%s) has no fixed SQL Server DECIMAL mapping", column.Name, typ.SourceName))
+		case typ.Precision > 38 || typ.Scale < 0 || typ.Scale > typ.Precision:
+			failures = append(failures, fmt.Sprintf("%s requires DECIMAL(%d,%d), outside the SQL Server precision or scale range", column.Name, typ.Precision, typ.Scale))
+		}
+	}
+	if len(failures) == 0 {
+		return nil
+	}
+	return errors.ErrExternalSourceTargetTable.GenWithStackByArgs(source, strings.Join(failures, "; ")+
+		"; explicitly choose a target type in column_types")
 }
 
 // maxKeyBytes is the TiDB limit on the length of a key (max-index-length).

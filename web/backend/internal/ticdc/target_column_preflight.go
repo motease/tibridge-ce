@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -18,6 +19,91 @@ type targetColumnMetadata struct {
 	name, typ string
 	length    sql.NullInt64
 	nullable  string
+}
+
+func mappedOracleTargetColumn(object Object, source string) (string, bool) {
+	includes := func(names []string, name string) bool {
+		return slices.ContainsFunc(names, func(v string) bool { return strings.EqualFold(v, name) })
+	}
+	if includes(object.IgnoreColumns, source) {
+		return "", false
+	}
+	name := source
+	for from, to := range object.Columns {
+		if strings.EqualFold(from, source) {
+			name = to
+			break
+		}
+	}
+	if includes(object.IgnoreTargetColumns, name) || object.ExchangeType != nil && strings.EqualFold(object.ExchangeType.Column, name) {
+		return "", false
+	}
+	return name, true
+}
+
+func sqlServerUnicodeTargetChecks(parent context.Context, db targetQuerier, objects []Object, sourceChecks []Check) []Check {
+	const query = `SELECT c.name, c.collation_name, CONVERT(int, COLLATIONPROPERTY(c.collation_name, 'Version'))
+FROM sys.columns c
+WHERE c.object_id = OBJECT_ID(QUOTENAME(@p1) + N'.' + QUOTENAME(@p2), N'U')
+AND c.system_type_id IN (99, 231, 239) AND c.collation_name IS NOT NULL
+ORDER BY c.column_id`
+	sourceColumns := make(map[string][]oracleColumn)
+	for _, check := range sourceChecks {
+		if m := check.oracleOutputColumns; m != nil {
+			sourceColumns[strings.ToUpper(m.source)] = m.columns
+		}
+	}
+	if len(sourceColumns) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	var findings []string
+	for _, obj := range objects {
+		mapped := make(map[string]bool)
+		for _, col := range sourceColumns[strings.ToUpper(obj.Source)] {
+			switch strings.ToUpper(col.typ) {
+			case "CHAR", "NCHAR", "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2", "CLOB", "NCLOB", "LONG", "XMLTYPE":
+				if name, include := mappedOracleTargetColumn(obj, col.name); include {
+					mapped[strings.ToUpper(name)] = true
+				}
+			}
+		}
+		if len(mapped) == 0 {
+			continue
+		}
+		rows, err := db.QueryContext(ctx, query, obj.TargetSchema, obj.TargetTable)
+		if err == nil {
+			for rows.Next() {
+				var name, collation string
+				var version int
+				if err = rows.Scan(&name, &collation, &version); err != nil {
+					break
+				}
+				upper := strings.ToUpper(collation)
+				// Match the SQL Server writer's check for SC and modern collations.
+				supported := version >= 3 || strings.HasSuffix(upper, "_SC") ||
+					strings.Contains(upper, "_SC_") || strings.HasSuffix(upper, "_UTF8")
+				if mapped[strings.ToUpper(name)] && !supported {
+					findings = append(findings, fmt.Sprintf("%s.%s.%s (%s)", obj.TargetSchema, obj.TargetTable, name, collation))
+				}
+			}
+			if err == nil {
+				err = rows.Err()
+			}
+			rows.Close()
+		}
+		if err != nil {
+			findings = append(findings, fmt.Sprintf("未能完成 %s.%s 的目录检查: %v", obj.TargetSchema, obj.TargetTable, err))
+			break
+		}
+	}
+	if len(findings) == 0 {
+		return nil
+	}
+	return []Check{{Name: "SQL Server 目标列 Unicode 排序规则", OK: true, Level: CheckWarning,
+		Detail: "以下现有目标列可能无法写入 Unicode 补充字符，建议使用支持补充字符的排序规则。预检未扫描源数据。\n" +
+			strings.Join(findings, "\n")}}
 }
 
 // Reuse the source columns from preflight and cap target metadata reads.
@@ -92,31 +178,14 @@ func readTargetColumnMetadata(ctx context.Context, db *sql.DB, object Object) ([
 
 func compareTargetColumns(object Object, source []oracleColumn, target []targetColumnMetadata, nullProof ...map[string]bool) Check {
 	check := Check{Name: object.Source + " 目标字段轻量兼容性", OK: true, Detail: "映射列存在；未扫描业务数据，实际值仍在运行期校验"}
-	ignored := func(names []string, name string) bool {
-		for _, v := range names {
-			if strings.EqualFold(v, name) {
-				return true
-			}
-		}
-		return false
-	}
 	targets := map[string]targetColumnMetadata{}
 	for _, c := range target {
 		targets[strings.ToUpper(c.name)] = c
 	}
 	var missing, nullRejected, risks, proven []string
 	for _, c := range source {
-		if ignored(object.IgnoreColumns, c.name) {
-			continue
-		}
-		name := c.name
-		for from, to := range object.Columns {
-			if strings.EqualFold(from, c.name) {
-				name = to
-				break
-			}
-		}
-		if ignored(object.IgnoreTargetColumns, name) || object.ExchangeType != nil && strings.EqualFold(object.ExchangeType.Column, name) {
+		name, include := mappedOracleTargetColumn(object, c.name)
+		if !include {
 			continue
 		}
 		t, ok := targets[strings.ToUpper(name)]

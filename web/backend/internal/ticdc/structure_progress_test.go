@@ -28,6 +28,30 @@ func TestPrecisionLossStopsAutomaticRestart(t *testing.T) {
 	}
 }
 
+func TestSQLServerCollationStopsAutomaticRestart(t *testing.T) {
+	const reason = "the initial snapshot is incomplete: [CDC:ErrSQLTargetConvertValue] table replica.text column national_variable: [CDC:ErrSQLTargetInvalidConfig] SQL Server target collation does not support supplementary characters for nvarchar(40)"
+	line := fmt.Sprintf("[ERROR] [\"applier exited with error\"] [error=%q]", reason)
+	if got := taskCorrectionFromLog(line); got != reason {
+		t.Fatalf("got correction %q, want %q", got, reason)
+	}
+	r := &runner{}
+	if r.restartDue(Task{State: "failed", AutoResume: true, KeepAlive: true, LastExitReason: reason}) {
+		t.Fatal("incompatible target collation must wait for manual correction")
+	}
+}
+
+func TestMySQLDDLStopsAutomaticRestart(t *testing.T) {
+	const reason = "[manual_recovery_required] [CDC:ErrExternalSourceSchemaDrift] DDL changed a fixed MySQL captured table app.orders at binlog.000003:1234"
+	line := fmt.Sprintf("[ERROR] [\"applier exited with error\"] [error=%q]", reason)
+	if got := taskCorrectionFromLog(line); got != reason {
+		t.Fatalf("got correction %q, want %q", got, reason)
+	}
+	r := &runner{}
+	if r.restartDue(Task{State: "failed", AutoResume: true, KeepAlive: true, LastExitReason: reason}) {
+		t.Fatal("source DDL must wait for manual correction")
+	}
+}
+
 func TestStructureFailuresStopRunner(t *testing.T) {
 	if os.Getenv("TIBRIDGE_TEST_STRUCTURE_CHILD") == "1" {
 		fmt.Fprintln(os.Stderr, twoStructureErrors)

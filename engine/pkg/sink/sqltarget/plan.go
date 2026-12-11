@@ -292,16 +292,33 @@ func (p *tablePlan) uniqueChanged(pre, post *chunk.Row, columns []*model.ColumnI
 	return false
 }
 
+// TargetWriteError carries the destination and phase of a failed DML event.
+// Column is present when binding or the target error identifies it.
+type TargetWriteError struct {
+	Schema, Table, Column string
+	Snapshot              bool
+	err                   error
+}
+
+func (e *TargetWriteError) Error() string { return e.err.Error() }
+func (e *TargetWriteError) Unwrap() error { return e.err }
+func (e *TargetWriteError) Cause() error  { return e.err }
+func (e *TargetWriteError) Format(s fmt.State, verb rune) {
+	fmt.Fprintf(s, fmt.FormatString(s, verb), e.err)
+}
+
 // bindRow binds the columns at offsets of cols in row.
-func (p *tablePlan) bindRow(d Dialect, row *chunk.Row, cols []int, args []any) ([]any, error) {
+func (p *tablePlan) bindRow(d Dialect, row *chunk.Row, cols []int, snapshot bool) ([]any, error) {
+	args := make([]any, 0, len(cols))
 	for _, c := range cols {
 		pc := &p.cols[c]
 		v := ir.TiDBValue(row, pc.chunkIdx, pc.ft)
 		dst := &p.target.Columns[pc.dstIdx]
 		arg, err := d.Bind(pc.bind, v, dst)
 		if err != nil {
-			return nil, errors.WrapError(errors.ErrSQLTargetConvertValue, err,
-				fmt.Sprintf("table %s column %s", targetName(p.target.Schema, p.target.Name), dst.Name))
+			return nil, &TargetWriteError{Schema: p.target.Schema, Table: p.target.Name, Column: dst.Name, Snapshot: snapshot,
+				err: errors.WrapError(errors.ErrSQLTargetConvertValue, err,
+					fmt.Sprintf("table %s column %s", targetName(p.target.Schema, p.target.Name), dst.Name))}
 		}
 		args = append(args, arg)
 	}

@@ -205,7 +205,10 @@ type Config struct {
 	PlanDDL        func(database, statement string, sqlMode uint64) (DDLPlan, error)
 
 	// CompleteTxnBytes disables partial publication and bounds whole shared transactions; zero keeps legacy splitting.
-	CompleteTxnBytes int
+	CompleteTxnBytes    int
+	FailoverServers     map[string]bool
+	failoverSeed        gomysql.GTIDSet
+	retentionCheckpoint func() externalsource.Checkpoint
 	// SpillLargeTransactions keeps ordinary consistent capture commit-aligned
 	// when an open transaction exceeds its in-memory row or byte budget.
 	SpillLargeTransactions bool
@@ -348,6 +351,29 @@ func Run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 	if err != nil {
 		return err
 	}
+	if len(cfg.FailoverServers) > 0 {
+		if err := validateFailoverServers(cfg.FailoverServers, pos.server, cfg.ServerUUID); err != nil {
+			return err
+		}
+		if cfg.DB == nil || !cfg.ConsistentSnapshot || cfg.Stream != nil || cfg.History != nil ||
+			cfg.OceanBaseBinlog != nil || cfg.OriginTable != "" || len(cfg.Views) != 0 || len(cfg.RowKeyTables) != 0 {
+			return errUnsupported("MySQL GTID failover requires a standalone consistent snapshot of keyed base tables")
+		}
+		if pos.snapshot == nil {
+			seed, err := parseFailoverCoverage(start.GTIDCoverage)
+			if err != nil {
+				return err
+			}
+			if err := prepareFailoverResume(ctx, cfg.DB, seed); err != nil {
+				return err
+			}
+			cfg.failoverSeed = seed
+			cfg.CompleteTxnBytes = 64 << 20
+			return stream(ctx, &cfg, "", 4, start.CommitSeq, &flow{sink: sink, budget: flowBudget})
+		}
+	} else if pos.gtid {
+		return errPositionLost("MySQL checkpoint requires the configured GTID failover topology")
+	}
 	if cfg.completeGTIDs && (pos.snapshot != nil || cfg.ConsistentSnapshot || cfg.Stream != nil || cfg.History != nil || cfg.CompleteTxnBytes <= 0) {
 		return errUnsupported("complete GTID coverage requires standalone bounded streaming, without a snapshot or replacement stream")
 	}
@@ -418,6 +444,16 @@ func Run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 }
 
 func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint64, f *flow) error {
+	if runtime, ok := f.sink.(persistedSnapshotSink); ok {
+		cfg.retentionCheckpoint = runtime.Persisted
+	}
+	var retention binlogRetentionWarning
+	var coverage gomysql.GTIDSet
+	if cfg.failoverSeed != nil {
+		coverage = cfg.failoverSeed.Clone()
+		cfg.completeGTIDs = true
+		cfg.startSeal = ""
+	}
 	// Capture only the synchronous recovery owner, before the runtime wrapper.
 	// Initial snapshot frontier/queue sinks must never invoke target idle work.
 	var idle *readOnlyIdleState
@@ -455,8 +491,12 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		sc.RawModeEnabled = true
 	}
 	var verify func(*client.Conn) error
+	seed := cfg.gtidSeed
 	if cfg.readOnlyPoint != nil {
 		verify = func(c *client.Conn) error { return verifyReadOnlyPurged(c, *cfg.readOnlyPoint) }
+	} else if coverage != nil {
+		seed = coverage.Clone()
+		verify = func(c *client.Conn) error { return verifyFailoverDump(c, seed) }
 	}
 	var streamer BinlogEventReader
 	var closeStream func()
@@ -464,7 +504,7 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 	if cfg.OceanBaseBinlog != nil {
 		streamer, closeStream, err = OpenOceanBaseBinlog(ctx, sc, cfg.ServerUUID, file, startOffset)
 	} else {
-		streamer, closeStream, err = openBinlogCaptureChecked(ctx, sc, cfg.ServerUUID, file, startOffset, cfg.gtidSeed, verify)
+		streamer, closeStream, err = openBinlogCaptureChecked(ctx, sc, cfg.ServerUUID, file, startOffset, seed, verify)
 	}
 	if err != nil {
 		return err
@@ -518,7 +558,7 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		names[i] = t.String()
 	}
 	startPosition := fmt.Sprintf("%s:%d", file, pos)
-	if cfg.gtidSeed != nil {
+	if seed != nil {
 		startPosition = "GTID auto position"
 	}
 	log.Info("mysql binlog streaming started", zap.String("position", startPosition),
@@ -571,6 +611,11 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 	// over the transactions of other tables, and the sink applies those it
 	// holds.
 	beat := func() error {
+		if coverage != nil {
+			// Every completed GTID, even one with no mapped rows, carries
+			// its own receipt. File introductions alone cannot advance it.
+			return nil
+		}
 		if rotation != nil && rotation.awaitingPrevious {
 			return nil // Neither pos=4 nor an unverified successor is deliverable.
 		}
@@ -595,6 +640,7 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 	}
 	remainingSilence := silence
 	for {
+		retention.probe(ctx, cfg, time.Now())
 		var runtimeDue time.Time
 		if runtime != nil {
 			var err error
@@ -712,6 +758,11 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		if err := rotation.event(ctx, cfg, asm, ev); err != nil {
 			return err
 		}
+		if coverage != nil {
+			if err := validateFailoverEvent(asm, ev); err != nil {
+				return err
+			}
+		}
 		txns, err := asm.event(ev)
 		if err != nil {
 			return err
@@ -765,6 +816,11 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 				zap.String("position", fmt.Sprintf("%s:%d", asm.file, asm.end)))
 		}
 		for _, txn := range txns {
+			if coverage != nil {
+				if err := recordFailoverTransaction(coverage, txn); err != nil {
+					return err
+				}
+			}
 			if err := cfg.gate(txn); err != nil {
 				return err
 			}
@@ -918,6 +974,13 @@ func CheckServer(ctx context.Context, db *sql.DB) (_ *Server, err error) {
 
 // BinlogPosition returns the position the server writes its binlog at.
 func BinlogPosition(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, err error) {
+	file, offset, _, err := binlogStatus(ctx, conn)
+	return file, offset, err
+}
+
+// The file offset and executed GTIDs must come from the same status row;
+// a separate GTID query can include a transaction beyond the file boundary.
+func binlogStatus(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, _ string, err error) {
 	defer func() { err = ClassifyError(err) }()
 	// SHOW MASTER STATUS was renamed in MySQL 8.2 and removed in 8.4.
 	rows, err := conn.QueryContext(ctx, "SHOW BINARY LOG STATUS")
@@ -926,18 +989,18 @@ func BinlogPosition(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, er
 		rows, err = conn.QueryContext(ctx, "SHOW MASTER STATUS")
 	}
 	if err != nil {
-		return "", 0, errors.WrapError(errors.ErrMySQLQueryError, err)
+		return "", 0, "", errors.WrapError(errors.ErrMySQLQueryError, err)
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
-		return "", 0, errors.WrapError(errors.ErrMySQLQueryError, err)
+		return "", 0, "", errors.WrapError(errors.ErrMySQLQueryError, err)
 	}
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
-			return "", 0, errors.WrapError(errors.ErrMySQLQueryError, err)
+			return "", 0, "", errors.WrapError(errors.ErrMySQLQueryError, err)
 		}
-		return "", 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("the server writes no binlog")
+		return "", 0, "", errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("the server writes no binlog")
 	}
 	var (
 		file string
@@ -949,9 +1012,14 @@ func BinlogPosition(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, er
 		dest = append(dest, &rest[i])
 	}
 	if err := rows.Scan(dest...); err != nil {
-		return "", 0, errors.WrapError(errors.ErrMySQLQueryError, err)
+		return "", 0, "", errors.WrapError(errors.ErrMySQLQueryError, err)
 	}
-	return file, pos, nil
+	for i := 2; i < len(cols); i++ {
+		if strings.EqualFold(cols[i], "Executed_Gtid_Set") {
+			return file, pos, coveragePrefix + string(rest[i]), nil
+		}
+	}
+	return file, pos, "", nil
 }
 
 // SnapshotStart returns the binlog position a new snapshot of the tables

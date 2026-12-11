@@ -47,7 +47,9 @@ func engineStructureSummary(reason string) string {
 func needsTaskCorrection(reason string) bool {
 	s := strings.ToLower(reason)
 	if strings.Contains(s, structureFailureTitle) || strings.Contains(s, "[manual_recovery_required]") ||
-		strings.Contains(s, "[cdc:errexternalsourceprecisionloss]") || strings.Contains(s, "目标缺少映射列") {
+		strings.Contains(s, "[cdc:errexternalsourceprecisionloss]") || strings.Contains(s, "目标缺少映射列") ||
+		strings.Contains(s, "sql server target collation does not support supplementary characters") ||
+		strings.Contains(s, "[cdc:errsqltargetinvalidconfig]") && strings.Contains(s, "sql server rejected target dml") {
 		return true
 	}
 	// Older collectors cannot emit the typed recovery marker yet.

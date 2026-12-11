@@ -57,7 +57,7 @@ func validateTargetDDL(engine, mode, ddl string) error {
 	if len(ddl) > maxTargetTableDDLBytes {
 		return errors.New("预置建表 SQL 不能超过 256 KiB")
 	}
-	if targetTableMode(Task{TargetTableMode: mode, TargetTableDDL: ddl}) != TargetTableModeManaged {
+	if mode != TargetTableModeManaged && strings.TrimSpace(ddl) == "" {
 		return nil
 	}
 	statements, err := splitDialectDDL(ddl, engine)
@@ -195,7 +195,7 @@ func (r *runner) prepareTaskCheckpoint(ctx context.Context, t Task) error {
 	return r.store.initializeCheckpoint(ctx, t, string(password))
 }
 
-func (r *runner) prepareTargetTables(ctx context.Context, task Task) error {
+func (r *runner) prepareTargetTables(ctx context.Context, task Task, manual bool) error {
 	if targetTableMode(task) != TargetTableModeManaged {
 		return nil
 	}
@@ -208,7 +208,74 @@ func (r *runner) prepareTargetTables(ctx context.Context, task Task) error {
 		return fmt.Errorf("连接目标库失败: %w", redactDBError(err, string(password)))
 	}
 	defer db.Close()
-	return executeManagedDDL(ctx, db, task, string(password))
+	return prepareManagedTargetTables(ctx, db, task, string(password), manual)
+}
+
+func targetPreparationHasCheckpoint(ctx context.Context, db targetQuerier, task Task) (bool, error) {
+	// Check the durable target checkpoint, even if the Web process never
+	// recorded a successful start (for example, after a worker crash).
+	name := task.ID + "_table"
+	query := "SELECT 1 FROM " + checkpointTableSQL(task, "external_source_checkpoint") +
+		" WHERE applier_name = " + targetParameter(task, 1)
+	args := []any{name}
+	if task.Engine == "oracle" && targetEngine(task) == "tidb" {
+		// Include the coordinator's child appliers even if isolation was disabled.
+		prefix := name + ".oi."
+		query += " OR SUBSTR(applier_name, 1, ?) = ?"
+		args = append(args, len(prefix), prefix)
+	}
+	var found int
+	err := db.QueryRowContext(ctx, query, args...).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) || targetTableMissing(task, err) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func prepareManagedTargetTables(ctx context.Context, db *sql.DB, task Task, password string, manual bool) error {
+	hasCheckpoint, err := targetPreparationHasCheckpoint(ctx, db, task)
+	if err != nil {
+		return fmt.Errorf("读取目标恢复点失败: %w", redactDBError(err, password))
+	}
+	if !hasCheckpoint {
+		return executeManagedDDL(ctx, db, task, password)
+	}
+	missing, err := missingMappedTargetTables(ctx, db, task)
+	if err != nil {
+		return fmt.Errorf("读取映射目标表失败: %w", redactDBError(err, password))
+	}
+	if len(missing) > 0 {
+		detail := missingMappedTargetTablesDetail(missing) + "；请恢复目标表及其数据，或执行重新全量同步"
+		return errors.New(structureFailureSummary([]structureFailure{{"目标恢复点已存在", detail}}))
+	}
+	if manual {
+		return errors.New("目标恢复点已存在，预置建表 SQL 仅在首次启动或重新全量同步时执行")
+	}
+	return nil
+}
+
+func (r *runner) checkInferredTargetPreparation(ctx context.Context, task Task) error {
+	password, err := os.ReadFile(r.store.path(task.ID, "target.pwd"))
+	if err != nil {
+		return err
+	}
+	db, err := openCheckpointTarget(ctx, task, string(password))
+	if err != nil {
+		return fmt.Errorf("连接目标库失败: %w", redactDBError(err, string(password)))
+	}
+	defer db.Close()
+	return requireNoInferredTargetCheckpoint(ctx, db, task, string(password))
+}
+
+func requireNoInferredTargetCheckpoint(ctx context.Context, db targetQuerier, task Task, password string) error {
+	hasCheckpoint, err := targetPreparationHasCheckpoint(ctx, db, task)
+	if err != nil {
+		return fmt.Errorf("读取目标恢复点失败: %w", redactDBError(err, password))
+	}
+	if hasCheckpoint {
+		return errors.New("目标恢复点已存在，请恢复目标表及其数据，或执行重新全量同步")
+	}
+	return nil
 }
 
 func targetDDLObjectExists(err error) bool {
@@ -378,32 +445,40 @@ func (r *runner) updateTargetTables(id string, config TargetTableConfig) (Task, 
 		if err := validateTargetDDL(targetEngine(*task), config.Mode, config.DDL); err != nil {
 			return err
 		}
-		if targetEngine(*task) != "tidb" && task.Engine != "tidb" {
-			return errPrecreatedTargetDDL
-		}
 		if task.State == "running" || task.State == "starting" || task.State == "stopping" || task.State == "pausing" {
 			return errors.New("请先暂停或停止任务，再修改目标表准备方式")
 		}
-		if task.Engine == "tidb" {
-			if config.Mode == TargetTableModeManaged && strings.TrimSpace(config.DDL) == "" {
-				return errors.New("系统执行建表 SQL 模式必须填写 DDL")
+		mode := targetTableMode(Task{TargetTableMode: config.Mode, TargetTableDDL: config.DDL})
+		if task.oracleDictionaryGeneration == oracleDictionaryManaged && mode == TargetTableModeManaged {
+			return errOracleDictionaryRecovery
+		}
+		if nativeTiDBTask(*task) {
+			state, err := readNativeState(r.store.path(id, "tidb-native.json"))
+			if err != nil && !os.IsNotExist(err) {
+				return err
 			}
-			if nativeTiDBTask(*task) {
-				state, err := readNativeState(r.store.path(id, "tidb-native.json"))
-				if err != nil && !os.IsNotExist(err) {
-					return err
-				}
-				if state.StartTS != 0 || state.SnapshotTS != 0 || state.FeedCreationPending || state.Complete {
+			if state.StartTS != 0 || state.SnapshotTS != 0 || state.FeedCreationPending || state.Complete {
+				if mode != TargetTableModeManaged || targetTableMode(*task) != TargetTableModeManaged || targetEngine(*task) == "tidb" {
 					return errors.New("TiDB 原生任务已绑定起点，须保留原建表策略")
 				}
-				if len(state.TablePreparation) > 0 && targetTableMode(*task) != targetTableMode(Task{TargetTableMode: config.Mode, TargetTableDDL: config.DDL}) {
-					return errors.New("已有原生建表记录，可修订当前模式的 SQL")
+				allowed, err := nativeBootstrapCanRetryDDL(filepath.Dir(r.store.path(id, "task.json")), state, *task)
+				if err != nil {
+					return err
+				}
+				if !allowed {
+					return errors.New("TiDB 原生任务已绑定起点，须保留原建表策略")
+				}
+				if err := r.requireNoResidualProcesses(*task); err != nil {
+					return err
 				}
 			}
+			if len(state.TablePreparation) > 0 && targetTableMode(*task) != mode {
+				return errors.New("已有原生建表记录，可修订当前模式的 SQL")
+			}
 		}
-		task.TargetTableMode = targetTableMode(Task{TargetTableMode: config.Mode, TargetTableDDL: config.DDL})
+		task.TargetTableMode = mode
 		task.TargetTableDDL = strings.TrimSpace(config.DDL)
-		return nil
+		return validateTaskTarget(*task)
 	}); err != nil {
 		return Task{}, err
 	}
@@ -423,13 +498,21 @@ func (r *runner) applyTargetTables(ctx context.Context, id string) error {
 			r.mu.Unlock()
 			return err
 		}
-		if targetEngine(task) != "tidb" {
+		if targetEngine(task) != "tidb" && targetTableMode(task) != TargetTableModeManaged {
 			r.mu.Unlock()
 			return errPrecreatedTargetDDL
 		}
 		if task.oracleDictionaryGeneration == oracleDictionaryManaged {
 			r.mu.Unlock()
 			return errManagedOracleTargetDDL
+		}
+		if nativeTiDBTask(task) {
+			r.mu.Unlock()
+			return errors.New("TiDB 原生任务在启动时准备目标表")
+		}
+		if err := r.requireNoResidualProcesses(task); err != nil {
+			r.mu.Unlock()
+			return err
 		}
 		if err := r.requireTargetAvailable(task); err != nil {
 			r.mu.Unlock()
@@ -453,8 +536,11 @@ func (r *runner) applyTargetTables(ctx context.Context, id string) error {
 	case TargetTableModeManaged:
 		// A saved user definition is authoritative. Do not infer another
 		// definition for any table that the SQL was expected to create.
-		return r.prepareTargetTables(ctx, task)
+		return r.prepareTargetTables(ctx, task, true)
 	case TargetTableModeAuto:
+		if err := r.checkInferredTargetPreparation(ctx, task); err != nil {
+			return err
+		}
 		return r.prepareInferredTargetTables(ctx, task)
 	default:
 		return errors.New("当前任务仅使用用户维护的目标表；请先补充建表 SQL或切换为自动创建")
@@ -523,8 +609,23 @@ func (r *runner) repairTargetStructure(id string) error {
 	if task.oracleDictionaryGeneration == oracleDictionaryManaged {
 		return errManagedOracleTargetDDL
 	}
+	if nativeTiDBTask(task) {
+		return errors.New("TiDB 原生任务在启动时准备目标表")
+	}
 	resumeAfter := task.State == "running" || task.State == "failed" || task.State == "interrupted"
 	if task.State == "running" {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		switch targetTableMode(task) {
+		case TargetTableModeAuto:
+			if err := r.checkInferredTargetPreparation(ctx, task); err != nil {
+				return err
+			}
+		case TargetTableModeManaged:
+			return errors.New("运行中的任务须先暂停，再检查目标结构及恢复点")
+		default:
+			return errors.New("当前任务仅使用用户维护的目标表，请先恢复目标表及其数据")
+		}
 		if err := r.pause(id); err != nil {
 			return fmt.Errorf("自动暂停同步失败: %w", err)
 		}
@@ -565,7 +666,9 @@ func (r *runner) repairTargetStructure(id string) error {
 // Use the same ordinary-table conversion and catalog comparison as the
 // worker. Keep the temporary mapping and log separate from a running task.
 func (r *runner) existingStructureCheck(ctx context.Context, task Task) []Check {
-	if !CommunityEdition || targetTableMode(task) != TargetTableModeExisting || nativeTiDBTask(task) || task.ObjectFailurePolicy == "isolate" || taskWatermark(task) || taskSnapshotOnly(task) && !consistentSnapshotOnly(task) && !ordinarySnapshot(task) || datafileSnapshotOnly(task) {
+	mode := targetTableMode(task)
+	checkExisting := mode == TargetTableModeExisting || mode == TargetTableModeManaged && targetEngine(task) != "tidb"
+	if !CommunityEdition || !checkExisting || nativeTiDBTask(task) || task.ObjectFailurePolicy == "isolate" || taskWatermark(task) || taskSnapshotOnly(task) && !consistentSnapshotOnly(task) && !ordinarySnapshot(task) || datafileSnapshotOnly(task) {
 		return nil
 	}
 	check := Check{Name: "预建目标表结构"}

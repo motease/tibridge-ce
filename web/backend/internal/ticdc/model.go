@@ -128,6 +128,9 @@ type Task struct {
 	Compare                string         `json:"compare,omitempty"`
 	CompareIntervalMinutes int            `json:"compare_interval_minutes,omitempty"`
 	CompareDailyTime       string         `json:"compare_daily_time,omitempty"`
+
+	MySQLFailoverServerUUIDs string `json:"mysql_failover_server_uuids,omitempty"`
+
 	// CompareFrom and CompareTo bound, by their watermarks, the rows the
 	// comparisons of a watermark task compare; an empty CompareFrom takes
 	// the start of the full copy (WatermarkConfig.SnapshotFrom).
@@ -643,6 +646,9 @@ func validateTask(t *Task) error {
 	if err := validateEditionTask(*t); err != nil {
 		return err
 	}
+	if err := validateMySQLFailover(t); err != nil {
+		return err
+	}
 	if t.IntelligentSync != nil {
 		if err := validateIntelligentSync(*t.IntelligentSync); err != nil {
 			return err
@@ -681,9 +687,6 @@ func validateTask(t *Task) error {
 	}
 	if t.ObjectFailurePolicy == "isolate" && t.Engine != "oracle" {
 		return errors.New("当前引擎对象隔离仅支持 Oracle LogMiner 表和视图")
-	}
-	if t.ObjectFailurePolicy == "isolate" && targetTableMode(*t) == TargetTableModeManaged {
-		return errors.New("对象隔离暂不支持平台批量建表 SQL，请使用自动建表或已有表")
 	}
 	// an offline load reads the export directory, not the source database;
 	// a source given to it is only for the comparisons
@@ -843,9 +846,6 @@ func validateTask(t *Task) error {
 	normalizePerformanceConfig(t)
 	if err := validatePerformanceConfig(*t); err != nil {
 		return err
-	}
-	if t.Engine == "tidb" && t.TargetTableMode == TargetTableModeManaged && strings.TrimSpace(t.TargetTableDDL) == "" {
-		return errors.New("系统执行建表 SQL 模式必须填写 DDL")
 	}
 	if err := validateTargetDDL(targetEngine(*t), t.TargetTableMode, t.TargetTableDDL); err != nil {
 		return err

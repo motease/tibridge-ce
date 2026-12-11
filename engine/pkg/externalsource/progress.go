@@ -28,6 +28,8 @@ type Checkpoint struct {
 	CommitSeq      uint64
 	SourceCommitID string
 	CommitTime     string
+	// GTIDCoverage is populated only by MySQL failover checkpoints.
+	GTIDCoverage string `json:",omitempty"`
 }
 
 type txnState struct {

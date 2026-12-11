@@ -528,6 +528,124 @@ func oracleColumnTypes(ctx context.Context, conn *sql.Conn, r oracleRelation, ma
 	return check
 }
 
+func oracleSQLServerAutoTarget(task Task) bool {
+	return task.Engine == "oracle" && targetEngine(task) == "mssql" && externalAutoTarget(task)
+}
+
+func oracleSQLServerNumericCheck(ctx context.Context, task Task, source Endpoint, objects []Object) Check {
+	check := Check{Name: "SQL Server 自动建表数值类型"}
+	if ordinarySnapshot(task) && source.PDBService != "" {
+		source.Service, task.Source.PDB = source.PDBService, ""
+	}
+	db, err := openDB(ctx, "oracle", source)
+	if err != nil {
+		check.Detail = redactDBError(err, source.Password).Error()
+		return check
+	}
+	defer db.Close()
+	conn, err := sourceConn(ctx, db, task)
+	if err != nil {
+		check.Detail = redactDBError(err, source.Password).Error()
+		return check
+	}
+	defer conn.Close()
+	failures, err := oracleSQLServerNumericFailures(ctx, conn, source.PDB, objects)
+	switch {
+	case err != nil:
+		check.Detail = redactDBError(err, source.Password).Error()
+	case len(failures) > 0:
+		check.Detail = structureFailureSummary(failures)
+	default:
+		check.OK, check.Detail = true, "数值列均有可用的目标精度或显式类型映射"
+	}
+	return check
+}
+
+func oracleSQLServerNumericFailures(ctx context.Context, conn *sql.Conn, pdb string, objects []Object) ([]structureFailure, error) {
+	const query = `SELECT COLUMN_NAME, DATA_TYPE, DATA_PRECISION, DATA_SCALE
+FROM ALL_TAB_COLS WHERE OWNER=:1 AND TABLE_NAME=:2 AND HIDDEN_COLUMN='NO' AND VIRTUAL_COLUMN='NO'
+AND DATA_TYPE IN ('NUMBER', 'DECIMAL', 'NUMERIC', 'FLOAT') ORDER BY COLUMN_ID`
+	var failures []structureFailure
+	for _, object := range objects {
+		relation, err := oracleObjectName(object.Source, pdb)
+		if err != nil {
+			return nil, err
+		}
+		rows, err := conn.QueryContext(ctx, query, relation.owner, relation.name)
+		if err != nil {
+			return nil, fmt.Errorf("读取 %s 的数值类型失败: %w", object.Source, err)
+		}
+		issues, err := oracleSQLServerNumericColumnIssues(rows, object)
+		rows.Close()
+		if err != nil {
+			return nil, fmt.Errorf("读取 %s 的数值类型失败: %w", object.Source, err)
+		}
+		if len(issues) > 0 {
+			failures = append(failures, structureFailure{Object: object.Source,
+				Reason: strings.Join(issues, "；") + "。请在字段映射中显式选择目标列类型"})
+		}
+	}
+	return failures, nil
+}
+
+func oracleSQLServerNumericColumnIssues(rows *sql.Rows, object Object) ([]string, error) {
+	configured := make(map[string]bool, len(object.IgnoreColumns)+len(object.ColumnTypes))
+	for _, column := range object.IgnoreColumns {
+		configured[strings.ToUpper(strings.TrimSpace(column))] = true
+	}
+	var issues []string
+	for column, typ := range object.ColumnTypes {
+		typ = strings.ToUpper(strings.TrimSpace(typ))
+		if typ == "" {
+			continue
+		}
+		configured[strings.ToUpper(strings.TrimSpace(column))] = true
+		var precision, scale int
+		if n, _ := fmt.Sscanf(typ, "DECIMAL(%d,%d)", &precision, &scale); n == 2 &&
+			(precision < 1 || precision > 38 || scale > precision) {
+			issues = append(issues, fmt.Sprintf("%s 的显式映射 %s 超出 SQL Server DECIMAL 的范围", column, typ))
+		}
+	}
+	for rows.Next() {
+		var column, typ string
+		var precision, scale sql.NullInt64
+		if err := rows.Scan(&column, &typ, &precision, &scale); err != nil {
+			return nil, err
+		}
+		if !configured[strings.ToUpper(column)] {
+			if reason := oracleSQLServerNumericIssue(typ, precision, scale); reason != "" {
+				issues = append(issues, column+" "+reason)
+			}
+		}
+	}
+	slices.Sort(issues)
+	return issues, rows.Err()
+}
+
+// Match Oracle logical type inference and the SQL Server DECIMAL limit.
+func oracleSQLServerNumericIssue(typ string, precision, scale sql.NullInt64) string {
+	if typ == "FLOAT" {
+		if precision.Valid && precision.Int64 >= 1 && precision.Int64 <= 49 {
+			return ""
+		}
+		return "Oracle FLOAT 的精度和取值范围无法无损自动映射到 SQL Server"
+	}
+	if !scale.Valid {
+		scale.Int64 = -1
+	}
+	if !precision.Valid || precision.Int64 <= 0 {
+		if scale.Int64 < 0 {
+			return "未声明固定精度和小数位，无法自动选择 SQL Server DECIMAL"
+		}
+		precision.Int64 = 38
+	}
+	digits := max(precision.Int64, scale.Int64) - min(scale.Int64, 0)
+	if digits > 38 {
+		return fmt.Sprintf("需要 DECIMAL(%d,%d)，超出 SQL Server 38 位精度上限", digits, max(scale.Int64, 0))
+	}
+	return ""
+}
+
 // oracleAllColumnLogging checks that the redo of a table holds all its
 // columns: by its ALL COLUMN log group, or by the supplemental logging of
 // all columns of the database. A table keyed by row hash finds the rows a

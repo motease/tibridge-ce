@@ -236,9 +236,9 @@ func (m *miner) snapshotDatafile(ctx context.Context, db *sql.DB, scn, restart u
 		}
 		tables = append(tables, dt)
 	}
-	charset, ncharset, err := databaseCharsets(ctx, conn)
+	charset, ncharset, err := oracleschema.DatabaseCharsets(ctx, conn)
 	if err != nil {
-		return err
+		return ClassifyError(err)
 	}
 
 	catalog := ""
@@ -430,7 +430,7 @@ func (m *miner) describeDatafile(ctx context.Context, conn *sql.Conn, o Snapshot
 		return nil, "", err
 	}
 	for _, typ := range st.types {
-	if oracleschema.PreserveZonedTimestamp(typ) || oracleschema.UTCZonedTimestamp(typ) {
+		if oracleschema.PreserveZonedTimestamp(typ) || oracleschema.UTCZonedTimestamp(typ) {
 			return nil, "zoned timestamps require the SQL snapshot projection", nil
 		}
 	}
@@ -588,15 +588,6 @@ func lobLayout(ctx context.Context, conn *sql.Conn, owner, table string, blockSi
 		}
 	}
 	return "", rows.Err()
-}
-
-func databaseCharsets(ctx context.Context, conn *sql.Conn) (string, string, error) {
-	var cs, ncs string
-	err := conn.QueryRowContext(ctx, `SELECT
- MAX(CASE WHEN PARAMETER = 'NLS_CHARACTERSET' THEN VALUE END),
- MAX(CASE WHEN PARAMETER = 'NLS_NCHAR_CHARACTERSET' THEN VALUE END)
- FROM NLS_DATABASE_PARAMETERS`).Scan(&cs, &ncs)
-	return cs, ncs, ClassifyError(err)
 }
 
 // rowidBatch bounds the ROWIDs of a query.

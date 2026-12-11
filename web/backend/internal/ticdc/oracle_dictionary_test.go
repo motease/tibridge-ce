@@ -232,6 +232,14 @@ func TestOracleDictionaryManagedDDLRejectsBeforePausing(t *testing.T) {
 	if err := r.applyTargetTables(context.Background(), created.ID); !errors.Is(err, errManagedOracleTargetDDL) {
 		t.Fatalf("explicit target preparation failed with unexpected error: %v", err)
 	}
+	config := TargetTableConfig{Mode: TargetTableModeManaged, DDL: "CREATE TABLE db.t (id INT PRIMARY KEY)"}
+	if _, err := r.updateTargetTables(created.ID, config); !errors.Is(err, errOracleDictionaryRecovery) {
+		t.Fatalf("saved a target preparation mode that would prevent resume: %v", err)
+	}
+	saved, _ := store.get(created.ID)
+	if saved.TargetTableMode != TargetTableModeAuto || saved.TargetTableDDL != "" {
+		t.Fatalf("failed save changed target preparation: %s, %q", saved.TargetTableMode, saved.TargetTableDDL)
+	}
 }
 
 type oracleStandbyTestConnector struct {

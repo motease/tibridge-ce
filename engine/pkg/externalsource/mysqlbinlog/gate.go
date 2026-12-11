@@ -32,10 +32,11 @@ import (
 // gate is the binlog position a table keyed by row hash was copied at: the
 // copy holds the transactions that end there or before, and none after.
 type gate struct {
-	file  string
-	pos   uint32
-	seal  string
-	clock *ReadClock
+	file     string
+	pos      uint32
+	seal     string
+	clock    *ReadClock
+	coverage string
 }
 
 func (g gate) String() string { return fmt.Sprintf("%s:%d", g.file, g.pos) }
@@ -145,7 +146,7 @@ func SnapshotGate(ctx context.Context, db *sql.DB, conn *sql.Conn, quoted string
 // barrier is released. quoted is a generated list of quoted table names.
 func snapshotGate(ctx context.Context, db *sql.DB, conn *sql.Conn, quoted string, lockWait time.Duration,
 	prepare func(*sql.Conn) error,
-	seal func(string, uint32) error,
+	seal func(string, uint32, string) error,
 ) (position string, end func(), err error) {
 	end = func() {}
 	lock, err := db.Conn(ctx)
@@ -191,12 +192,12 @@ func snapshotGate(ctx context.Context, db *sql.DB, conn *sql.Conn, quoted string
 			return "", end, err
 		}
 	}
-	file, pos, err := BinlogPosition(ctx, lock)
+	file, pos, coverage, err := binlogStatus(ctx, lock)
 	if err != nil {
 		return "", end, err
 	}
 	if seal != nil {
-		if err = seal(file, pos); err != nil {
+		if err = seal(file, pos, coverage); err != nil {
 			return "", end, err
 		}
 	}

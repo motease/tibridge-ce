@@ -3,9 +3,18 @@
 package ticdc
 
 import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 )
 
 func TestManagedTargetDDLQuoting(t *testing.T) {
@@ -56,5 +65,281 @@ func TestManagedTargetSQLDialect(t *testing.T) {
 	}
 	if err := validateTargetDDL("mssql", TargetTableModeManaged, ddl+" SELECT 1"); err == nil {
 		t.Fatal("accepted a second command in an index batch")
+	}
+}
+
+func TestManagedTargetDDLRecovery(t *testing.T) {
+	const ddl = `CREATE TABLE archive.orders (id BIGINT PRIMARY KEY)`
+	const readCheckpoint = `SELECT 1 FROM "tidb_cdc"."external_source_checkpoint" WHERE applier_name = $1`
+	const readTarget = `SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p')`
+	for _, tc := range []struct {
+		name          string
+		checkpointErr error
+		targetErr     error
+		targetCount   int
+		manual        bool
+		wantError     string
+		needsRepair   bool
+	}{
+		{name: "fresh target", checkpointErr: &pq.Error{Code: "42P01"}},
+		{name: "reset checkpoint", checkpointErr: sql.ErrNoRows},
+		{name: "unreadable checkpoint", checkpointErr: &pq.Error{Code: "42501"}, wantError: "读取目标恢复点失败"},
+		{name: "missing target during resume", wantError: "archive.orders", needsRepair: true},
+		{name: "catalog timeout can retry", targetErr: context.DeadlineExceeded, wantError: "读取映射目标表失败"},
+		{name: "existing target during resume", targetCount: 1},
+		{name: "manual prepare with checkpoint", targetCount: 1, manual: true, wantError: "仅在首次启动或重新全量同步时执行"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := newTestTask("managed_target")
+			task.TargetEngine = "postgres"
+			task.TargetTableMode, task.TargetTableDDL = TargetTableModeManaged, ddl
+			task.Objects = []Object{{Kind: "table", Source: "db.orders", TargetSchema: "archive", TargetTable: "orders"}}
+			db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			checkpoint := mock.ExpectQuery(readCheckpoint).WithArgs("managed_target_table")
+			switch {
+			case tc.checkpointErr == nil:
+				checkpoint.WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+				target := mock.ExpectQuery(readTarget).WithArgs("archive", "orders")
+				if tc.targetErr != nil {
+					target.WillReturnError(tc.targetErr)
+				} else {
+					target.WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(tc.targetCount))
+				}
+			case errors.Is(tc.checkpointErr, sql.ErrNoRows) || targetTableMissing(task, tc.checkpointErr):
+				checkpoint.WillReturnError(tc.checkpointErr)
+				mock.ExpectExec(ddl).WillReturnResult(sqlmock.NewResult(0, 0))
+			default:
+				checkpoint.WillReturnError(tc.checkpointErr)
+			}
+			err = prepareManagedTargetTables(t.Context(), db, task, "", tc.manual)
+			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
+				t.Fatalf("want %q, got %v", tc.wantError, err)
+			}
+			if err != nil && needsTaskCorrection(err.Error()) != tc.needsRepair {
+				t.Fatalf("incorrect recovery policy for %v", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestInferredTargetPreparationRequiresNoCheckpoint(t *testing.T) {
+	store := newTestStore(t)
+	const ddl = "CREATE TABLE db.t (id BIGINT PRIMARY KEY)"
+	task := newTestTask("inferred_target")
+	task.TargetTableMode, task.TargetTableDDL = TargetTableModeManaged, ddl
+	created, err := store.create(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := newRunner(store, "unused-engine")
+	runner.findTaskProcesses = func(Task) ([]taskProcess, error) { return nil, nil }
+	updated, err := runner.updateTargetTables(created.ID, TargetTableConfig{Mode: TargetTableModeAuto})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.TargetTableMode != TargetTableModeAuto || updated.TargetTableDDL != "" {
+		t.Fatalf("automatic preparation was not saved: mode=%s, DDL=%q", updated.TargetTableMode, updated.TargetTableDDL)
+	}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const lookup = "SELECT 1 FROM `tidb_cdc`.`external_source_checkpoint` WHERE applier_name = ?"
+	mock.ExpectQuery(lookup).WithArgs("inferred_target_table").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+	if err := requireNoInferredTargetCheckpoint(t.Context(), db, updated, ""); err == nil || !strings.Contains(err.Error(), "目标恢复点已存在") {
+		t.Fatalf("changing to automatic preparation bypassed checkpoint protection: %v", err)
+	}
+	mock.ExpectQuery(lookup).WithArgs("inferred_target_table").WillReturnRows(sqlmock.NewRows([]string{"exists"}))
+	if err := requireNoInferredTargetCheckpoint(t.Context(), db, updated, ""); err != nil {
+		t.Fatalf("fresh preparation was blocked: %v", err)
+	}
+	mock.ExpectQuery(lookup).WithArgs("inferred_target_table").WillReturnError(context.DeadlineExceeded)
+	if err := requireNoInferredTargetCheckpoint(t.Context(), db, updated, ""); err == nil || !strings.Contains(err.Error(), "读取目标恢复点失败") {
+		t.Fatalf("preparation was allowed without reading the checkpoint: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(store.path(created.ID, "target.pwd")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.applyTargetTables(t.Context(), created.ID); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manual automatic preparation did not check target credentials: %v", err)
+	}
+	if _, err := os.Stat(store.path(created.ID, "tables.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("manual automatic preparation reached the engine before checking the checkpoint: %v", err)
+	}
+}
+
+func TestManagedTargetDDLProtectsOracleIsolationCheckpoint(t *testing.T) {
+	task := newTestTask("managed_target")
+	task.Engine, task.ObjectFailurePolicy = "oracle", "isolate"
+	task.TargetTableMode, task.TargetTableDDL = TargetTableModeManaged, "CREATE TABLE db.orders (id BIGINT PRIMARY KEY)"
+	task.Objects = []Object{{Kind: "table", Source: "APP.ORDERS", TargetSchema: "db", TargetTable: "orders"}}
+	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const readCheckpoint = "SELECT 1 FROM `tidb_cdc`.`external_source_checkpoint` WHERE applier_name = ? OR SUBSTR(applier_name, 1, ?) = ?"
+	const readTarget = "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'"
+	const prefix = "managed_target_table.oi."
+	mock.ExpectQuery(readCheckpoint).WithArgs("managed_target_table", len(prefix), prefix).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(1))
+	mock.ExpectQuery(readTarget).WithArgs("db", "orders").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	if err := prepareManagedTargetTables(t.Context(), db, task, "", false); err == nil || !needsTaskCorrection(err.Error()) {
+		t.Fatalf("a missing target with an isolation checkpoint must stop retries, got %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedTargetDDLAllRoutes(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "fake-cdc-source")
+	const help = "#!/bin/sh\nprintf '%s\\n' '-object-failure-policy -object-state-file -object-retry-file'\n"
+	if err := os.WriteFile(binary, []byte(help), 0700); err != nil {
+		t.Fatal(err)
+	}
+	engines := []struct {
+		name, source, ddl string
+	}{
+		{"mysql", "app.orders", "CREATE TABLE `archive`.`orders` (`id` BIGINT PRIMARY KEY)"},
+		{"postgres", "app.public.orders", `CREATE TABLE "archive"."orders" ("id" BIGINT PRIMARY KEY)`},
+		{"oracle", "APP.ORDERS", `CREATE TABLE "ARCHIVE"."ORDERS" ("ID" NUMBER(19) PRIMARY KEY)`},
+		{"mssql", "dbo.orders", "CREATE TABLE [archive].[orders] ([id] BIGINT PRIMARY KEY)"},
+		{"tidb", "app.orders", "CREATE TABLE `archive`.`orders` (`id` BIGINT PRIMARY KEY)"},
+	}
+	for _, source := range engines {
+		for _, target := range engines {
+			for _, mode := range []string{CaptureModeSnapshot, CaptureModeLog} {
+				t.Run(source.name+"_to_"+target.name+"/"+mode, func(t *testing.T) {
+					task := newTestTask("managed_target")
+					task.Engine, task.TargetEngine, task.CaptureMode = source.name, target.name, mode
+					task.Source.Database, task.Source.Service = "app", "FREEPDB1"
+					task.Target.Database, task.Target.Service = "replica", "FREEPDB1"
+					task.Objects = []Object{{Kind: "table", Source: source.source, TargetSchema: "archive", TargetTable: "orders"}}
+					if source.name == "tidb" && mode == CaptureModeLog {
+						task.TiDBCDCAddress, task.TiDBTimeZone = "http://127.0.0.1:8300", "UTC"
+					}
+					if source.name == "oracle" && target.name == "tidb" && mode == CaptureModeLog {
+						task.ObjectFailurePolicy = "isolate"
+					}
+					task.TargetTableMode, task.TargetTableDDL = TargetTableModeManaged, target.ddl
+					store := newTestStore(t)
+					created, err := store.create(task)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if created.TargetTableMode != TargetTableModeManaged || created.TargetTableDDL != target.ddl {
+						t.Fatal("new task did not preserve managed target DDL")
+					}
+					runner := newRunner(store, binary)
+					if _, err := runner.updateTargetTables(created.ID, TargetTableConfig{Mode: TargetTableModeExisting}); err != nil {
+						t.Fatal(err)
+					}
+					updated, err := runner.updateTargetTables(created.ID, TargetTableConfig{Mode: TargetTableModeManaged, DDL: target.ddl})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if updated.TargetTableMode != TargetTableModeManaged || updated.TargetTableDDL != target.ddl || updated.ObjectFailurePolicy != created.ObjectFailurePolicy {
+						t.Fatal("updating the target DDL did not preserve the saved configuration")
+					}
+					cmd, err := runner.command(updated, "table", "sync")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if slices.Contains(cmd.Args, "--create-target-tables") {
+						t.Fatal("managed DDL must not enable inferred target creation")
+					}
+					if updated.ObjectFailurePolicy == "isolate" && !slices.Contains(cmd.Args, "--object-failure-policy") {
+						t.Fatal("managed DDL did not retain per-object isolation in the engine command")
+					}
+					db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer db.Close()
+					mock.ExpectExec(target.ddl).WillReturnResult(sqlmock.NewResult(0, 0))
+					if err := executeManagedDDL(t.Context(), db, updated, ""); err != nil {
+						t.Fatal(err)
+					}
+					if err := mock.ExpectationsWereMet(); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestOracleToSQLServerManagedDDL(t *testing.T) {
+	const schema = "CREATE SCHEMA [archive]"
+	const table = "CREATE TABLE [archive].[orders] ([id] bigint PRIMARY KEY, [label] nvarchar(40) COLLATE Latin1_General_100_CI_AS_SC)"
+	ddl := schema + "; " + table
+	for _, captureMode := range []string{CaptureModeLog, CaptureModeSnapshot} {
+		t.Run(captureMode, func(t *testing.T) {
+			task := newTestTask("managed_oracle_mssql")
+			task.Engine, task.TargetEngine, task.CaptureMode = "oracle", "mssql", captureMode
+			task.Source.Address, task.Source.Service = "127.0.0.1:1521", "FREEPDB1"
+			task.Target.Address, task.Target.Database = "127.0.0.1:1433", "replica"
+			task.Objects = []Object{{Kind: "table", Source: "APP.ORDERS", TargetSchema: "archive", TargetTable: "orders"}}
+			task.TargetTableMode, task.TargetTableDDL = TargetTableModeManaged, ddl
+			store := newTestStore(t)
+			created, err := store.create(task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			runner := newRunner(store, "fake-cdc-source")
+			updated, err := runner.updateTargetTables(created.ID, TargetTableConfig{Mode: TargetTableModeManaged, DDL: ddl})
+			if err != nil || updated.TargetTableMode != TargetTableModeManaged || updated.TargetTableDDL != ddl {
+				t.Fatalf("managed target settings were not saved: mode=%s, %v", updated.TargetTableMode, err)
+			}
+			cmd, err := runner.command(updated, "table", "sync")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if slices.Contains(cmd.Args, "--create-target-tables") {
+				t.Fatal("managed DDL must not enable inferred target creation")
+			}
+			// Manual prepare must reach the managed path before opening a database.
+			if err := os.Remove(store.path(created.ID, "target.pwd")); err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.applyTargetTables(t.Context(), created.ID); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected managed preparation to read target credentials, got %v", err)
+			}
+			if _, err := runner.updateTargetTables(created.ID, TargetTableConfig{Mode: TargetTableModeManaged}); err == nil {
+				t.Fatal("saved managed mode without SQL")
+			}
+			if _, err := runner.updateTargetTables(created.ID, TargetTableConfig{Mode: TargetTableModeAuto}); err != nil {
+				t.Fatal(err)
+			}
+			if err := runner.applyTargetTables(t.Context(), created.ID); !errors.Is(err, errPrecreatedTargetDDL) {
+				t.Fatalf("manual inferred preparation should retain its existing restriction, got %v", err)
+			}
+
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			for _, statement := range []string{schema, table} {
+				mock.ExpectExec(regexp.QuoteMeta(statement)).WillReturnResult(sqlmock.NewResult(0, 0))
+			}
+			if err := executeManagedDDL(t.Context(), db, updated, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }

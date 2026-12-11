@@ -278,6 +278,17 @@ func charLength(c Column) int64 {
 	return max(c.DataLength, 1)
 }
 
+// DatabaseCharsets reads the database and national character sets of the
+// Oracle container selected by the caller.
+func DatabaseCharsets(ctx context.Context, conn *sql.Conn) (string, string, error) {
+	var charset, national string
+	err := conn.QueryRowContext(ctx, `SELECT
+ MAX(CASE WHEN PARAMETER = 'NLS_CHARACTERSET' THEN VALUE END),
+ MAX(CASE WHEN PARAMETER = 'NLS_NCHAR_CHARACTERSET' THEN VALUE END)
+ FROM NLS_DATABASE_PARAMETERS`).Scan(&charset, &national)
+	return charset, national, err
+}
+
 // Describe reads the columns of an Oracle table or View and, for a table, its
 // primary key or else its first unique key whose columns are all NOT NULL.
 // The session must be in the container of the object.

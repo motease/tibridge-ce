@@ -15,6 +15,8 @@ import (
 // T-SQL's COLLATE production accepts an unquoted identifier only.
 var collationIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+const supplementaryCharacterProblem = "SQL Server target collation does not support supplementary characters"
+
 // SQL Server character widths are measured in UTF-16 code units or encoded
 // bytes. A typed CAST can silently narrow the input, so check it before binding.
 func textWidthProblem(value, baseType string, width int, collation string, codePage, collationVersion int) string {
@@ -30,7 +32,7 @@ func textWidthProblem(value, baseType string, width int, collation string, codeP
 		for _, r := range value {
 			if r > 0xffff {
 				if !supportsSupplementaryCharacters(collation, collationVersion) {
-					return "SQL Server target collation does not support supplementary characters"
+					return supplementaryCharacterProblem
 				}
 				units++
 			}

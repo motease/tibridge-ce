@@ -410,6 +410,9 @@ type ExternalWriteOptions struct {
 type DMLEvent struct {
 	ExternalWrite *ExternalWriteOptions `json:"-"`
 	CommitCounter *CommitCounter        `json:"-"`
+	// ExternalSnapshot is the phase of this local event, independent of
+	// the applier's current phase or whether counters are enabled.
+	ExternalSnapshot bool `json:"-"`
 	// Version is the version of the DMLEvent struct.
 	Version         int                 `json:"version"`
 	DispatcherID    common.DispatcherID `json:"dispatcher_id"`

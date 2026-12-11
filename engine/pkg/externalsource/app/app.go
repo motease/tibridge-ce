@@ -49,6 +49,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/externalsource/postgreslogical"
 	"github.com/pingcap/ticdc/pkg/externalsource/tidbcdc"
 	"github.com/pingcap/ticdc/pkg/externalsource/watermark"
+	"github.com/pingcap/ticdc/pkg/sink/sqltarget"
 	"github.com/pingcap/ticdc/pkg/util"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -1211,6 +1212,11 @@ func Run(ctx context.Context, o *Options, ext Extension) error {
 				return progressed, beginErr
 			}
 		}
+		var manualRecovery externalsource.Classifier
+		if o.Source == SourceMySQL && errors.As(err, &manualRecovery) && manualRecovery.Disposition() == externalsource.RepairRequired {
+			// A missing interval or an unverified source must retain its checkpoint.
+			return progressed, err
+		}
 		if recovery != nil && recovery.stalls != "" && !recovery.pending && o.SelfHealGate()() && fallbackRepairs(err) {
 			rebuild, refused, stallErr := recovery.stalled(ctx, time.Now())
 			switch {
@@ -1231,6 +1237,9 @@ func Run(ctx context.Context, o *Options, ext Extension) error {
 					return progressed, beginErr
 				}
 			}
+		}
+		if o.Source == SourceMySQL && recovery == nil && errors.Is(err, errors.ErrExternalSourceSchemaDrift) {
+			return progressed, externalsource.RecoveryRequired(err)
 		}
 		return progressed, err
 	})
@@ -1312,6 +1321,17 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		if store, err = newCheckpointStore(ctx, o, db); err != nil {
 			return false, err
 		}
+	}
+	if o.Source == SourceMySQL && o.MySQL.FailoverUUIDs != "" {
+		if o.handoffPrepare != nil {
+			return false, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("MySQL GTID failover cannot bootstrap a handoff")
+		}
+		gtidStore, err := openMySQLGTIDCheckpointStore(o.MySQL.GTIDStateDir, store)
+		if err != nil {
+			return false, err
+		}
+		defer gtidStore.receipts.Close()
+		store = gtidStore
 	}
 	fusionState, err := loadFusionProtocol(ctx, o, db, store)
 	if err != nil {
@@ -2046,7 +2066,24 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 	}
 	watermark := applier.Watermark()
 	stats := applier.Stats()
-	if err != nil && externalsource.IsFatal(err) && applier.Snapshotting() {
+	var writeFailure *sqltarget.TargetWriteError
+	if errors.As(err, &writeFailure) {
+		phase := "incremental"
+		if writeFailure.Snapshot {
+			phase = "snapshot"
+		}
+		log.Error("target DML write failed",
+			zap.String("phase", phase),
+			zap.String("target_schema", writeFailure.Schema),
+			zap.String("target_table", writeFailure.Table),
+			zap.String("target_column", writeFailure.Column),
+			zap.Error(externalsource.RedactError(err)))
+	}
+	snapshotFailed := applier.Snapshotting()
+	if writeFailure != nil {
+		snapshotFailed = writeFailure.Snapshot
+	}
+	if err != nil && externalsource.IsFatal(err) && snapshotFailed {
 		// The checkpoint keeps the snapshot position, which a restart resumes.
 		log.Error(name+" stopped during the initial snapshot: the target tables hold part of the source rows, "+
 			"not a complete copy, until a restart finishes the snapshot",

@@ -35,11 +35,14 @@ func newReadOnlyRotation(cfg *Config) (*readOnlyRotation, error) {
 }
 
 // Called after wire decoding but before assembler mutation or target delivery.
-// Keep binlogPrefix.add strict: only this read-only owner can authorize a
-// synthetic cross-file transition, after independent physical EOF evidence.
+// Keep binlogPrefix.add strict. The stream owner verifies physical EOF before
+// accepting a synthetic cross-file transition.
 func (r *readOnlyRotation) event(ctx context.Context, cfg *Config, asm *assembler, ev *replication.BinlogEvent) error {
 	if r == nil {
-		return nil
+		if cfg.OceanBaseBinlog != nil {
+			return nil
+		}
+		return advanceSyntheticRotation(ctx, cfg, asm, ev)
 	}
 	if rotate, ok := ev.Event.(*replication.RotateEvent); ok {
 		next := string(rotate.NextLogName)
@@ -53,10 +56,7 @@ func (r *readOnlyRotation) event(ctx context.Context, cfg *Config, asm *assemble
 		if next == asm.file {
 			return nil // Strict prefix.add permits only a new-file introduction.
 		}
-		if r.awaitingPrevious || !asm.completeGTIDs || asm.group != nil || asm.prefix == nil ||
-			!asm.prefix.format || asm.file != asm.prefix.file || asm.end != asm.prefix.offset ||
-			asm.endSeal == "" || asm.endSeal != asm.prefix.sum() || rotate.Position != 4 ||
-			ev.Header.Timestamp != 0 || ev.Header.Flags&replication.LOG_EVENT_ARTIFICIAL_F == 0 {
+		if r.awaitingPrevious || !asm.completeGTIDs || asm.prefix == nil {
 			return errPositionLost("synthetic Binlog rotation lacks a complete sealed boundary")
 		}
 		if cfg.readOnlyRuntime != nil {
@@ -64,14 +64,9 @@ func (r *readOnlyRotation) event(ctx context.Context, cfg *Config, asm *assemble
 				return err
 			}
 		}
-		if err := verifyReadOnlyRotation(ctx, cfg, asm.file, asm.end, next); err != nil {
+		if err := advanceSyntheticRotation(ctx, cfg, asm, ev); err != nil {
 			return err
 		}
-		prefix, err := newBinlogPrefix(asm.server, next)
-		if err != nil {
-			return err
-		}
-		asm.prefix, asm.file, asm.end, asm.endSeal = prefix, next, 4, ""
 		r.awaitingPrevious = true
 		return nil
 	}
@@ -119,7 +114,32 @@ func (r *readOnlyRotation) observe(txns []*externalsource.Txn) error {
 	return nil
 }
 
-func verifyReadOnlyRotation(ctx context.Context, cfg *Config, file string, end uint32, next string) error {
+func advanceSyntheticRotation(ctx context.Context, cfg *Config, asm *assembler, ev *replication.BinlogEvent) error {
+	if asm.prefix == nil {
+		return nil
+	}
+	rotate, ok := ev.Event.(*replication.RotateEvent)
+	if !ok || ev.Header.LogPos != 0 || string(rotate.NextLogName) == asm.file {
+		return nil
+	}
+	if asm.group != nil || !asm.prefix.format || asm.file != asm.prefix.file ||
+		asm.end != asm.prefix.offset || asm.endSeal == "" || asm.endSeal != asm.prefix.sum() ||
+		rotate.Position != 4 || ev.Header.Timestamp != 0 || ev.Header.Flags&replication.LOG_EVENT_ARTIFICIAL_F == 0 {
+		return errPositionLost("synthetic Binlog rotation lacks a complete sealed boundary")
+	}
+	next := string(rotate.NextLogName)
+	if err := verifySyntheticRotation(ctx, cfg, asm.file, asm.end, next); err != nil {
+		return err
+	}
+	prefix, err := newBinlogPrefix(asm.server, next)
+	if err != nil {
+		return err
+	}
+	asm.prefix, asm.file, asm.end, asm.endSeal = prefix, next, 4, ""
+	return nil
+}
+
+func verifySyntheticRotation(ctx context.Context, cfg *Config, file string, end uint32, next string) error {
 	order, err := comparePhysicalFiles(file, next)
 	if err != nil {
 		return err

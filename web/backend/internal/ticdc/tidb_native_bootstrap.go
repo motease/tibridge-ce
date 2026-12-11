@@ -163,8 +163,7 @@ func (h nativeBootstrapHandoff) matches(s nativeState, t Task) bool {
 // After the bootstrap child exits, inspect the Engine's durable create intent.
 // A snapshot TSO alone does not prove that the Engine created a feed.
 func bootstrapCreateAttempted(dir string, s *nativeState, t Task) (bool, error) {
-	if s.FeedID != t.TiDBChangefeedID || s.FeedID != nativeFeedID(filepath.Join(dir, "task.json")) ||
-		s.Fingerprint != nativeFingerprint(t) || s.StartTS <= 1 || s.StartTS != s.SnapshotTS {
+	if !nativeBootstrapStateMatches(dir, *s, t) {
 		return false, errors.New("跨库任务的引导身份与恢复点不符")
 	}
 	db, err := bbolt.Open(filepath.Join(dir, nativeBootstrapFile), 0600, &bbolt.Options{ReadOnly: true, Timeout: time.Second})
@@ -207,6 +206,48 @@ func bootstrapCreateAttempted(dir string, s *nativeState, t Task) (bool, error) 
 		return nil
 	})
 	return record.CreateAttempted, err
+}
+
+func nativeBootstrapStateMatches(dir string, s nativeState, t Task) bool {
+	return s.FeedID == t.TiDBChangefeedID && s.FeedID == nativeFeedID(filepath.Join(dir, "task.json")) &&
+		s.Fingerprint == nativeFingerprint(t) && s.StartTS > 1 && s.StartTS == s.SnapshotTS
+}
+
+func nativeBootstrapCanRetryDDL(dir string, s nativeState, t Task) (bool, error) {
+	if s.Complete || s.Generation != nil || s.FeedCreationPending || s.SinkIdentity != "" {
+		return false, nil
+	}
+	if !nativeBootstrapStateMatches(dir, s, t) {
+		return false, errors.New("跨库任务的引导身份与恢复点不符")
+	}
+	db, err := bbolt.Open(filepath.Join(dir, nativeBootstrapFile), 0600, &bbolt.Options{ReadOnly: true, Timeout: time.Second})
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("读取引擎引导状态: %w", err)
+	}
+	defer db.Close()
+	var empty bool
+	err = db.View(func(tx *bbolt.Tx) error {
+		// The Engine durably records the admitted shape before its first write.
+		// Once the bucket exists, even an unrecorded page may have committed.
+		key, _ := tx.Cursor().First()
+		empty = key == nil
+		return nil
+	})
+	return empty, err
+}
+
+func requireNativeBootstrapFeedMissing(ctx context.Context, c nativeHTTP, id string) error {
+	_, err := c.feed(ctx, id)
+	if errors.Is(err, errNativeMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("原生 changefeed 已存在，拒绝覆盖或接管")
 }
 
 func resumeBootstrapFeed(ctx context.Context, c nativeHTTP, s nativeState, t Task) error {
@@ -286,6 +327,20 @@ func nativeBootstrapStartTS(ctx context.Context, db *sql.DB) (uint64, error) {
 	return tso, nil
 }
 
+func persistNativeBootstrapStartTS(ctx context.Context, db *sql.DB, stateFile string, state *nativeState) error {
+	tso, err := nativeBootstrapStartTS(ctx, db)
+	if err != nil {
+		return err
+	}
+	next := *state
+	next.StartTS, next.SnapshotTS = tso, tso
+	if err := writeNativeState(stateFile, next); err != nil {
+		return err
+	}
+	*state = next
+	return nil
+}
+
 func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql.DB, source Endpoint, targetPassword string) (retErr error) {
 	if !filepath.IsAbs(binary) {
 		return errors.New("TiDB 跨库引导需要配置同发行版引擎的绝对路径")
@@ -302,32 +357,36 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 	bootstrapFile := filepath.Join(dir, nativeBootstrapFile)
 	c := newNativeHTTP(t.TiDBCDCAddress)
 	s, err := readNativeState(stateFile)
+	prepare := false
 	if errors.Is(err, os.ErrNotExist) {
 		if _, err := os.Stat(bootstrapFile); !errors.Is(err, os.ErrNotExist) {
 			return errors.New("引擎引导状态已有记录，但 Web 任务起点不可用；请检查原有任务状态")
 		}
-		if _, err := c.feed(ctx, t.TiDBChangefeedID); !errors.Is(err, errNativeMissing) {
-			if err != nil {
-				return err
-			}
-			return errors.New("原生 changefeed 已存在，拒绝覆盖或接管")
+		s = nativeState{
+			FeedID: t.TiDBChangefeedID, Fingerprint: nativeFingerprint(t), ClusterID: cluster,
+			BootstrapSinkSpeed: &t.SnapshotSpeed,
+		}
+		prepare = true
+	} else if err != nil {
+		return err
+	} else if targetTableMode(t) == TargetTableModeManaged && s.ClusterID == cluster {
+		prepare, err = nativeBootstrapCanRetryDDL(dir, s, t)
+		if err != nil {
+			return err
+		}
+	}
+	if prepare {
+		if err := requireNativeBootstrapFeedMissing(ctx, c, t.TiDBChangefeedID); err != nil {
+			return err
 		}
 		if err := prepareNativeCrossTarget(ctx, t, dir, binary, targetPassword); err != nil {
 			return err
 		}
-		tso, err := nativeBootstrapStartTS(ctx, db)
-		if err != nil {
+		// Empty Engine state and an absent feed allow a fresh TSO. A failed
+		// admission may have left the previous TSO past the GC safepoint.
+		if err := persistNativeBootstrapStartTS(ctx, db, stateFile, &s); err != nil {
 			return err
 		}
-		s = nativeState{
-			FeedID: t.TiDBChangefeedID, Fingerprint: nativeFingerprint(t), ClusterID: cluster,
-			StartTS: tso, SnapshotTS: tso, BootstrapSinkSpeed: &t.SnapshotSpeed,
-		}
-		if err = writeNativeState(stateFile, s); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
 	}
 	if s.FeedID != t.TiDBChangefeedID || s.Fingerprint != nativeFingerprint(t) || s.ClusterID != cluster || s.StartTS <= 1 {
 		return errors.New("任务端点、对象或源 PD 集群已变化；不能复用原有跨库引导起点")
@@ -397,7 +456,13 @@ func prepareNativeCrossTarget(ctx context.Context, t Task, dir, binary, password
 			return err
 		}
 		defer db.Close()
-		return executeManagedDDL(ctx, db, t, password)
+		if err := executeManagedDDL(ctx, db, t, password); err != nil {
+			return err
+		}
+		// Missing mapped tables must be reported before the snapshot TSO is fixed.
+		if check := mappedTargetTablesCheck(ctx, db, t, password); !check.OK {
+			return errors.New(check.Detail)
+		}
 	case TargetTableModeAuto:
 		// TiDB exposes its source catalog over the MySQL SQL interface.
 		t.Engine = "mysql"

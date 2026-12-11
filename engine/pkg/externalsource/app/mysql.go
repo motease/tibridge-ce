@@ -48,6 +48,8 @@ const (
 
 // MySQLOptions configure the MySQL source.
 type MySQLOptions struct {
+	FailoverUUIDs          string
+	GTIDStateDir           string
 	ConsistentSnapshot     bool
 	BinlogContinuity       bool
 	BinlogProofTimeout     time.Duration
@@ -83,6 +85,8 @@ type MySQLOptions struct {
 }
 
 func (o *MySQLOptions) registerFlags(fs *flag.FlagSet) {
+	fs.StringVar(&o.FailoverUUIDs, "mysql-failover-server-uuids", "", "comma-separated UUIDs of the MySQL instances allowed to serve a GTID failover task")
+	fs.StringVar(&o.GTIDStateDir, "mysql-gtid-state-dir", "", "exclusive durable directory for MySQL GTID coverage receipts")
 	fs.StringVar(&o.SnapshotStateDir, "mysql-snapshot-state-dir", "", "exclusive durable consistent-snapshot artifact directory for bidirectional MySQL full copy")
 	fs.Int64Var(&o.SnapshotMaxBytes, "mysql-snapshot-max-bytes", 8<<30, "maximum encoded consistent-snapshot payload bytes; requires space for database overhead")
 	fs.IntVar(&o.SnapshotSlices, "mysql-snapshot-slices", 1, "maximum exact numeric ranges per table or proven View (1-128); Views require at least 3 for NULL plus open ranges; unsupported or costly objects read whole")
@@ -127,6 +131,10 @@ func (o *MySQLOptions) registerFlags(fs *flag.FlagSet) {
 func (o *MySQLOptions) complete(snapshotMode string) error {
 	invalid := func(msg string) error { return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(msg) }
 	switch {
+	case (o.FailoverUUIDs == "") != (o.GTIDStateDir == ""):
+		return invalid("MySQL GTID failover requires both the server UUID allowlist and durable state directory")
+	case o.FailoverUUIDs != "" && (!o.ConsistentSnapshot || !o.BinlogContinuity || snapshotMode == SnapshotNone):
+		return invalid("MySQL GTID failover requires a consistent snapshot with Binlog continuity verification")
 	case o.Address == "":
 		return invalid("--mysql-address is required")
 	case o.User == "":
@@ -176,6 +184,11 @@ func (o *MySQLOptions) complete(snapshotMode string) error {
 	}
 	if o.StartPosition != "" {
 		if _, _, err := parseBinlogPosition(o.StartPosition); err != nil {
+			return err
+		}
+	}
+	if o.FailoverUUIDs != "" {
+		if _, err := mysqlbinlog.ParseFailoverServers(o.FailoverUUIDs); err != nil {
 			return err
 		}
 	}
@@ -249,6 +262,18 @@ func prepareMySQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 	if o.MySQL.ConsistentSnapshot && server.Tracked {
 		return fail(errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--mysql-consistent-snapshot requires MySQL FULL row metadata"))
 	}
+	var failoverServers map[string]bool
+	if o.MySQL.FailoverUUIDs != "" {
+		failoverServers, err = mysqlbinlog.ParseFailoverServers(o.MySQL.FailoverUUIDs)
+		if err != nil {
+			return fail(err)
+		}
+		if ext != nil || o.OracleBidirectional.Enabled || o.handoffPrepare != nil || server.GTIDMode != "ON" ||
+			!failoverServers[strings.ToLower(server.UUID)] {
+			return fail(externalsource.RecoveryRequired(errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(
+				"MySQL GTID failover requires a configured source instance with GTID mode ON and a standalone base-table task")))
+		}
+	}
 	host, portText, _ := net.SplitHostPort(o.MySQL.Address)
 	port, err := strconv.ParseUint(portText, 10, 16)
 	if err != nil {
@@ -281,11 +306,21 @@ func prepareMySQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 	if err != nil {
 		return fail(err)
 	}
-	if found {
+	if found && checkpoint.GTIDCoverage == "" {
 		if err := mysqlbinlog.ValidateCheckpoint(ctx, db, server.UUID, checkpoint.Position, o.MySQL.ConsistentSnapshot); err != nil {
 			return fail(mysqlbinlog.ClassifyError(err))
 		}
-		if err := mysqlbinlog.VerifyCheckpointPrefix(ctx, sealer, checkpoint.Position); err != nil {
+		if len(failoverServers) > 0 && !mysqlbinlog.IsSnapshot(checkpoint.Position) {
+			checkpoint.GTIDCoverage, err = mysqlbinlog.VerifyFailoverCheckpoint(ctx, mysqlbinlog.Config{
+				Syncer: syncer, ServerUUID: server.UUID, FailoverServers: failoverServers, ProofTimeout: o.MySQL.BinlogProofTimeout,
+			}, checkpoint)
+			if err != nil {
+				return fail(mysqlbinlog.ClassifyError(err))
+			}
+			if err := store.Save(ctx, checkpoint); err != nil {
+				return fail(err)
+			}
+		} else if err := mysqlbinlog.VerifyCheckpointPrefix(ctx, sealer, checkpoint.Position); err != nil {
 			return fail(err)
 		}
 	}
@@ -454,6 +489,7 @@ func prepareMySQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 	}
 	cfg := mysqlbinlog.Config{
 		DB:                   db,
+		FailoverServers:      failoverServers,
 		ConsistentSnapshot:   o.MySQL.ConsistentSnapshot,
 		SnapshotStartTimeout: o.MySQL.SnapshotStartTimeout,
 		LockWait:             o.MySQL.LockWaitTimeout,

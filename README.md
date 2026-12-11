@@ -2,27 +2,22 @@
 
 [简体中文](README.zh.md) · English
 
-TiBridge CE is the open-source edition of TiBridge DTS. It copies tables between MySQL, Oracle, SQL Server, PostgreSQL, and TiDB. A task can migrate existing rows once or continue replicating inserts, updates, and deletes after the initial snapshot. In the web console you can map tables and columns, track progress by table, resume a task from its checkpoint, and compare and repair data.
-
-[Features](#features) · [Quick start](#quick-start) · [Your first replication task](#your-first-replication-task) · [Database compatibility](engine/COMPATIBILITY.md) · [Build from source](#build-from-source)
+TiBridge CE is the open-source edition of TiBridge DTS for migrating and replicating database tables across MySQL, Oracle, SQL Server, PostgreSQL, and TiDB. Use the web console to configure connections, select tables, and follow each task from schema preparation through ongoing replication.
 
 ## Features
 
-- **Schema migration.** TiBridge maps column types, primary keys, indexes, generated IDs, comments, and defaults to the target database. The mappings available depend on the source and target. When a definition cannot be copied, the task reports the affected object.
-- **Snapshot and ongoing replication.** The source can keep accepting writes during the initial copy. On PostgreSQL, for example, TiBridge reads the selected tables from a consistent snapshot while a logical replication slot retains subsequent changes. Once the copy finishes, replication continues from the corresponding WAL position. Choose snapshot-only mode for a one-time migration.
-- **Table and column mapping.** A MySQL table named `orders` can be replicated to `sales_orders` in TiDB, with different column names if needed. TiBridge checks column and key definitions before writing to an existing target table. If it creates the table, it reads the definition back and checks it against the mapping.
-- **Snapshot speed and parallelism.** Each task can use 1, 2, 4, or 8 snapshot readers, with one reader by default. For a TiDB source, four readers can copy up to four tables at a time. You can also slow the copy by adding a pause between batches during peak hours.
-- **Checkpoint recovery.** For external sources, TiBridge records the source position of transactions confirmed by the target. A task can resume from that position while its mapping, checkpoint, and corresponding source logs are available.
-- **Per-table progress.** The task view shows schema preparation, snapshot copying, and ongoing replication separately. Empty tables count as complete once copied. If schema preparation fails, you can inspect the error for each affected table.
-- **Compare and repair.** Select a table and filters for a comparison. A repair uses the same selection. The [ordinary-table example](engine/tests/ce/ordinary-tables/README.md) walks through deleting one target row, changing another, and comparing the tables again after repair.
+- **Schema migration and mapping.** Use existing target tables or have TiBridge create them from the mapping. You can rename tables and columns. Support for column types, primary keys, indexes, and defaults depends on the database pair.
+- **Full copy and ongoing replication.** Run a one-time copy or choose log-based CDC to replicate inserts, updates, and deletes after the initial copy. Full-copy speed and reader concurrency are configurable.
+- **Monitoring and recovery.** View schema preparation, full copy, and ongoing replication by table. Resume an interrupted task when its checkpoint and the corresponding source logs are available.
+- **Data comparison and repair.** Compare selected tables or rows using filters. Once you confirm the source is authoritative, repair target differences within the same scope.
 
 ## Quick start
 
-### Install the Linux package
+Choose either deployment option. The host must be able to reach both databases. With Docker, check connectivity from the container as well.
 
-The package includes both engine binaries, the web service, and the frontend. The example below uses the `v1.1.0` amd64 package on a Linux host running systemd. To build a package yourself, see [Build from source](#build-from-source).
+### Linux installer
 
-Place the archive and its matching `.sha256` file in the same directory, then run:
+On a Linux host running systemd, download the full installer and its matching `.sha256` file from the [release page](https://github.com/motease/tibridge-ce/releases). This example uses v1.1.0 for amd64. On arm64, substitute the corresponding filename.
 
 ```sh
 pkg=tibridge-v1.1.0-linux-amd64.tar.gz
@@ -31,109 +26,68 @@ sha256sum -c "$pkg.sha256" &&
   cd "${pkg%.tar.gz}"
 ```
 
-Set `INITIAL_ADMIN_USERNAME` and `INITIAL_ADMIN_PASSWORD` in `tibridge.conf` before installation. The default SQLite metadata database lives at `/opt/tibridge-ce/data/metadata.db`. To use an existing MySQL or PostgreSQL database for metadata, enter its connection settings in the same file. See the [installation and upgrade guide (Chinese)](deploy/package/README.md).
+Set `INITIAL_ADMIN_USERNAME` and `INITIAL_ADMIN_PASSWORD` in `tibridge.conf`, then run the installer. See the [installation and upgrade guide (Chinese)](deploy/package/README.md) for external metadata databases, upgrades, and service logs.
 
 ```sh
 chmod 600 tibridge.conf
 sudo ./install.sh
-curl -fsS http://127.0.0.1:8080/api/ready
 ```
 
-When both `status` and `ticdc` read `ready`, open `http://127.0.0.1:8080` on the host and sign in with the account you configured.
+### Docker Compose
 
-### Run with Docker Compose
-
-Copy [docker-compose.yaml](deploy/docker/docker-compose.yaml) to your deployment directory. Compose pulls the published amd64 image by default. On an arm64 host, use the arm64 image shown below.
-
-Create a `.env` file in the same directory. Choose a password of at least eight characters containing uppercase and lowercase letters and a digit, and leave the username out of the password.
+On a Linux host with Docker Compose, save the [Compose template for v1.1.0](https://raw.githubusercontent.com/motease/tibridge-ce/890846fdc5735d2de3b5ee91c423b7382636440a/deploy/docker/docker-compose.yaml) as `docker-compose.yaml`. In the same directory, create `.env` and replace the password placeholder. Use at least eight characters with uppercase and lowercase letters and a digit, and keep the username out of the password. The template defaults to the amd64 image.
 
 ```dotenv
-TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0
-# arm64:
-# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64
 INITIAL_ADMIN_USERNAME=admin
-INITIAL_ADMIN_PASSWORD='<your chosen password>'
-WEB_HOST=127.0.0.1
-WEB_PORT=8080
-DATA_DIR=/srv/tibridge/data
+INITIAL_ADMIN_PASSWORD='replace-with-your-password'
+# Uncomment on arm64:
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64
 ```
 
 ```sh
 chmod 600 .env
-docker compose --env-file .env -f docker-compose.yaml up -d
-docker compose --env-file .env -f docker-compose.yaml ps
+docker compose config -q &&
+  docker compose up -d &&
+  docker compose ps
 ```
 
-Compose runs the service as root and creates `DATA_DIR` on first use. To run as a different user, set `TIBRIDGE_USER` in `.env` (for example, `1000:1000`) and give that user write access to the directory and its contents.
+By default, SQLite metadata and task state persist in `./data`. Use `DATA_DIR` in `.env` to set a different storage path, and `WEB_HOST` and `WEB_PORT` to change the listen address and port.
 
-Open `http://127.0.0.1:8080` on the host. To allow access from your LAN, set `WEB_HOST` to the host's LAN address. The container mounts `DATA_DIR` at `/var/lib/tibridge`. It stores platform metadata in `metadata.db` and task files and logs under `engine/`. If you change the user or move the host directory, keep the directory and its contents readable and writable by the configured user.
+### Check readiness and sign in
 
-For an external metadata database, set `DB_DRIVER` to `mysql` or `pgsql` and supply `DB_DSN`. Set `PROMETHEUS_URL` to use an existing Prometheus server, or `TIBRIDGE_IMAGE` to use a different image tag. Run the same `up -d` command after editing these settings. Once the administrator account exists, change its password in the web console.
+On the host, run `curl -fsS http://127.0.0.1:8080/api/ready`. When `status` and `ticdc` both report `ready`, open [http://127.0.0.1:8080](http://127.0.0.1:8080) and sign in with the administrator account you configured.
 
-## Your first replication task
+## Replicate orders from MySQL to TiDB
 
-This example copies a MySQL table to TiDB and continues reading changes from the MySQL binlog. Use an InnoDB test table with a primary key. Enable binary logging on the source and set `binlog_format=ROW` and `binlog_row_image=FULL`.
+Use MySQL 8.4 and TiDB test instances. On MySQL, enable binary logging, set `binlog_format=ROW`, `binlog_row_image=FULL`, and `binlog_row_metadata=FULL`, and leave `binlog_row_value_options` empty. Create the `sales_demo` database on TiDB. In your MySQL test database, create an InnoDB table with a primary key and insert a row.
 
-1. Open **Connection management** (连接管理) and add the MySQL and TiDB connections.
-2. Go to **数据同步 → 同步任务 → 新建同步任务** to create a task. Select MySQL as the source. Choose a saved connection or enter the details, then select **日志 CDC** to continue reading the binlog after the snapshot.
-3. Select TiDB as the target. For an existing table, select **使用已有表** and check that the column types and primary key match the mapping. To create the table automatically, select **TiCDC 自动建表**.
-4. Under **对象与确认**, select the test table and review the target database, table name, and column mappings. Click **创建同步任务**. The task starts in the stopped state. Start it to check permissions, prepare the target, and begin copying.
-5. Wait for the snapshot to finish. Insert a row with a new primary key on the source, then query the target for that key. To compare the whole table, pause writes to the source table and let the target catch up. If you run a repair, confirm that the source is authoritative and repeat the comparison afterward.
+```sql
+CREATE TABLE orders (id INT PRIMARY KEY, note VARCHAR(32)) ENGINE=InnoDB;
+INSERT INTO orders (id, note) VALUES (1, 'initial order');
+```
 
-## Screenshots
+1. Add MySQL and TiDB connections under **连接管理 (Connection management)**. The MySQL account needs global replication privileges and permission to read and lock source tables. The TiDB account needs to create, read, and write tables in the target database and in `tidb_cdc`, the default checkpoint database.
+2. Open **数据同步 → 同步任务 → 新建同步任务 (Data synchronization → Replication tasks → New task)**. Select MySQL and **日志 CDC (Log CDC)**. Select TiDB as the target and choose **TiCDC 自动建表 (Automatic table creation)**.
+3. Under **对象与确认 (Objects and review)**, select `orders` and map it to `sales_demo.orders`. Create the task and start it manually.
+4. When the task details show that the full copy is complete, run `SELECT id, note FROM sales_demo.orders ORDER BY id;` on TiDB. It should return `id = 1`. Then run `INSERT INTO orders (id, note) VALUES (2, 'new order');` on MySQL. Once replication catches up, repeat the TiDB query. It should return both rows.
 
-![Connection management](docs/images/connection-img-1.png)
-![Replication tasks, screen 1](docs/images/sync-img-1.png)
-![Replication tasks, screen 2](docs/images/sync-img-2.png)
-![Replication tasks, screen 3](docs/images/sync-img-3.png)
-![Replication tasks, screen 4](docs/images/sync-img-4.png)
-![Monitoring](docs/images/monitor-img-1.png)
-![Data comparison, screen 1](docs/images/validation-img-1.png)
-![Data comparison, screen 2](docs/images/validation-img-2.png)
-![Data comparison, screen 3](docs/images/validation-img-3.png)
-![Data comparison, screen 4](docs/images/validation-img-4.png)
+![Task details with schema, full copy, and incremental replication progress](docs/images/sync-img-4.png)
 
 ## Build from source
 
-Run the following commands from the repository root. You need the Go toolchain specified in [engine/go.mod](engine/go.mod) (currently 1.26.8), GNU Make, Node.js 20, and npm. Building the engine on macOS also requires a C compiler.
+Use the Go toolchain specified in [engine/go.mod](engine/go.mod), GNU Make, Node.js 20, and npm. From the repository root, run `make build` to build the engine and web console or `make test` to run tests. On a Linux host of the target architecture, `make package` writes the installer and checksum to `dist/`.
 
-```sh
-make build
-make test
-```
+## Documentation
 
-Use `make test-engine` or `make test-web` to test one component. For CLI use, run `make engine` and keep the resulting `cdc` and `cdc-source` binaries together when deploying them. Each source has separate help for replication and comparison:
-
-```sh
-./engine/bin/ce/cdc source mysql sync --help
-./engine/bin/ce/cdc source mysql sync-cmp --help
-```
-
-Use `make web` to build the console alone. For a local trial on Linux, build both components, then start the web service from the repository root:
-
-```sh
-DBNGINX_WEB_TICDC_BINARY="$PWD/engine/bin/ce/cdc" \
-DBNGINX_WEB_TICDC_DATA_DIR="$PWD/web/backend/ticdc-data" \
-./web/dist/tibridge-web -ui-dir "$PWD/web/frontend/dist"
-```
-
-This local setup keeps administrator accounts and platform settings in memory by default. For persistent storage, follow the [installation guide (Chinese)](deploy/package/README.md).
-
-Run `make package` on a Linux amd64 or arm64 host to write a `.tar.gz` archive and its SHA-256 checksum to `dist/`. The release version comes from [VERSION](VERSION). To override it for one build, run `make package PACKAGE_VERSION=v1.0.1`.
-
-## Source layout
-
-| Directory | Contents |
-| --- | --- |
-| [engine/cmd/](engine/cmd/) | Entry points for `cdc` and `cdc-source` |
-| [engine/pkg/externalsource/](engine/pkg/externalsource/) | Table snapshots, log capture, mappings, and data comparison |
-| [engine/pkg/sink/sqltarget/](engine/pkg/sink/sqltarget/) | Target database writers and SQL dialects |
-| [web/backend/](web/backend/) | Task lifecycle, runtime status, and management API |
-| [web/frontend/](web/frontend/) | Vue console and frontend tests |
-| [deploy/](deploy/) | Linux packaging, systemd installation, Docker image, and Compose configuration |
+- [Database compatibility and source requirements](engine/COMPATIBILITY.md)
+- [Oracle-to-TiDB migration walkthrough (Chinese)](docs/migrate-oracle-to-tidb.zh.md)
+- [Replication, comparison, and repair examples](engine/tests/ce/ordinary-tables/README.md)
+- [TiDB source replication examples](engine/tests/ce/tidb-source/README.md)
 
 ## Community and license
 
-For questions, feature requests, and feedback, join the TiBridge QQ group **163978436**.
+TiBridge CE is maintained by TenSafe and its engine is based on PingCAP TiCDC. [Apache License 2.0](LICENSE) · [Trademark policy](TRADEMARK.md) · [Engine NOTICE](engine/NOTICE) · [Web NOTICE](web/NOTICE)
 
-TenSafe maintains TiBridge CE. The replication engine is based on PingCAP TiCDC. TiBridge CE is licensed under the [Apache License 2.0](LICENSE). See the [trademark policy](TRADEMARK.md), [Engine NOTICE](engine/NOTICE), and [Web NOTICE](web/NOTICE) for trademark terms and third-party attributions.
+TiBridge QQ group **163978436**
+
+![QR code for TiBridge QQ group 163978436](docs/images/qq-group-qrcode.svg)

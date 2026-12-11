@@ -24,12 +24,12 @@ TiBridge CE 是 TiBridge DTS 的开源版，用于在 MySQL、Oracle、SQL Serve
 ## 快速开始
 ### 1. 使用安装包部署
 
-Linux 安装包里有同步引擎、Web 服务和前端页面。下面以 `v1.0.0` 的 amd64 包为例，需要一台使用 systemd 的 Linux 主机。如果手头是源码，可以先按[构建说明](#从源码构建)生成安装包。
+Linux 安装包里有同步引擎、Web 服务和前端页面。下面以 `v1.1.0` 的 amd64 包为例，需要一台使用 systemd 的 Linux 主机。如果手头是源码，可以先按[构建说明](#从源码构建)生成安装包。
 
 把安装包和同名 `.sha256` 文件放在同一目录，先校验再解压。
 
 ```sh
-pkg=tibridge-v1.0.0-linux-amd64.tar.gz
+pkg=tibridge-v1.1.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -47,11 +47,12 @@ curl -fsS http://127.0.0.1:8080/api/ready
 
 ### 2. Docker Compose 部署
 
-在目标架构的 Linux 主机运行 `make docker-image`，镜像包含 Web 和两个 Engine 程序。将 [docker-compose.yaml](deploy/docker/docker-compose.yaml) 放到部署目录，在同一目录创建权限为 `600` 的 `.env`。首次启动需设置管理员密码。
+将 [docker-compose.yaml](deploy/docker/docker-compose.yaml) 放到部署目录，在同一目录创建权限为 `600` 的 `.env`。Compose 默认拉取阿里云上的 amd64 镜像。arm64 主机请使用下方带 `-arm64` 的镜像地址。首次启动需设置管理员密码。
 
 ```dotenv
-# arm 64: registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0-arm64
-TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0
+# arm64:
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为至少8位且含大小写字母和数字的密码'
 WEB_HOST=127.0.0.1

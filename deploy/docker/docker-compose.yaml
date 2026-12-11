@@ -1,6 +1,7 @@
 services:
   tibridge:
-    image: "${TIBRIDGE_IMAGE:-tibridge-ce:v1.0.0}"
+    # arm64: set TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64 in .env
+    image: "${TIBRIDGE_IMAGE:-registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0}"
     init: true
     restart: unless-stopped
     stop_grace_period: 2m
@@ -11,7 +12,7 @@ services:
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       DBNGINX_WEB_INITIAL_ADMIN_USERNAME: "${INITIAL_ADMIN_USERNAME:-admin}"
-      DBNGINX_WEB_INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:Tensafe@123}"
+      DBNGINX_WEB_INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD in .env}"
       DBNGINX_WEB_DB_DRIVER: "${DB_DRIVER:-sqlite}"
       DBNGINX_WEB_DB_DSN: "${DB_DSN:-/var/lib/tibridge/metadata.db}"
       DBNGINX_WEB_DISABLE_CAPTCHA: "${DISABLE_CAPTCHA:-false}"

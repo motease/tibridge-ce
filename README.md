@@ -20,12 +20,12 @@ TiBridge CE is the open-source edition of TiBridge DTS. It copies tables between
 
 ### Install the Linux package
 
-The package includes both engine binaries, the web service, and the frontend. The example below uses the `v1.0.0` amd64 package on a Linux host running systemd. To build a package yourself, see [Build from source](#build-from-source).
+The package includes both engine binaries, the web service, and the frontend. The example below uses the `v1.1.0` amd64 package on a Linux host running systemd. To build a package yourself, see [Build from source](#build-from-source).
 
 Place the archive and its matching `.sha256` file in the same directory, then run:
 
 ```sh
-pkg=tibridge-v1.0.0-linux-amd64.tar.gz
+pkg=tibridge-v1.1.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -43,17 +43,14 @@ When both `status` and `ticdc` read `ready`, open `http://127.0.0.1:8080` on the
 
 ### Run with Docker Compose
 
-Run `make docker-image` from the repository root on a Linux host of the target architecture. Copy [docker-compose.yaml](deploy/docker/docker-compose.yaml) to your deployment directory. In that copy, use the following entry under the service's `environment` section to read the administrator password from `.env`:
-
-```yaml
-DBNGINX_WEB_INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD in .env}"
-```
+Copy [docker-compose.yaml](deploy/docker/docker-compose.yaml) to your deployment directory. Compose pulls the published amd64 image by default. On an arm64 host, use the arm64 image shown below.
 
 Create a `.env` file in the same directory. Choose a password of at least eight characters containing uppercase and lowercase letters and a digit, and leave the username out of the password.
 
 ```dotenv
-# arm 64: registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0-arm64
-TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0
+# arm64:
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='<your chosen password>'
 WEB_HOST=127.0.0.1

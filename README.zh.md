@@ -61,12 +61,13 @@ DATA_DIR=/srv/tibridge/data
 ```
 
 ```sh
-sudo install -d -m 700 -o 10001 -g 10001 /srv/tibridge/data
 docker compose --env-file .env -f docker-compose.yaml up -d
 docker compose --env-file .env -f docker-compose.yaml ps
 ```
 
-默认从本机 `http://127.0.0.1:8080` 访问。需要局域网访问时，把 `WEB_HOST` 改为宿主机的局域网 IP。宿主机数据目录挂载到容器的 `/var/lib/tibridge`，其中 `metadata.db` 保存平台元数据，`engine/` 保存任务文件和日志。修改挂载路径时，将已有数据迁到新目录并保留 UID 10001 的读写权限。
+Compose 默认以 root 运行服务，首次启动时会创建 `DATA_DIR`。需要使用其他用户时，在 `.env` 中设置 `TIBRIDGE_USER`（例如 `1000:1000`），并授予该用户对数据目录和已有文件的写权限。
+
+默认从本机 `http://127.0.0.1:8080` 访问。需要局域网访问时，把 `WEB_HOST` 改为宿主机的局域网 IP。宿主机数据目录挂载到容器的 `/var/lib/tibridge`，其中 `metadata.db` 保存平台元数据，`engine/` 保存任务文件和日志。更换用户或挂载路径时，确保运行用户对数据目录和已有文件有读写权限。
 
 使用外部元数据库时，在 `.env` 设置 `DB_DRIVER=mysql` 或 `pgsql`，并填写对应的 `DB_DSN`。Prometheus 地址使用 `PROMETHEUS_URL`。更换镜像标签可设置 `TIBRIDGE_IMAGE`，修改参数后再次执行 `up -d`。首次初始化完成后，在 Web 中修改管理员密码。
 

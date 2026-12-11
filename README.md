@@ -60,12 +60,13 @@ DATA_DIR=/srv/tibridge/data
 
 ```sh
 chmod 600 .env
-sudo install -d -m 700 -o 10001 -g 10001 /srv/tibridge/data
 docker compose --env-file .env -f docker-compose.yaml up -d
 docker compose --env-file .env -f docker-compose.yaml ps
 ```
 
-Open `http://127.0.0.1:8080` on the host. To allow access from your LAN, set `WEB_HOST` to the host's LAN address. The container mounts `DATA_DIR` at `/var/lib/tibridge`. It stores platform metadata in `metadata.db` and task files and logs under `engine/`. If you move the host directory, move its contents too and keep it writable by UID 10001.
+Compose runs the service as root and creates `DATA_DIR` on first use. To run as a different user, set `TIBRIDGE_USER` in `.env` (for example, `1000:1000`) and give that user write access to the directory and its contents.
+
+Open `http://127.0.0.1:8080` on the host. To allow access from your LAN, set `WEB_HOST` to the host's LAN address. The container mounts `DATA_DIR` at `/var/lib/tibridge`. It stores platform metadata in `metadata.db` and task files and logs under `engine/`. If you change the user or move the host directory, keep the directory and its contents readable and writable by the configured user.
 
 For an external metadata database, set `DB_DRIVER` to `mysql` or `pgsql` and supply `DB_DSN`. Set `PROMETHEUS_URL` to use an existing Prometheus server, or `TIBRIDGE_IMAGE` to use a different image tag. Run the same `up -d` command after editing these settings. Once the administrator account exists, change its password in the web console.
 

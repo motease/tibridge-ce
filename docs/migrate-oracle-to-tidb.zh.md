@@ -31,15 +31,15 @@ Web 负责配置和启停任务，Engine 连接两端数据库。任务中断后
 
 ## 2. 环境准备
 
-在能访问 Oracle 监听服务和 TiDB SQL 端口的 Linux 主机上，任选下面一种方式安装 TiBridge CE。Oracle 源连接使用普通 TCP，应走受控网络。使用 Docker 时，还要确认容器内能解析并访问两个数据库地址。以下以 `v1.0.0`、SQLite 元数据库和本机 `8080` 端口为例。
+在能访问 Oracle 监听服务和 TiDB SQL 端口的 Linux 主机上，任选下面一种方式安装 TiBridge CE。Oracle 源连接使用普通 TCP，应走受控网络。使用 Docker 时，还要确认容器内能解析并访问两个数据库地址。以下以 `v1.1.0`、SQLite 元数据库和本机 `8080` 端口为例。
 
 ### 方式一：使用 Linux 二进制包（bin）
 
-**准备安装包。** 以下步骤使用含 `install.sh`、前端页面和 `tibridge.conf` 的完整 Linux 安装包。将安装包和配套的 `.sha256` 放在同一目录。若手头只有发布页的 `-bin.tar.gz`，其中只有三个可执行文件；需要使用下列安装脚本时，可先按[打包说明](https://github.com/motease/tibridge-ce/blob/67bd8c78b2625a173f00b37bd7195436ba893ce7/deploy/package/README.md#从源码打包)生成完整包。[v1.0.0 发布包](https://github.com/motease/tibridge-ce/releases/tag/v1.0.0)
+**准备安装包。** 以下步骤使用含 `install.sh`、前端页面和 `tibridge.conf` 的完整 Linux 安装包。将安装包和配套的 `.sha256` 放在同一目录。若手头只有发布页的 `-bin.tar.gz`，其中只有三个可执行文件；需要使用下列安装脚本时，可先按[打包说明](https://github.com/motease/tibridge-ce/blob/67bd8c78b2625a173f00b37bd7195436ba893ce7/deploy/package/README.md#从源码打包)生成完整包。[v1.1.0 发布包](https://github.com/motease/tibridge-ce/releases/tag/v1.1.0)
 
 ```sh
 # Run this in the directory containing the full installer archive and its SHA-256 file.
-pkg=tibridge-v1.0.0-linux-amd64.tar.gz
+pkg=tibridge-v1.1.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -57,21 +57,18 @@ curl -fsS http://127.0.0.1:8080/api/ready
 
 ### 方式二：使用 Docker Compose
 
-在装有 Docker Engine 和 Compose 插件的 Linux 主机上执行 `docker compose version`。镜像已经包含 Web 页面和同步引擎。创建部署目录，下载项目的 Compose 文件。`v1.0.0` 模板中的管理员密码变量需改为 Compose 支持的必填写法，下面的 `sed` 命令只改这一行。[项目 Compose 模板](https://github.com/motease/tibridge-ce/blob/v1.0.0/deploy/docker/docker-compose.yaml)
+在装有 Docker Engine 和 Compose 插件的 Linux 主机上执行 `docker compose version`。镜像已经包含 Web 页面和同步引擎。创建部署目录，下载项目的 Compose 文件。`v1.1.0` 模板中的管理员密码变量需改为 Compose 支持的必填写法，下面的 `sed` 命令只改这一行。
 
 ```sh
-mkdir -p "$HOME/tibridge-compose" && cd "$HOME/tibridge-compose"
-curl -fL -o docker-compose.yaml https://raw.githubusercontent.com/motease/tibridge-ce/v1.0.0/deploy/docker/docker-compose.yaml &&
-  sed -i '/^[[:space:]]*DBNGINX_WEB_INITIAL_ADMIN_PASSWORD:/c\      DBNGINX_WEB_INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD in .env}"' docker-compose.yaml
-sudo install -d -m 700 -o 10001 -g 10001 /srv/tibridge/data
-umask 077
+mkdir -p "/data1/tibridge-compose" && cd "/data1/tibridge-compose"
+curl -fL -o docker-compose.yaml https://github.com/motease/tibridge-ce/blob/main/deploy/docker/docker-compose.yaml
 touch .env && chmod 600 .env
 ```
 
-编辑同目录的 `.env`，把密码占位符替换成实际密码。下例为 amd64，arm64 主机将镜像标签改为 `v1.0.0-arm64`。容器以 UID/GID `10001:10001` 运行，宿主机的 `/srv/tibridge/data` 挂载到容器内的 `/var/lib/tibridge`，用于保存元数据库、任务状态和日志。
+编辑同目录的 `.env`，把密码占位符替换成实际密码。下例为 amd64，arm64 主机将镜像标签改为 `v1.1.0-arm64`。容器以 UID/GID `10001:10001` 运行，宿主机的 `/srv/tibridge/data` 挂载到容器内的 `/var/lib/tibridge`，用于保存元数据库、任务状态和日志。
 
 ```dotenv
-TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.0.0
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为实际密码'
 # Publish the web console on all host interfaces. Use 127.0.0.1 for local access only.
@@ -80,16 +77,18 @@ WEB_PORT=8080
 DATA_DIR=/srv/tibridge/data
 ```
 
-在部署目录校验配置、拉取镜像并启动。`config -q` 只检查配置，不打印密码。
 
 ```sh
-docker compose --env-file .env -f docker-compose.yaml config -q &&
-  docker compose --env-file .env -f docker-compose.yaml pull &&
-  docker compose --env-file .env -f docker-compose.yaml up -d
-docker compose -f docker-compose.yaml ps
+docker compose --env-file .env -f docker-compose.yaml up -d
+docker compose --env-file .env -f docker-compose.yaml ps
 ```
 
-若容器反复重启，在同一目录执行 `docker compose -f docker-compose.yaml logs --tail=50 tibridge`，检查管理员密码和数据目录权限。
+Compose 默认以 root 运行服务，首次启动时会创建 `DATA_DIR`。需要使用其他用户时，在 `.env` 中设置 `TIBRIDGE_USER`（例如 `1000:1000`），并授予该用户对数据目录和已有文件的写权限。
+
+默认从本机 `http://127.0.0.1:8080` 访问。需要局域网访问时，把 `WEB_HOST` 改为宿主机的局域网 IP。宿主机数据目录挂载到容器的 `/var/lib/tibridge`，其中 `metadata.db` 保存平台元数据，`engine/` 保存任务文件和日志。更换用户或挂载路径时，确保运行用户对数据目录和已有文件有读写权限。
+
+使用外部元数据库时，在 `.env` 设置 `DB_DRIVER=mysql` 或 `pgsql`，并填写对应的 `DB_DSN`。Prometheus 地址使用 `PROMETHEUS_URL`。更换镜像标签可设置 `TIBRIDGE_IMAGE`，修改参数后再次执行 `up -d`。首次初始化完成后，在 Web 中修改管理员密码。
+
 
 ### 检查安装结果
 
@@ -99,7 +98,7 @@ docker compose -f docker-compose.yaml ps
 curl -fsS http://127.0.0.1:8080/api/ready
 ```
 
-在部署主机打开 `http://127.0.0.1:8080`，用刚设置的账号登录。如果 Web 只监听本机，从工作电脑访问时可运行 `ssh -L 18080:127.0.0.1:8080 <用户>@<部署主机>`，保持会话打开，浏览器访问 `http://127.0.0.1:18080`。
+在部署主机打开 `http://127.0.0.1:8080`，用刚设置的账号登录。如果 Web 只监听本机，从工作电脑访问时可运行 `ssh -L 8080:127.0.0.1:8080 <用户>@<部署主机>`，保持会话打开，浏览器访问 `http://127.0.0.1:8080`。
 
 ### TiDB 目标库账号和权限
 
@@ -116,9 +115,10 @@ CREATE USER 'tibridge_writer'@'192.0.2.10' IDENTIFIED BY '<替换为实际强密
 -- The engine stores checkpoints and snapshot progress in this database.
 GRANT CREATE, SELECT, INSERT, UPDATE, DELETE
 ON `tidb_cdc`.* TO 'tibridge_writer'@'192.0.2.10';
+
 ```
 
-即使 DBA 已建好业务表，也要保留检查点库的 `CREATE`：引擎会执行 `CREATE DATABASE IF NOT EXISTS` 和 `CREATE TABLE IF NOT EXISTS`，然后读写检查点及逐表复制进度。多个任务共用 `tidb_cdc` 时，上例授予的是整个状态库的权限。若要求任务之间隔离，CLI 可用 `--checkpoint-schema` 指定独立状态库，并将上述授权改到该库。
+即使 DBA 已建好业务表，也要保留检查点库的 `CREATE`：引擎会执行 `CREATE DATABASE IF NOT EXISTS` 和 `CREATE TABLE IF NOT EXISTS`，然后读写检查点及逐表复制进度。`tidb_cdc` 是Tibridge系统用记录同步状态的库，该库创建后不要随意删除或修改；多个任务共用 `tidb_cdc` 时，上例授予的是整个状态库的权限。若要求任务之间隔离，CLI 可用 `--checkpoint-schema` 指定独立状态库，并将上述授权改到该库。
 
 **业务库按建表方式二选一。**
 

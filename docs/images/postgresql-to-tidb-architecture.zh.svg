@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="530" viewBox="0 0 1120 530" role="img" aria-labelledby="title desc">
   <title id="title">PostgreSQL 到 TiDB：全量复制与增量接续</title>
-  <desc id="desc">全量时，Engine 按同一个导出快照读取 PostgreSQL 订单表。增量时，PostgreSQL 源库的内置插件 pgoutput 输出行变更，TiBridge Engine 接收变更并将已提交的增删改写入 TiDB 订单表。</desc>
+  <desc id="desc">Engine 从同一份快照读取订单表。PostgreSQL 的逻辑复制槽保留所需 WAL，内置插件 pgoutput 按 publication 输出变更。Engine 在全量完成后从快照对应的 LSN 接续，将已提交的增删改写入 TiDB。</desc>
   <defs>
     <marker id="teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1L9 5L1 9Z" fill="#007971"/></marker>
     <marker id="blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1L9 5L1 9Z" fill="#4262b4"/></marker>
@@ -49,11 +49,11 @@
   <text x="61" y="304" class="mono">TBC1201E7A4.orders</text>
   <rect x="48" y="334" width="211" height="57" rx="7" fill="#fff" stroke="#d0dedf"/>
   <text x="61" y="358" class="name">pgoutput · 内置插件</text>
-  <text x="61" y="381" class="note">通过逻辑复制槽输出变更</text>
+  <text x="61" y="381" class="note">按 publication 输出变更</text>
 
   <rect x="362" y="258" width="372" height="57" rx="7" fill="#e4f5f1"/>
-  <text x="376" y="282" class="name" style="fill:#005c56">全量复制 · 导出快照</text>
-  <text x="376" y="305" class="note">按同一 MVCC 快照读取所选表</text>
+  <text x="376" y="282" class="name" style="fill:#005c56">全量复制 · 读取一致性快照</text>
+  <text x="376" y="305" class="note">所有选定的表使用同一份导出快照</text>
   <rect x="362" y="334" width="372" height="57" rx="7" fill="#ecf0fc"/>
   <text x="376" y="358" class="name" style="fill:#304b96">接收增量变更并写入 TiDB</text>
   <text x="376" y="381" class="note">从快照对应的 LSN 接续已提交的增删改</text>
@@ -68,6 +68,12 @@
   <path d="M734 287h95" class="data" stroke="#007971" marker-end="url(#teal)"/>
   <path d="M259 363h98" class="data" stroke="#4262b4" marker-end="url(#blue)"/>
   <path d="M734 363h95" class="data" stroke="#4262b4" marker-end="url(#blue)"/>
+
+  <!-- The permanent logical slot keeps WAL on the PostgreSQL server. -->
+  <rect x="48" y="433" width="211" height="52" rx="7" fill="#e9eff1"/>
+  <text x="61" y="455" class="name">专用逻辑复制槽</text>
+  <text x="61" y="476" class="note">保留任务所需的 WAL</text>
+  <path d="M154 433v-37" class="control" marker-end="url(#slate)"/>
 
   <!-- Recovery data stays in two different stores. -->
   <path d="M548 399v31" class="control" marker-end="url(#slate)"/>

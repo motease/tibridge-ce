@@ -59,6 +59,14 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, start externalsource
 	if err := setup.Err(); err != nil {
 		return err
 	}
+	if cfg.History != nil {
+		// openSnapshotReaders verified these definitions under the same write
+		// barrier as the binlog position. Persist them before the first marker,
+		// including when reconciliation establishes a replacement read view.
+		if err := cfg.History.Save(setup, boundary.file, boundary.pos, cfg.Tables); err != nil {
+			return err
+		}
+	}
 	cfg.snapshotClock = boundary.clock
 	file, err := os.CreateTemp("", "ticdc-mysql-snapshot-*")
 	if err != nil {
@@ -120,15 +128,22 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, start externalsource
 	// only after all snapshot chunks have been written.
 	cfg.gates = nil
 	cfg.startSeal = boundary.seal
+	cfg.retentionCheckpoint = durable.Persisted
+	if boundary.coverage != "" {
+		cfg.failoverSeed, err = parseFailoverCoverage(boundary.coverage)
+		if err != nil {
+			return err
+		}
+	}
 	// The spool acknowledges capture immediately, hiding a downstream View
 	// sink's buffered group from stream's backpressure-based flush trigger.
 	if cfg.Heartbeat <= 0 || cfg.Heartbeat > heartbeatInterval {
 		cfg.Heartbeat = heartbeatInterval
 	}
-	go func() {
-		finished <- stream(captureCtx, &cfg, boundary.file, boundary.pos, 0, &flow{sink: q, budget: flowBudget})
+	go func(streamCfg Config) {
+		finished <- stream(captureCtx, &streamCfg, boundary.file, boundary.pos, 0, &flow{sink: q, budget: flowBudget})
 		cancel()
-	}()
+	}(cfg)
 	defer func() {
 		cancel()
 		captureErr := <-finished
@@ -162,7 +177,7 @@ func runConsistentSnapshot(ctx context.Context, cfg Config, start externalsource
 	closeRead()
 	seq++
 	completion := (position{server: cfg.ServerUUID, file: boundary.file, pos: boundary.pos, seal: boundary.seal}).encode()
-	if err := f.apply(captureCtx, &externalsource.Txn{CommitSeq: seq, Position: completion}, 0); err != nil {
+	if err := f.apply(captureCtx, &externalsource.Txn{CommitSeq: seq, Position: completion, GTIDCoverage: boundary.coverage}, 0); err != nil {
 		return err
 	}
 	if err := waitSnapshotPersisted(captureCtx, durable, completion, seq); err != nil {

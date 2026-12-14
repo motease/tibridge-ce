@@ -63,7 +63,7 @@ func relationalObjectChecks(ctx context.Context, task Task, source Endpoint) []C
 			checks = append(checks, Check{Name: object.Source, Detail: err.Error()})
 			continue
 		}
-		checks = append(checks, relationalKindCheck(ctx, db, task.Engine, relation, object.Kind))
+		checks = append(checks, relationalKindCheck(ctx, db, task, relation, object.Kind))
 		checks = append(checks, relationalReadableCheck(ctx, db, task.Engine, relation, object.Kind))
 		checks = append(checks, relationalColumnsCheck(ctx, db, task.Engine, relation, object))
 		checks = appendRelationalTableCheck(ctx, db, checks, checkedTables, task.Engine, relation, object.Key)
@@ -142,13 +142,19 @@ func postgresTaskReplicationCapacityChecks(ctx context.Context, db *sql.DB, task
 	return []Check{slotCheck, senderCheck}
 }
 
-func relationalKindCheck(ctx context.Context, db *sql.DB, engine string, relation sourceRelation, want string) Check {
+func relationalKindCheck(ctx context.Context, db *sql.DB, task Task, relation sourceRelation, want string) Check {
 	check := Check{Name: relation.label() + " 对象类型"}
+	engine := task.Engine
 	var got string
 	var err error
 	if engine == "mysql" || engine == "tidb" {
-		err = db.QueryRowContext(ctx, `SELECT TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, relation.schema, relation.name).Scan(&got)
+		var storage string
+		err = db.QueryRowContext(ctx, `SELECT TABLE_TYPE, COALESCE(ENGINE,'') FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?`, relation.schema, relation.name).Scan(&got, &storage)
 		if want == "table" && strings.EqualFold(got, "BASE TABLE") {
+			if err == nil && engine == "mysql" && (CommunityEdition || task.MySQLFailoverServerUUIDs != "") && !strings.EqualFold(storage, "InnoDB") {
+				check.Detail = fmt.Sprintf("一致性快照要求 InnoDB，当前存储引擎为 %s", storage)
+				return check
+			}
 			check.OK = err == nil
 		}
 	} else if engine == "mssql" {

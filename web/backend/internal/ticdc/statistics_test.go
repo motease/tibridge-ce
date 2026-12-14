@@ -8,9 +8,82 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 )
+
+func TestResyncWaitsForProgressPoll(t *testing.T) {
+	s := newTestStore(t)
+	task, err := s.create(newTestTask("resync_poll"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{store: s}
+	log := s.path(task.ID, "table.log")
+	line := "[INFO] [\"mysql snapshot copied a table\"] [table=db.t] [rows=7]\n"
+	if err := os.WriteFile(log, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A poll is about to rebuild the missing ledger from the old log.
+	s.writeCountersMu.Lock()
+	started := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		close(started)
+		done <- s.clearResyncLogs(task)
+	}()
+	<-started
+	select {
+	case err := <-done:
+		s.writeCountersMu.Unlock()
+		t.Fatalf("reset finished during the poll: %v", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+	old := c.readWriteCounterLedger(task, "table")
+	s.writeCountersMu.Unlock()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if old.FullObjects["DB.T"] != 7 {
+		t.Fatalf("poll lost old snapshot evidence: %v", old.FullObjects)
+	}
+	for range 2 {
+		progress := taskStageProgress(task, c.taskLogStatistics(task), nil, nativeState{})
+		if progress.Copied != 0 || progress.Results["db.t"].State != "pending" {
+			t.Fatalf("reset retained old progress: %+v", progress)
+		}
+	}
+}
+
+func TestLegacySnapshotCompletionSurvivesCounterRebuild(t *testing.T) {
+	s := newTestStore(t)
+	task := newTestTask("legacy_snapshot")
+	if _, err := s.create(task); err != nil {
+		t.Fatal(err)
+	}
+	const old = `{"event_version":4,"offset":67649992,"reliable":false,"reported":true,"snapshot":8471845,"change":2021848,"full_objects":{"DB.T":100,"DB.OTHER":0}}`
+	const live = `{"since":"2026-12-12T01:00:00Z","at":"2026-12-12T01:01:00Z","objects":[{"Schema":"db","Table":"t","full":0,"incremental":3069216}]}`
+	for name, content := range map[string]string{
+		"table-write-counters.json": old, "table-committed-write-counters.json": live, "table.log": "[INFO] [\"mysql binlog streaming started\"]\n",
+	} {
+		if err := os.WriteFile(s.path(task.ID, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := &Controller{store: s}
+	for range 2 {
+		stats := c.taskLogStatistics(task)
+		if stats.fullRows["DB.T"] != 100 || len(stats.fullRows) != 2 || stats.incrementalRows["table"] != 3069216 {
+			t.Fatalf("lost completion evidence or merged unrelated counters: %+v", stats)
+		}
+		p := taskStageProgress(task, stats, nil, nativeState{}, Checkpoint{Kind: "table", PositionFile: "3409e6e8-c175-11ef-9520-00155d002abe/binlog.000051", PositionOffset: 718325442, CommitSeq: 17})
+		if p.Prepared != 2 || p.Copied != 2 || p.SnapshotWritten != nil || !p.SnapshotHistoryMissing {
+			t.Fatalf("historic snapshot progress: %+v", p)
+		}
+	}
+}
 
 func TestCommittedWriteCountersUseTheirOwnEpoch(t *testing.T) {
 	s := newTestStore(t)

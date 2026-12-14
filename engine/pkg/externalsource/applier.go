@@ -284,6 +284,7 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 		CommitSeq:      txn.CommitSeq,
 		SourceCommitID: txn.SourceCommitID,
 		CommitTime:     txn.CommitTime,
+		GTIDCoverage:   txn.GTIDCoverage,
 	}
 	if txn.Checkpoint != nil {
 		ckpt = *txn.Checkpoint
@@ -329,6 +330,7 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 		ev.ReplicatingTs = math.MaxUint64
 		n := uint64(ev.Len())
 		snapshot := txn.Snapshot
+		ev.ExternalSnapshot = snapshot
 		if a.cfg.CounterSchema != "" {
 			ev.CommitCounter = &commonEvent.CommitCounter{Schema: a.cfg.CounterSchema, Applier: a.cfg.Name, Snapshot: snapshot}
 		}

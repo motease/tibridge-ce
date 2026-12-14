@@ -208,8 +208,8 @@ func (c *Controller) pipelineAffected(task Task) bool {
 	if task.State != "running" && task.State != "starting" {
 		return false
 	}
-	c.writeCountersMu.Lock()
-	defer c.writeCountersMu.Unlock()
+	c.store.writeCountersMu.Lock()
+	defer c.store.writeCountersMu.Unlock()
 	for _, kind := range kinds(task) {
 		if c.readWriteCounterLedger(task, kind).Health.affected() {
 			return true

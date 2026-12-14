@@ -662,6 +662,20 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 			writeJSON(w, http.StatusOK, updated)
 			return
 		}
+		if action == "mysql-failover" {
+			var config ticdc.MySQLFailoverConfig
+			if !decodeTiCDC(w, r, &config) {
+				return
+			}
+			updated, err := s.ticdc.UpdateMySQLFailover(id, config)
+			if err != nil {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			s.auditTiCDC(r, "task.mysql.failover.configure", id, "accepted")
+			writeJSON(w, http.StatusOK, updated)
+			return
+		}
 		if action == "performance" {
 			var config ticdc.PerformanceConfig
 			if !decodeTiCDC(w, r, &config) {

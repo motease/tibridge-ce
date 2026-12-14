@@ -308,10 +308,11 @@ func isOracleCaptureControlObject(sourceUser, sourceObject string) bool {
 }
 
 func preflight(ctx context.Context, engine string, e Endpoint) Preflight {
-	return sourcePreflight(ctx, engine, e, false)
+	return sourcePreflight(ctx, Task{Engine: engine}, e)
 }
 
-func sourcePreflight(ctx context.Context, engine string, e Endpoint, checkOracleStandby bool) Preflight {
+func sourcePreflight(ctx context.Context, task Task, e Endpoint) Preflight {
+	engine := task.Engine
 	p := Preflight{Checks: []Check{}, Advice: []string{}}
 	db, err := openDB(ctx, engine, e)
 	if err != nil {
@@ -336,11 +337,12 @@ func sourcePreflight(ctx context.Context, engine string, e Endpoint, checkOracle
 		p.Checks = append(p.Checks, c)
 		p.Advice = append(p.Advice, "使用原生 TiCDC 服务，平台从 information_schema.CLUSTER_INFO 自动发现源库 PD；全量与增量使用同一组普通表映射，首次装载要求目标表为空", "GC 保留窗口必须覆盖全量与停机时间；不要删除平台创建的 changefeed")
 	case "mysql":
-		p.Checks = append(p.Checks, mysqlServerVersionCheck(ctx, db))
+		version, versionCheck := mysqlServerVersionCheck(ctx, db)
+		p.Checks = append(p.Checks, versionCheck)
 		check("binlog 已开启", "SELECT @@log_bin", "1")
 		check("binlog_format", "SELECT @@binlog_format", "ROW")
 		check("binlog_row_image", "SELECT @@binlog_row_image", "FULL")
-		p.Checks = append(p.Checks, mysqlBinlogRowMetadataCheck(ctx, db))
+		p.Checks = append(p.Checks, mysqlBinlogRowMetadataCheck(ctx, db, version, task.MySQLFailoverServerUUIDs != ""))
 		p.Checks = append(p.Checks, mysqlBinlogRowValueOptionsCheck(ctx, db))
 		p.Checks = append(p.Checks, mysqlServerIDCheck(ctx, db))
 		p.Checks = append(p.Checks, mysqlCapturePrivilegeCheck(ctx, db, false))
@@ -379,7 +381,7 @@ func sourcePreflight(ctx context.Context, engine string, e Endpoint, checkOracle
 			conn, err := db.Conn(ctx)
 			if err == nil {
 				_, err = conn.ExecContext(ctx, "ALTER SESSION SET CONTAINER = "+container)
-				if err == nil && checkOracleStandby {
+				if err == nil && oracleDictionaryNeedsStandbyProof(task) {
 					p.oracleReadOnlyStandby = oracleReadOnlyPhysicalStandby(ctx, conn, e.PDB)
 				}
 				conn.Close()
@@ -433,19 +435,19 @@ func oracleDatabaseSettingCheck(ctx context.Context, db *sql.DB, name, query, wa
 	return check
 }
 
-func mysqlBinlogRowMetadataCheck(ctx context.Context, db *sql.DB) Check {
+func mysqlBinlogRowMetadataCheck(ctx context.Context, db *sql.DB, version string, failover bool) Check {
 	var value string
 	err := db.QueryRowContext(ctx, "SELECT @@GLOBAL.binlog_row_metadata").Scan(&value)
-	return mysqlBinlogRowMetadataResult(value, err)
+	return mysqlBinlogRowMetadataResult(version, failover, value, err)
 }
 
-func mysqlServerVersionCheck(ctx context.Context, db *sql.DB) Check {
+func mysqlServerVersionCheck(ctx context.Context, db *sql.DB) (string, Check) {
 	var version string
 	if err := db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); err != nil {
-		return Check{Name: "MySQL 版本", Detail: err.Error()}
+		return "", Check{Name: "MySQL 版本", Detail: err.Error()}
 	}
 	ok, detail := mysqlVersionResult(version, false)
-	return Check{Name: "MySQL 版本", OK: ok, Detail: detail}
+	return version, Check{Name: "MySQL 版本", OK: ok, Detail: detail}
 }
 
 func mysqlVersionResult(version string, view bool) (bool, string) {
@@ -539,13 +541,16 @@ func postgresVersionCheck(ctx context.Context, db *sql.DB) Check {
 	return check
 }
 
-func mysqlBinlogRowMetadataResult(value string, err error) Check {
+func mysqlBinlogRowMetadataResult(version string, failover bool, value string, err error) Check {
 	check := Check{Name: "binlog_row_metadata"}
 	if err != nil {
 		var mysqlErr *mysql.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1193 {
-			check.OK = true
-			check.Detail = "当前 MySQL 版本不提供该参数，无需配置"
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1193 && strings.HasPrefix(version, "5.7.") {
+			check.OK = !failover
+			check.Detail = "MySQL 5.7 通过快照位点记录普通表结构，用于解析后续 binlog"
+			if failover {
+				check.Detail = "MySQL 5.7 不支持此任务配置的 GTID 主备续跑，需要支持 FULL 行元数据的源库"
+			}
 			return check
 		}
 		check.Detail = err.Error()

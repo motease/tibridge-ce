@@ -134,9 +134,6 @@ func validateTaskTarget(task Task) error {
 		task.SnapshotConsistent || task.IntelligentSync != nil {
 		return errors.New("当前目标库仅支持普通表全量和单向日志增量")
 	}
-	if targetTableMode(task) != TargetTableModeExisting && !externalAutoTarget(task) && !(task.Engine == "tidb" && targetTableMode(task) == TargetTableModeManaged) {
-		return errors.New("当前目标库需要使用预建表或外部源普通表自动建表")
-	}
 	if task.ObjectFailurePolicy == "isolate" || task.SchemaRecovery == "follow" || task.SelfHealMode == "auto" {
 		return errors.New("当前目标库不支持对象隔离、自动结构重建或自动自愈")
 	}
@@ -169,7 +166,7 @@ func taskUsesPortableTarget(task Task) bool {
 	}
 }
 
-func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, password string) []Check {
+func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, password string, sourceChecks []Check) []Check {
 	engine := targetEngine(task)
 	connected := Check{Name: "连接 " + engineLabel(engine) + " 目标库"}
 	db, err := openTaskTarget(ctx, task, password)
@@ -202,15 +199,43 @@ func checkNonTiDBTarget(ctx context.Context, task Task, source Endpoint, passwor
 			return append(result, Check{Name: "源库与目标库对象隔离", Detail: "源表和目标表重合: " + strings.Join(conflicts, "、")})
 		}
 	}
+	if task.Engine == "oracle" && engine == "mssql" {
+		result = append(result, sqlServerUnicodeTargetChecks(ctx, db, task.Objects, sourceChecks)...)
+	}
 	if externalAutoTarget(task) || nativeTiDBTask(task) && targetTableMode(task) == TargetTableModeManaged {
+		if oracleSQLServerAutoTarget(task) {
+			missing, err := missingSQLServerTargets(ctx, db, task.Objects)
+			if err != nil {
+				return append(result, Check{Name: "SQL Server 目标表", Detail: redactDBError(err, password).Error()})
+			}
+			if len(missing) > 0 {
+				result = append(result, oracleSQLServerNumericCheck(ctx, task, source, missing))
+			}
+		}
 		return result
 	}
-	return append(result, nonTiDBTargetTablesCheck(ctx, db, task, password))
+	return append(result, mappedTargetTablesCheck(ctx, db, task, password))
 }
 
 type targetQuerier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func missingSQLServerTargets(ctx context.Context, db targetQuerier, objects []Object) ([]Object, error) {
+	const query = `SELECT COUNT(*) FROM sys.tables t JOIN sys.schemas s ON t.schema_id=s.schema_id
+WHERE LOWER(s.name)=LOWER(@p1) AND LOWER(t.name)=LOWER(@p2)`
+	var missing []Object
+	for _, object := range objects {
+		var count int
+		if err := db.QueryRowContext(ctx, query, object.TargetSchema, object.TargetTable).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			missing = append(missing, object)
+		}
+	}
+	return missing, nil
 }
 
 // Oracle 11g has no multitenant container attribute. Confirm the server
@@ -263,18 +288,35 @@ func oracleMappedTarget(ctx context.Context, db targetQuerier, schema, table str
 	return "", "", fmt.Errorf("目标 %s.%s 匹配多个仅大小写不同的表，请使用实际名称", schema, table)
 }
 
-func nonTiDBTargetTablesCheck(ctx context.Context, db targetQuerier, task Task, password string) Check {
+func mappedTargetTablesCheck(ctx context.Context, db targetQuerier, task Task, password string) Check {
+	check := Check{Name: engineLabel(targetEngine(task)) + " 目标表"}
+	missing, err := missingMappedTargetTables(ctx, db, task)
+	if err != nil {
+		check.Detail = redactDBError(err, password).Error()
+		return check
+	}
+	if len(missing) > 0 {
+		check.Detail = missingMappedTargetTablesDetail(missing)
+		return check
+	}
+	check.OK, check.Detail = true, fmt.Sprintf("%d 个映射目标表均已存在", len(task.Objects))
+	return check
+}
+
+func missingMappedTargetTablesDetail(missing []string) string {
+	return "目标库缺少可见的预建普通表: " + strings.Join(missing, "、")
+}
+
+func missingMappedTargetTables(ctx context.Context, db targetQuerier, task Task) ([]string, error) {
 	engine := targetEngine(task)
-	check := Check{Name: engineLabel(engine) + " 目标表"}
 	var query string
 	switch engine {
-	case "mysql":
+	case "mysql", "tidb":
 		query = "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND TABLE_TYPE='BASE TABLE'"
 	case "postgres":
 		query = "SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind IN ('r','p')"
 	case "mssql":
 		query = "SELECT COUNT(*) FROM sys.tables t JOIN sys.schemas s ON t.schema_id=s.schema_id WHERE s.name=@p1 AND t.name=@p2 AND t.is_ms_shipped=0"
-
 	}
 	var missing []string
 	for _, object := range task.Objects {
@@ -286,26 +328,19 @@ func nonTiDBTargetTablesCheck(ctx context.Context, db targetQuerier, task Task, 
 				continue
 			}
 			if err != nil {
-				check.Detail = redactDBError(err, password).Error()
-				return check
+				return nil, err
 			}
 			continue
 		}
 		var count int
 		if err := db.QueryRowContext(ctx, query, schema, table).Scan(&count); err != nil {
-			check.Detail = redactDBError(err, password).Error()
-			return check
+			return nil, err
 		}
 		if count == 0 {
 			missing = append(missing, schema+"."+table)
 		}
 	}
-	if len(missing) > 0 {
-		check.Detail = "目标库缺少可见的预建普通表: " + strings.Join(missing, "、")
-		return check
-	}
-	check.OK, check.Detail = true, fmt.Sprintf("%d 个映射目标表均已存在", len(task.Objects))
-	return check
+	return missing, nil
 }
 
 func sourceTargetOverlaps(task Task) []string {

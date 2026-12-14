@@ -31,6 +31,7 @@ export interface StageProgress {
   prepared: number;
   copied: number;
   snapshot_written: number | null;
+  snapshot_history_missing?: boolean;
   change_written: number | null;
   write_counters_partial?: boolean;
   write_count_since?: string;

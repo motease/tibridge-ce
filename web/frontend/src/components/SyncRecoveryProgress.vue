@@ -53,6 +53,7 @@ function localTime(value?: string) { return value ? new Date(value).toLocaleStri
       </template>
       <template v-else>
         <span v-if="snapshotReadRows !== undefined && !status?.snapshot">快照读取 {{ rows(snapshotReadRows) }}</span>
+        <span v-else-if="stages?.snapshot_history_missing">历史全量写入行数未记录</span>
         <span v-else>累计写入 {{ rows(stages?.snapshot_written) }}</span>
         <span v-if="status?.snapshot && (!stages || stages.copied < stages.objects)">{{ status.detail }}<template v-if="status.progress !== undefined"> · {{ status.progress.toFixed(1) }}%</template></span>
       </template>

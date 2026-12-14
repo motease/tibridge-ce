@@ -87,9 +87,9 @@ func (c *Controller) taskTelemetry(ctx context.Context, id string, readCheckpoin
 			process.Resources = readProcessResources(c.store.path(id, kind+"-resources.json"), pid, now, task.LastStartedAt)
 		}
 		out.Processes[kind] = process
-		c.writeCountersMu.Lock()
+		c.store.writeCountersMu.Lock()
 		ledger := c.readWriteCounterLedger(task, kind)
-		c.writeCountersMu.Unlock()
+		c.store.writeCountersMu.Unlock()
 		out.PipelineHealth[kind] = ledger.Health.at(now)
 		path := c.store.path(id, kind+".log")
 		text := c.diagnosticLog(ctx, task, kind)

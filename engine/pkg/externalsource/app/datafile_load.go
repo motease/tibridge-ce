@@ -180,7 +180,7 @@ func RunDatafileLoad(ctx context.Context, o *Options) (err error) {
 		return err
 	}
 	if o.CreateTargetTables {
-		if err := createDatafileLoadTargets(ctx, o, db, mapping, router, tables); err != nil {
+		if err := createDatafileLoadTargets(ctx, o, db, mapping, router, tables, exp.dict.Charset, exp.dict.NCharset); err != nil {
 			return err
 		}
 	}
@@ -354,7 +354,7 @@ func (o *Options) completeDatafileLoad() error {
 // dictionary of the export, as --create-target-tables of sync creates them
 // from the database.
 func createDatafileLoadTargets(ctx context.Context, o *Options, db *sql.DB, mapping *externalsource.MappingConfig,
-	router *externalsource.Router, tables []*datafileLoadTable,
+	router *externalsource.Router, tables []*datafileLoadTable, charset, nationalCharset string,
 ) error {
 	bySource := make(map[string]*datafileLoadTable, len(tables))
 	for _, t := range tables {
@@ -377,13 +377,14 @@ func createDatafileLoadTargets(ctx context.Context, o *Options, db *sql.DB, mapp
 		}
 		t := bySource[owner+"."+name]
 		cols, key := t.dict.Schema()
+		sourceColumns := oracleColumns(cols, charset, nationalCharset)
 		if ts := o.target(); !ts.mysql() {
-			if err := createIRTargetTable(ctx, ts, db, rule, r, "Oracle", oracleColumns(cols), key); err != nil {
+			if err := createIRTargetTable(ctx, ts, db, rule, r, "Oracle", sourceColumns, key); err != nil {
 				return err
 			}
 			continue
 		}
-		ddl, err := createTableSQLWithIndexes(rule, r, "Oracle", oracleColumns(cols), key, oracleschema.SecondaryUniqueIndexes(t.dict.UniqueKeys(key)), initialddl.Attributes{})
+		ddl, err := createTableSQLWithIndexes(rule, r, "Oracle", sourceColumns, key, oracleschema.SecondaryUniqueIndexes(t.dict.UniqueKeys(key)), initialddl.Attributes{})
 		if err != nil {
 			return err
 		}

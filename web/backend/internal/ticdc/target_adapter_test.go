@@ -16,6 +16,95 @@ import (
 	"github.com/lib/pq"
 )
 
+func TestOracleSQLServerNumericPreflight(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := t.Context()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	objects := []Object{
+		{Source: "APP.LEGACY", TargetSchema: "app", TargetTable: "legacy"},
+		{Source: "APP.COPY", TargetSchema: "app", TargetTable: "copy",
+			ColumnTypes:   map[string]string{"val": "DECIMAL(38,0)", "as_text": "VARCHAR(100)", "bad_override": "DECIMAL(39,0)"},
+			IgnoreColumns: []string{"ignored"}},
+	}
+	mock.ExpectQuery("SELECT COUNT").WithArgs("app", "legacy").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT COUNT").WithArgs("app", "copy").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	missing, err := missingSQLServerTargets(ctx, conn, objects)
+	if err != nil || len(missing) != 1 || missing[0].Source != "APP.COPY" {
+		t.Fatalf("unexpected missing tables: %+v, %v", missing, err)
+	}
+	mock.ExpectQuery("FROM ALL_TAB_COLS").WithArgs("APP", "COPY").
+		WillReturnRows(sqlmock.NewRows([]string{"name", "type", "precision", "scale"}).
+			AddRow("FREE_NUMBER", "NUMBER", nil, nil).
+			AddRow("WIDE_INTEGER", "NUMBER", 38, -1).
+			AddRow("WIDE_FRACTION", "NUMBER", 4, 39).
+			AddRow("ORACLE_FLOAT", "FLOAT", 126, nil).
+			AddRow("AMOUNT", "NUMBER", 38, 19).
+			AddRow("SIGNED_SCALE", "NUMBER", 36, -2).
+			AddRow("SMALL_FLOAT", "FLOAT", 49, nil).
+			AddRow("VAL", "NUMBER", nil, nil).
+			AddRow("AS_TEXT", "NUMBER", nil, nil).
+			AddRow("IGNORED", "NUMBER", nil, nil))
+	failures, err := oracleSQLServerNumericFailures(ctx, conn, "", missing)
+	if err != nil || len(failures) != 1 || failures[0].Object != "APP.COPY" {
+		t.Fatalf("unexpected preflight failures: %+v, %v", failures, err)
+	}
+	for _, want := range []string{"FREE_NUMBER", "WIDE_INTEGER", "DECIMAL(39,0)", "WIDE_FRACTION", "DECIMAL(39,39)", "ORACLE_FLOAT", "bad_override", "显式选择"} {
+		if !strings.Contains(failures[0].Reason, want) {
+			t.Errorf("missing %q in %s", want, failures[0].Reason)
+		}
+	}
+	for _, accepted := range []string{"AMOUNT", "SIGNED_SCALE", "SMALL_FLOAT", "VAL", "AS_TEXT", "IGNORED"} {
+		if strings.Contains(failures[0].Reason, accepted) {
+			t.Errorf("unexpected failure for %q in %s", accepted, failures[0].Reason)
+		}
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOracleSQLServerUnicodePreflight(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objects := []Object{{Source: "APP.TEXT", TargetSchema: "replica", TargetTable: "text",
+		Columns: map[string]string{"NVAR": "national_variable"}, IgnoreColumns: []string{"IGNORED"},
+		IgnoreTargetColumns: []string{"omitted"}}}
+	meta := []Check{{oracleOutputColumns: &oracleOutputMetadata{source: "APP.TEXT", columns: []oracleColumn{
+		{"NVAR", "NVARCHAR2"}, {"LONG_TEXT", "NCLOB"}, {"BODY", "CLOB"}, {"IGNORED", "VARCHAR2"},
+		{"OMITTED", "VARCHAR2"}, {"ID", "NUMBER"},
+	}}}}
+	mock.ExpectQuery("FROM sys.columns").WithArgs("replica", "text").
+		WillReturnRows(sqlmock.NewRows([]string{"column", "collation", "version"}).
+			AddRow("national_variable", "Chinese_PRC_CI_AS", 0).
+			AddRow("long_text", "Latin1_General_100_CI_AS_SC", 2).
+			AddRow("body", "Japanese_XJIS_140_CI_AS", 3).
+			AddRow("ignored", "Chinese_PRC_CI_AS", 0).
+			AddRow("omitted", "Chinese_PRC_CI_AS", 0).
+			AddRow("id", "Chinese_PRC_CI_AS", 0))
+	got := sqlServerUnicodeTargetChecks(t.Context(), db, objects, meta)
+	if len(got) != 1 || !got[0].OK || got[0].Level != CheckWarning ||
+		!strings.HasSuffix(got[0].Detail, "\nreplica.text.national_variable (Chinese_PRC_CI_AS)") ||
+		strings.Count(got[0].Detail, "\n") != 1 {
+		t.Fatalf("unexpected preflight checks: %+v", got)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTargetSinkURLDialects(t *testing.T) {
 	endpoint := Endpoint{
 		Address: "db.example.test:2345", User: "capture", Password: "unused-secret",

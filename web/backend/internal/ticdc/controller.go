@@ -37,7 +37,6 @@ type Controller struct {
 	metricsMu          sync.RWMutex
 	metricsConfigMu    sync.Mutex
 	statisticsMu       sync.Mutex
-	writeCountersMu    sync.Mutex
 	statisticsSlots    chan struct{}
 	statisticsFailures map[string]int
 	statisticsRetryAt  map[string]time.Time
@@ -229,7 +228,8 @@ func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Tas
 
 		ID: config.ID, Name: strings.TrimSpace(config.Name), Engine: source.Engine,
 		SourceDataSourceID: source.SourceDataSourceID, TargetDataSourceID: source.TargetDataSourceID,
-		Source: source.Source, Target: source.Target, TestOnly: true,
+		MySQLFailoverServerUUIDs: source.MySQLFailoverServerUUIDs,
+		Source:                   source.Source, Target: source.Target, TestOnly: true,
 		CompareIntervalMinutes: 0, ExactNumbers: source.ExactNumbers,
 		ErrorStuckMinutes: source.ErrorStuckMinutes, SnapshotSpeed: source.SnapshotSpeed, SnapshotConcurrency: source.SnapshotConcurrency, SnapshotSliceRows: source.SnapshotSliceRows, SchemaRecovery: source.SchemaRecovery,
 		SchemaRecoveryTarget: source.SchemaRecoveryTarget, SchemaRecoveryFallback: source.SchemaRecoveryFallback, SelfHealIntervalMin: source.SelfHealIntervalMin, SelfHealMode: source.SelfHealMode,
@@ -575,7 +575,7 @@ func (c *Controller) Progress(ctx context.Context, id string) (map[string]interf
 	if nativeTiDBTask(t) {
 		native, _ = readNativeState(c.store.path(id, "tidb-native.json"))
 	}
-	stages := taskStageProgress(t, c.taskLogStatistics(t), phases, native)
+	stages := taskStageProgress(t, c.taskLogStatistics(t), phases, native, ck...)
 	secrets := taskSecrets(c.store, id)
 	for source, result := range stages.Results {
 		result.Reason = RedactPublicText(result.Reason, secrets...)

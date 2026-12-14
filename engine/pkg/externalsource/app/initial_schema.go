@@ -18,6 +18,7 @@ import (
 	"github.com/pingcap/ticdc/pkg/externalsource/initialddl"
 	"github.com/pingcap/ticdc/pkg/ir"
 	"github.com/pingcap/ticdc/pkg/sink/sqltarget"
+	"github.com/pingcap/ticdc/pkg/sink/sqltarget/sqlserver"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"go.uber.org/zap"
@@ -63,8 +64,8 @@ type initialShape struct {
 }
 
 type mysqlColumnOptions struct {
-	comment, defaultValue                      string
-	hasDefault, expression, identity, onUpdate bool
+	comment, defaultValue                               string
+	hasDefault, expression, decimal, identity, onUpdate bool
 }
 
 func compareMySQLOptions(want, got initialShape, mssqlToTiDB bool) error {
@@ -138,7 +139,8 @@ func (w mysqlColumnOptions) sameDefault(g mysqlColumnOptions) bool {
 		return true
 	}
 	if !w.expression {
-		return false
+		return w.decimal && g.decimal &&
+			initialddl.ParseScalar(w.defaultValue).SameNumber(initialddl.ParseScalar(g.defaultValue))
 	}
 	// MySQL may keep an explicit zero swap flag or reformat a fixed UUID.
 	want := initialddl.SourceFunction("MySQL", w.defaultValue)
@@ -219,7 +221,15 @@ func mysqlInitialShape(ddl string, mode mysql.SQLMode, ignoreIndexDirection bool
 		if c.Hidden {
 			continue
 		}
-		s.options[name] = mysqlColumnOptions{comment: c.Comment, defaultValue: fmt.Sprint(c.GetDefaultValue()), hasDefault: c.GetDefaultValue() != nil || c.DefaultIsExpr, expression: c.DefaultIsExpr, identity: mysql.HasAutoIncrementFlag(c.GetFlag()), onUpdate: mysql.HasOnUpdateNowFlag(c.GetFlag())}
+		s.options[name] = mysqlColumnOptions{
+			comment:      c.Comment,
+			defaultValue: fmt.Sprint(c.GetDefaultValue()),
+			hasDefault:   c.GetDefaultValue() != nil || c.DefaultIsExpr,
+			expression:   c.DefaultIsExpr,
+			decimal:      c.GetType() == mysql.TypeNewDecimal,
+			identity:     mysql.HasAutoIncrementFlag(c.GetFlag()),
+			onUpdate:     mysql.HasOnUpdateNowFlag(c.GetFlag()),
+		}
 		s.columns = append(s.columns, sqltarget.TargetColumn{Name: name, Type: ir.FromTiDB(&c.FieldType), TypeName: c.FieldType.String(), Collation: c.GetCollate(),
 			Nullable: !mysql.HasNotNullFlag(c.GetFlag()), Generated: c.GeneratedExprString != "", Identity: mysql.HasAutoIncrementFlag(c.GetFlag()), HasDefault: c.GetDefaultValue() != nil || c.DefaultIsExpr})
 	}
@@ -507,12 +517,17 @@ func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *exter
 	return nil
 }
 
-func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule *externalsource.ResolvedRule, sourceDB string, table ir.Table, indexes []initialddl.Index, attrs initialddl.Attributes, allowCreate bool, partials ...pgPartialPlan) error {
+func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule *externalsource.ResolvedRule, sourceDB string, table ir.Table, indexes []initialddl.Index, attrs initialddl.Attributes, allowCreate bool, textWidths map[string]int, partials ...pgPartialPlan) error {
 	d := ts.(sqlTarget).dialect
 	name := rule.TargetSchema + "." + rule.TargetTable
 	actual, err := d.LoadTable(ctx, db, rule.TargetSchema, rule.TargetTable)
 	if err != nil {
 		return err
+	}
+	if actual == nil && allowCreate {
+		if err := checkOracleSQLServerNumericDDL(ts.(sqlTarget), sourceDB, rule.Source, table); err != nil {
+			return err
+		}
 	}
 	if attrs.Source == "" {
 		attrs.Source = rule.Source
@@ -524,6 +539,16 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		}
 	}
 	clauses := make(map[string]string)
+	var unicodeCollation string
+	if actual == nil && allowCreate && sourceDB == "Oracle" && d.Name() == "SQL Server" &&
+		slices.ContainsFunc(table.Columns, func(c ir.Column) bool {
+			return strings.HasPrefix(d.ColumnType(c.Type), "nvarchar(")
+		}) {
+		unicodeCollation, err = sqlserver.InitialUnicodeCollation(ctx, db)
+		if err != nil {
+			return fmt.Errorf("target %s: %w", name, err)
+		}
+	}
 	generators := 0
 	for i, column := range table.Columns {
 		a := targetAttrs.Columns[column.Name]
@@ -559,6 +584,9 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		clause, err := initialddl.PortableColumnClause(d.Name(), typ, a)
 		if err != nil {
 			return fmt.Errorf("target %s column %s: %w", name, column.Name, err)
+		}
+		if unicodeCollation != "" && strings.HasPrefix(typ, "nvarchar(") {
+			clause = " COLLATE " + unicodeCollation + clause
 		}
 		if clause != "" {
 			clauses[column.Name] = clause
@@ -622,7 +650,11 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		if !allowCreate {
 			return fmt.Errorf("missing precreated target %s", name)
 		}
-		if err := ts.createIRTable(ctx, db, rule, table, clauses); err != nil {
+		createTable, err := widenOracleSQLServerText(ctx, db, table, textWidths, d, extra)
+		if err != nil {
+			return err
+		}
+		if err := ts.createIRTable(ctx, db, rule, createTable, clauses); err != nil {
 			return err
 		}
 		actual, err = d.LoadTable(ctx, db, rule.TargetSchema, rule.TargetTable)
@@ -631,6 +663,10 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		}
 		if actual == nil {
 			return fmt.Errorf("target %s is missing after CREATE", name)
+		}
+		// Verify newly created columns against the width actually requested.
+		for i := range want.columns {
+			want.columns[i].Type = createTable.Columns[i].Type
 		}
 	}
 	var got initialShape
@@ -719,5 +755,6 @@ func preparePortableColumns(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		return err
 	}
 	attrs.Source = r.Source
-	return prepareInitialPortable(ctx, ts, db, rule, database, table, indexes, attrs, allowCreate, partials...)
+	widths := oracleSQLServerTextWidths(ts.(sqlTarget), database, rule, r, cols)
+	return prepareInitialPortable(ctx, ts, db, rule, database, table, indexes, attrs, allowCreate, widths, partials...)
 }

@@ -272,7 +272,7 @@ func mysqlSnapshotRecovery(o *Options, target *sql.DB, router *externalsource.Ro
 					return mysqlRepairRefused("requires ordinary identity columns: " + source.String())
 				}
 				actual, ok := byName[strings.ToLower(col.Name)]
-				if !ok || actual.Generated != "" || !strings.EqualFold(actual.ColumnType, col.ColumnType) || (actual.Charset != col.Charset && actual.Charset != "utf8mb4") {
+				if !ok || actual.Generated != "" || !strings.EqualFold(actual.StorageType(), col.StorageType()) || (actual.Charset != col.Charset && actual.Charset != "utf8mb4") {
 					return mysqlRepairRefused("source and target types differ: " + name + "." + col.Name)
 				}
 				switch strings.ToLower(col.DataType) {

@@ -43,6 +43,7 @@ import (
 const (
 	snapshotPrefix           = "snapshot/"
 	consistentSnapshotPrefix = "snapshot-consistent/"
+	gtidStreamPrefix         = "gtid/"
 )
 
 // maxPositionFile is the length of the position_file column of the
@@ -52,6 +53,7 @@ const maxPositionFile = 255
 // position is a decoded checkpoint position.
 type position struct {
 	consistent bool
+	gtid       bool
 	server     string
 	seal       string
 	file       string
@@ -103,6 +105,9 @@ func (p position) encode() externalsource.Position {
 		server += "~s1:" + p.seal
 	}
 	file := server + "/" + p.file
+	if p.gtid {
+		file = gtidStreamPrefix + file
+	}
 	if s := p.snapshot; s != nil {
 		kind := snapshotPrefix
 		if p.consistent {
@@ -127,7 +132,8 @@ func decodePosition(p externalsource.Position) (position, error) {
 	if p.Offset > math.MaxUint32 {
 		return position{}, invalidPosition(p)
 	}
-	rest, inSnapshot := strings.CutPrefix(p.File, snapshotPrefix)
+	file, gtid := strings.CutPrefix(p.File, gtidStreamPrefix)
+	rest, inSnapshot := strings.CutPrefix(file, snapshotPrefix)
 	consistent := strings.HasPrefix(p.File, consistentSnapshotPrefix)
 	if consistent {
 		rest, inSnapshot = strings.TrimPrefix(p.File, consistentSnapshotPrefix), true
@@ -151,7 +157,10 @@ func decodePosition(p externalsource.Position) (position, error) {
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 			return position{}, invalidPosition(p)
 		}
-		return position{server: server, seal: seal, file: parts[1], pos: uint32(p.Offset)}, nil
+		return position{server: server, seal: seal, file: parts[1], pos: uint32(p.Offset), gtid: gtid}, nil
+	}
+	if gtid {
+		return position{}, invalidPosition(p)
 	}
 	if len(parts) != 5 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
 		return position{}, invalidPosition(p)

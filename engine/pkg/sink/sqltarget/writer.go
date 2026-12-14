@@ -38,9 +38,11 @@ const (
 )
 
 type statement struct {
-	sql   string
-	args  []any
-	apply func(context.Context, *sql.Tx) error
+	sql      string
+	args     []any
+	apply    func(context.Context, *sql.Tx) error
+	target   *TargetTable
+	snapshot bool
 }
 
 // Writer writes batches of row changes, each batch in one target
@@ -167,6 +169,8 @@ func (w *Writer) prepare(events []*commonEvent.DMLEvent, replace bool) ([]statem
 			}
 		}
 		var dels, ups [][]any
+		firstStatement := len(stmts)
+		snapshot := event.ExternalSnapshot
 		for {
 			row, ok := event.GetNextRow()
 			if !ok {
@@ -178,12 +182,12 @@ func (w *Writer) prepare(events []*commonEvent.DMLEvent, replace bool) ([]statem
 					event.Rewind()
 					return nil, 0, 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("content key move requires an old and new row")
 				}
-				old, err := plan.bindRow(w.dialect, &row.PreRow, plan.key, nil)
+				old, err := plan.bindRow(w.dialect, &row.PreRow, plan.key, snapshot)
 				if err != nil {
 					event.Rewind()
 					return nil, 0, 0, err
 				}
-				next, err := plan.bindRow(w.dialect, &row.Row, writeCols, nil)
+				next, err := plan.bindRow(w.dialect, &row.Row, writeCols, snapshot)
 				if err != nil {
 					event.Rewind()
 					return nil, 0, 0, err
@@ -193,14 +197,14 @@ func (w *Writer) prepare(events []*commonEvent.DMLEvent, replace bool) ([]statem
 			}
 			switch row.RowType {
 			case common.RowTypeDelete:
-				args, err := plan.bindRow(w.dialect, &row.PreRow, plan.key, nil)
+				args, err := plan.bindRow(w.dialect, &row.PreRow, plan.key, snapshot)
 				if err != nil {
 					event.Rewind()
 					return nil, 0, 0, err
 				}
 				dels = append(dels, args)
 			case common.RowTypeInsert:
-				args, err := plan.bindRow(w.dialect, &row.Row, writeCols, nil)
+				args, err := plan.bindRow(w.dialect, &row.Row, writeCols, snapshot)
 				if err != nil {
 					event.Rewind()
 					return nil, 0, 0, err
@@ -208,14 +212,14 @@ func (w *Writer) prepare(events []*commonEvent.DMLEvent, replace bool) ([]statem
 				ups = append(ups, args)
 			case common.RowTypeUpdate:
 				if event.ExternalWrite == nil && plan.uniqueChanged(&row.PreRow, &row.Row, columns) {
-					args, err := plan.bindRow(w.dialect, &row.PreRow, plan.key, nil)
+					args, err := plan.bindRow(w.dialect, &row.PreRow, plan.key, snapshot)
 					if err != nil {
 						event.Rewind()
 						return nil, 0, 0, err
 					}
 					dels = append(dels, args)
 				}
-				args, err := plan.bindRow(w.dialect, &row.Row, writeCols, nil)
+				args, err := plan.bindRow(w.dialect, &row.Row, writeCols, snapshot)
 				if err != nil {
 					event.Rewind()
 					return nil, 0, 0, err
@@ -262,6 +266,11 @@ func (w *Writer) prepare(events []*commonEvent.DMLEvent, replace bool) ([]statem
 		stmts = w.appendBatches(stmts, ups, len(dstCols), func(n int) string {
 			return w.dialect.UpsertSQL(plan.target, dstCols, plan.dstKey, n)
 		})
+		for i := firstStatement; i < len(stmts); i++ {
+			if stmts[i].apply == nil {
+				stmts[i].target, stmts[i].snapshot = plan.target, snapshot
+			}
+		}
 		if opts := event.ExternalWrite; opts != nil && opts.ApplyRowKeyState != nil {
 			stmts = append(stmts, statement{apply: opts.ApplyRowKeyState})
 		}
@@ -346,10 +355,30 @@ func (w *Writer) execTxn(stmts []statement) error {
 				log.Warn("SQL target rollback failed",
 					zap.Stringer("changefeed", w.changefeedID), zap.Error(rbErr))
 			}
-			return withCause(err)
+			return w.targetWriteError(err, s)
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return w.targetWriteError(err, statement{})
+	}
+	return nil
+}
+
+func (w *Writer) targetWriteError(err error, s statement) error {
+	err = withCause(err)
+	if classifier, ok := w.dialect.(interface {
+		ClassifyWriteError(error, *TargetTable) (string, error)
+	}); ok {
+		column, safeRejection := classifier.ClassifyWriteError(err, s.target)
+		if safeRejection != nil {
+			err = errors.WrapError(errors.ErrSQLTargetInvalidConfig, safeRejection, "SQL Server rejected target DML")
+		}
+		if s.target != nil {
+			return &TargetWriteError{Schema: s.target.Schema, Table: s.target.Name,
+				Column: column, Snapshot: s.snapshot, err: err}
+		}
+	}
+	return err
 }
 
 // withCause adds to err the message of the error it wraps when its own

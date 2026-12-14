@@ -5,9 +5,12 @@ package sqlserver
 
 import (
 	"database/sql"
+	"strings"
 	"testing"
 
 	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/pingcap/ticdc/pkg/errors"
+	"github.com/pingcap/ticdc/pkg/externalsource"
 	"github.com/pingcap/ticdc/pkg/ir"
 	"github.com/pingcap/ticdc/pkg/sink/sqltarget"
 	"github.com/stretchr/testify/require"
@@ -40,6 +43,23 @@ func TestSQLServerBindChecksTargetStorage(t *testing.T) {
 	require.Equal(t, mssql.NVarCharMax("😀"), value)
 	_, err = dialect.Bind(text, ir.TextValue("😀A"), unicode)
 	require.ErrorContains(t, err, "3 UTF-16 code units")
+
+	unicode.Collation, unicode.CollationVersion = "Chinese_PRC_CI_AS", 0
+	_, err = dialect.Bind(text, ir.TextValue("😀"), unicode)
+	require.ErrorContains(t, err, "Chinese_PRC_CI_AS")
+	err = errors.WrapError(errors.ErrSQLTargetConvertValue, err, "table app.text column value")
+	require.Equal(t, externalsource.Fatal, externalsource.Classify(err))
+
+	wide := &sqltarget.TargetColumn{
+		Type: ir.Type{Kind: ir.KindString, Length: 80}, TypeName: "nvarchar(80)",
+		Collation: "Latin1_General_100_CI_AS_SC", CollationVersion: 2,
+	}
+	supplementary := strings.Repeat("😀", 40)
+	value, err = dialect.Bind(text, ir.TextValue(supplementary), wide)
+	require.NoError(t, err)
+	require.Equal(t, mssql.NVarCharMax(supplementary), value)
+	_, err = dialect.Bind(text, ir.TextValue(supplementary+"a"), wide)
+	require.ErrorContains(t, err, "81 UTF-16 code units")
 
 	bytes := ir.Type{Kind: ir.KindBytes, Length: 2}
 	variable := &sqltarget.TargetColumn{Type: bytes, TypeName: "varbinary(2)"}

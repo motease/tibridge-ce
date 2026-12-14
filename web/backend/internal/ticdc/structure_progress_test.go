@@ -28,6 +28,30 @@ func TestPrecisionLossStopsAutomaticRestart(t *testing.T) {
 	}
 }
 
+func TestSQLServerCollationStopsAutomaticRestart(t *testing.T) {
+	const reason = "the initial snapshot is incomplete: [CDC:ErrSQLTargetConvertValue] table replica.text column national_variable: [CDC:ErrSQLTargetInvalidConfig] SQL Server target collation does not support supplementary characters for nvarchar(40)"
+	line := fmt.Sprintf("[ERROR] [\"applier exited with error\"] [error=%q]", reason)
+	if got := taskCorrectionFromLog(line); got != reason {
+		t.Fatalf("got correction %q, want %q", got, reason)
+	}
+	r := &runner{}
+	if r.restartDue(Task{State: "failed", AutoResume: true, KeepAlive: true, LastExitReason: reason}) {
+		t.Fatal("incompatible target collation must wait for manual correction")
+	}
+}
+
+func TestMySQLDDLStopsAutomaticRestart(t *testing.T) {
+	const reason = "[manual_recovery_required] [CDC:ErrExternalSourceSchemaDrift] DDL changed a fixed MySQL captured table app.orders at binlog.000003:1234"
+	line := fmt.Sprintf("[ERROR] [\"applier exited with error\"] [error=%q]", reason)
+	if got := taskCorrectionFromLog(line); got != reason {
+		t.Fatalf("got correction %q, want %q", got, reason)
+	}
+	r := &runner{}
+	if r.restartDue(Task{State: "failed", AutoResume: true, KeepAlive: true, LastExitReason: reason}) {
+		t.Fatal("source DDL must wait for manual correction")
+	}
+}
+
 func TestStructureFailuresStopRunner(t *testing.T) {
 	if os.Getenv("TIBRIDGE_TEST_STRUCTURE_CHILD") == "1" {
 		fmt.Fprintln(os.Stderr, twoStructureErrors)
@@ -66,6 +90,37 @@ func TestStructureFailuresStopRunner(t *testing.T) {
 	}
 	if got := taskCorrectionFromLog(escaped + "\n" + workerLaunchMarker + "\nconnection reset"); got != "" {
 		t.Fatalf("previous attempt leaked: %q", got)
+	}
+}
+
+func TestMySQLStageProgressUsesDurableBaseline(t *testing.T) {
+	task := newTestTask("mysql_stage")
+	task.State, task.LastStartedAt = "running", "2026-12-12T01:00:00Z"
+	point := Checkpoint{Kind: "table", PositionFile: "gtid/3409e6e8-c175-11ef-9520-00155d002abe/binlog.000051", PositionOffset: 718325442, CommitSeq: 17}
+	stats := taskLogStats{snapshotWritten: map[string]int64{"table": 0}}
+	progress := taskStageProgress(task, stats, nil, nativeState{}, point)
+	if progress.Copied != len(task.Objects) || progress.Prepared != len(task.Objects) || progress.Results["db.t"].State != "copied" || !progress.SnapshotHistoryMissing {
+		t.Fatalf("incremental baseline: %+v", progress)
+	}
+	baseline := point
+	baseline.PositionFile = "snapshot-consistent/3409e6e8-c175-11ef-9520-00155d002abe/binlog.000051/aabb/0/"
+	for _, cp := range []Checkpoint{{}, baseline} {
+		if p := taskStageProgress(task, stats, nil, nativeState{}, cp); p.Copied != 0 || p.SnapshotHistoryMissing {
+			t.Fatalf("incomplete baseline: %+v", p)
+		}
+	}
+	active := map[string]SyncProgress{"table": {Phase: "snapshot", Table: "db.t", RecordedAt: "2026-12-12T01:00:01Z"}}
+	if p := taskStageProgress(task, stats, active, nativeState{}, point); p.Copied != 0 || p.Results["db.t"].State != "copying" {
+		t.Fatalf("active snapshot should not use the older checkpoint: %+v", p)
+	}
+	stats.fullRows = map[string]int64{"DB.T": 0, "DB.OTHER": 0}
+	if p := taskStageProgress(task, stats, nil, nativeState{}, point); p.SnapshotWritten == nil || *p.SnapshotWritten != 0 || p.SnapshotHistoryMissing {
+		t.Fatalf("recorded empty snapshot: %+v", p)
+	}
+	stats.fullRows = nil
+	task.ResyncPending = true
+	if p := taskStageProgress(task, stats, nil, nativeState{}, point); p.Copied != 0 {
+		t.Fatalf("resync cannot use a retired baseline: %+v", p)
 	}
 }
 

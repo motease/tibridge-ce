@@ -747,8 +747,8 @@ func mappedObjectWrites(task Task, kind string, state writeCounterLedger) object
 var statisticsLogTimestamp = regexp.MustCompile(`^\[([^\]]+)\]`)
 
 func (c *Controller) taskLogStatistics(task Task) taskLogStats {
-	c.writeCountersMu.Lock()
-	defer c.writeCountersMu.Unlock()
+	c.store.writeCountersMu.Lock()
+	defer c.store.writeCountersMu.Unlock()
 	result := taskLogStats{objectDDL: map[string]objectDDLEvidence{}, structure: map[string]*StructureRun{}, prepared: map[string]bool{}, fullRows: map[string]int64{}, incrementalRows: map[string]int64{}, snapshotWritten: map[string]int64{}, partialWrites: map[string]bool{}, objectWrites: map[string]objectWriteReport{}, targetCreatedAt: map[string]time.Time{}, countChanged: map[string]time.Time{}}
 	var pgNames *progressObjectNames
 	if task.Engine == "postgres" {

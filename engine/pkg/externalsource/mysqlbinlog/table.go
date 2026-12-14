@@ -17,6 +17,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -73,6 +74,14 @@ type Column struct {
 	Generated string
 	// PrimaryKey marks a primary key column.
 	PrimaryKey bool
+}
+
+var integerDisplayWidth = regexp.MustCompile(`^(tinyint|smallint|mediumint|int|bigint)\([0-9]+\)( unsigned)?$`)
+
+// StorageType removes the optional display width of an ordinary integer.
+// Width remains significant for ZEROFILL and other types keep all modifiers.
+func (c Column) StorageType() string {
+	return integerDisplayWidth.ReplaceAllString(c.ColumnType, "$1$2")
 }
 
 // binary reports whether the column holds binary strings.

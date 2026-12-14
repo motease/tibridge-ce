@@ -394,6 +394,36 @@ func TestInitialDDLIndexAliases(t *testing.T) {
 	}
 }
 
+func TestInitialDDLMySQLDecimalDefaultReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name, typ, want, got string
+		match                bool
+	}{
+		{"amount", "DECIMAL(12,2)", " DEFAULT 0", " DEFAULT '0.00'", true},
+		{"quantity", "DECIMAL(10,2)", " DEFAULT 1", " DEFAULT '1.00'", true},
+		{"unit price", "DECIMAL(12,4)", " DEFAULT 0", " DEFAULT '0.0000'", true},
+		{"negative", "DECIMAL(12,4)", " DEFAULT -1.23", " DEFAULT '-1.2300'", true},
+		{"wide exact", "DECIMAL(40,4)", " DEFAULT 9007199254740993.12", " DEFAULT '9007199254740993.1200'", true},
+		{"wide different", "DECIMAL(40,4)", " DEFAULT 9007199254740993.12", " DEFAULT '9007199254740992.1200'", false},
+		{"rounded", "DECIMAL(12,2)", " DEFAULT 1.234", " DEFAULT '1.23'", false},
+		{"absent", "DECIMAL(12,2)", "", " DEFAULT '0.00'", false},
+		{"text", "VARCHAR(10)", " DEFAULT '1'", " DEFAULT '1.00'", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := mysqlInitialShape("CREATE TABLE t (n "+tc.typ+tc.want+")", 0, false)
+			require.NoError(t, err)
+			got, err := mysqlInitialShape("CREATE TABLE t (n "+tc.typ+tc.got+")", 0, false)
+			require.NoError(t, err)
+			err = compareMySQLOptions(want, got, false)
+			if tc.match {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "default differs")
+			}
+		})
+	}
+}
+
 func TestInitialDDLMySQLBinaryUUIDReadback(t *testing.T) {
 	expr := func(value string) mysqlColumnOptions {
 		return mysqlColumnOptions{hasDefault: true, expression: true, defaultValue: value}

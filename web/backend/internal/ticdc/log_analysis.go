@@ -26,16 +26,25 @@ type LogFinding struct {
 }
 
 type LogAnalysis struct {
-	State    string       `json:"state"`
-	Status   string       `json:"status"`
-	Findings []LogFinding `json:"findings"`
+	State                string                `json:"state"`
+	Status               string                `json:"status"`
+	Findings             []LogFinding          `json:"findings"`
+	SnapshotWriteFailure *SnapshotWriteFailure `json:"snapshot_write_failure,omitempty"`
+	TargetWriteFailure   *SnapshotWriteFailure `json:"target_write_failure,omitempty"`
+}
+
+type SnapshotWriteFailure struct {
+	Object string `json:"object"`
+	Column string `json:"column,omitempty"`
+	Phase  string `json:"phase,omitempty"`
+	Reason string `json:"reason"`
 }
 
 var ticdcLogMessage = regexp.MustCompile(`\["([^"]+)"\]`)
-var wholeViewLogField = regexp.MustCompile(`\[(view|reason|source|table)=("(?:\\.|[^"])*"|[^\]]*)\]`)
+var diagnosticLogField = regexp.MustCompile(`\[(view|reason|source|table|phase|target_schema|target_table|target_column)=("(?:\\.|[^"])*"|[^\]]*)\]`)
 
 func logField(line, name string) string {
-	for _, match := range wholeViewLogField.FindAllStringSubmatch(line, -1) {
+	for _, match := range diagnosticLogField.FindAllStringSubmatch(line, -1) {
 		if match[1] == name {
 			if value, err := strconv.Unquote(match[2]); err == nil {
 				return value
@@ -149,6 +158,15 @@ func latestTiCDCRun(log string) string {
 
 func analyzeTiCDCLogs(task Task, logs map[string]string) LogAnalysis {
 	out := LogAnalysis{State: task.State, Status: "healthy", Findings: []LogFinding{}}
+	if task.State == "failed" && !strings.HasPrefix(task.Error, "启动未完成") {
+		failure := latestWriteFailure(logs["table"])
+		if failure != nil && failure.Phase != "" {
+			out.TargetWriteFailure = failure
+		}
+		if failure != nil && failure.Phase != "incremental" {
+			out.SnapshotWriteFailure = failure
+		}
+	}
 	byKey := make(map[string]int)
 	for _, kind := range []string{"table", "view"} {
 		for _, line := range strings.Split(logs[kind], "\n") {
@@ -260,6 +278,42 @@ func analyzeTiCDCLogs(task Task, logs map[string]string) LogAnalysis {
 		out.Status = "pending"
 	}
 	return out
+}
+
+// Match a structured target error to this worker's terminal error. Older
+// workers only reported the table from the snapshot reader.
+func latestWriteFailure(log string) *SnapshotWriteFailure {
+	lines := strings.Split(latestTiCDCRun(log), "\n")
+	terminal := ""
+	var legacy *SnapshotWriteFailure
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		switch {
+		case strings.Contains(logMessageName(line), "applier exited with error"):
+			if terminal != "" {
+				return nil
+			}
+			terminal = pipelineLogError(line)
+			if terminal == "" {
+				return nil
+			}
+		case terminal != "" && (logMessageName(line) == "target DML write failed" || logMessageName(line) == "target column write failed"):
+			reason := pipelineLogError(line)
+			schema, table := logField(line, "target_schema"), logField(line, "target_table")
+			column, phase := logField(line, "target_column"), logField(line, "phase")
+			if reason != "" && schema != "" && table != "" &&
+				(phase == "snapshot" || phase == "incremental") && strings.Contains(terminal, reason) {
+				return &SnapshotWriteFailure{Object: schema + "." + table, Column: column, Phase: phase, Reason: reason}
+			}
+		case terminal != "" && strings.HasSuffix(logMessageName(line), "snapshot object read failed") &&
+			logFields(line)["phase"] == "flush target":
+			reason, object := pipelineLogError(line), logField(line, "table")
+			if legacy == nil && reason != "" && object != "" && strings.Contains(terminal, reason) {
+				legacy = &SnapshotWriteFailure{Object: object, Reason: reason}
+			}
+		}
+	}
+	return legacy
 }
 
 func logMessage(line string) string {

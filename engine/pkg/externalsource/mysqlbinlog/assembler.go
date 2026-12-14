@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-mysql-org/go-mysql/replication"
@@ -120,7 +121,7 @@ func newAssembler(cfg *Config, file string, pos uint32, seq uint64) *assembler {
 		originTable: cfg.OriginTable, originSite: cfg.OriginSite,
 		originSites:   append([]string(nil), cfg.OriginSites...),
 		completeBytes: cfg.CompleteTxnBytes,
-		spillLarge:    cfg.SpillLargeTransactions && cfg.OriginTable == "" && !cfg.completeGTIDs,
+		spillLarge:    cfg.SpillLargeTransactions && cfg.OriginTable == "" && (!cfg.completeGTIDs || cfg.failoverSeed != nil),
 		completeGTIDs: cfg.completeGTIDs,
 		strictViews:   cfg.readOnlyPoint != nil,
 		seq:           seq,
@@ -191,6 +192,11 @@ func (a *assembler) event(ev *replication.BinlogEvent) ([]*externalsource.Txn, e
 	}
 	if a.prefix != nil && ev.Header.EventType == replication.PREVIOUS_GTIDS_EVENT && a.group == nil {
 		a.end, a.endSeal = ev.Header.LogPos, a.prefix.sum()
+	}
+	if a.prefix != nil && ev.Header.EventType == replication.STOP_EVENT && a.group == nil {
+		// MySQL shutdown closes the old file with STOP instead of a
+		// physical ROTATE. Account for these bytes at the sealed boundary.
+		a.end, a.endSeal = a.prefix.offset, a.prefix.sum()
 	}
 	return a.handle(ev, ev.Header.LogPos, false)
 }
@@ -331,7 +337,8 @@ func (a *assembler) query(e *replication.QueryEvent, start, end uint32) ([]*exte
 		return nil, err
 	}
 	if len(altered) > 0 && a.completeBytes > 0 {
-		return nil, errSchema("DDL changed a fixed shared MySQL table; rebuild stream explicitly")
+		return nil, errSchema(fmt.Sprintf("captured MySQL table structure changed (%s) at %s:%d",
+			strings.Join(altered, ", "), a.file, start))
 	}
 	if len(altered) > 0 {
 		if a.originTable != "" {

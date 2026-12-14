@@ -64,7 +64,7 @@ func (r *runner) attachSourceState(task Task, cmd *exec.Cmd) error {
 }
 
 func (r *runner) clearSourceState(task Task) error {
-	for _, name := range []string{"baseline-table.json", "baseline-view.json", "baseline-import", "source-state", "txn-state-table", "txn-state-view", "handoff-verify", "handoff-verify-view", "dblink-state", "table-snapshot-baseline.json", "view-snapshot-baseline.json"} {
+	for _, name := range []string{"baseline-table.json", "baseline-view.json", "baseline-import", "source-state", "txn-state-table", "txn-state-view", "handoff-verify", "handoff-verify-view", "dblink-state", "table-snapshot-baseline.json", "view-snapshot-baseline.json", "mysql-gtid-table"} {
 		if err := os.RemoveAll(r.store.path(task.ID, name)); err != nil {
 			return fmt.Errorf("清理任务持久状态 %s 失败: %w", name, err)
 		}

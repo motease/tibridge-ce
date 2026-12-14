@@ -259,6 +259,12 @@ func counterAnchor(file *os.File, offset int64) string {
 	return hex.EncodeToString(hash[:])
 }
 
+func (state writeCounterLedger) withoutWriteTotals() writeCounterLedger {
+	// Historical table completion is independent of cumulative write deltas.
+	// An explicit resync removes the entire ledger for the retired baseline.
+	return writeCounterLedger{FullObjects: state.FullObjects, Prepared: state.Prepared, Created: state.Created, CountChanged: state.CountChanged}
+}
+
 func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounterLedger {
 	path := c.store.path(task.ID, kind+"-write-counters.json")
 	state := writeCounterLedger{Reliable: true}
@@ -270,7 +276,7 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 	// replacement. Rebuild those totals from the retained log once.
 	rebuild := state.CounterVersion < writeCounterVersion && !state.Reliable
 	if rebuild {
-		state = writeCounterLedger{}
+		state = state.withoutWriteTotals()
 	}
 	file, err := os.Open(c.store.path(task.ID, kind+".log"))
 	if err != nil {
@@ -286,7 +292,7 @@ func (c *Controller) readWriteCounterLedger(task Task, kind string) writeCounter
 	if info.Size() < state.Offset || (state.Offset > 0 && state.Anchor != counterAnchor(file, state.Offset)) {
 		// The retained log may overlap the old one. Do not add its counters
 		// to the old totals or carry over per-worker offsets.
-		state = writeCounterLedger{}
+		state = state.withoutWriteTotals()
 		rebuild = true
 	}
 	versionChanged := state.CounterVersion != writeCounterVersion

@@ -51,7 +51,8 @@ const (
 // Dialect is the SQL Server dialect. SQL Server has no session time zone:
 // the dialect writes instants with the offset of the sink time zone.
 type Dialect struct {
-	loc *time.Location
+	loc      *time.Location
+	database string
 	// legacy is SQL Server before 2014, which compiles a statement of
 	// many rows slowly.
 	legacy bool
@@ -95,9 +96,9 @@ func (d *Dialect) Open(ctx context.Context, uri *url.URL, cfg *sqltarget.Config)
 		return nil, errors.WrapError(errors.ErrSQLTargetQuery, err, "connect to SQL Server")
 	}
 	var version string
-	if err := db.QueryRowContext(pingCtx, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128))").Scan(&version); err != nil {
+	if err := db.QueryRowContext(pingCtx, "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), DB_NAME()").Scan(&version, &d.database); err != nil {
 		_ = db.Close()
-		return nil, errors.WrapError(errors.ErrSQLTargetQuery, err, "read the SQL Server version")
+		return nil, errors.WrapError(errors.ErrSQLTargetQuery, err, "identify the SQL Server database and version")
 	}
 	if major, err := strconv.Atoi(strings.SplitN(version, ".", 2)[0]); err == nil && major < 12 {
 		d.legacy = true
@@ -471,6 +472,11 @@ func (d *Dialect) bind(src ir.Type, v ir.Value, dst *sqltarget.TargetColumn) (an
 	case ir.KindString:
 		baseType, _, _ := strings.Cut(dst.TypeName, "(")
 		if problem := textWidthProblem(s, baseType, dst.Type.Length, dst.Collation, dst.CodePage, dst.CollationVersion); problem != "" {
+			if problem == supplementaryCharacterProblem {
+				return nil, errors.ErrSQLTargetInvalidConfig.GenWithStackByArgs(
+					fmt.Sprintf("%s for %s (collation %s); use a collation that supports supplementary characters",
+						problem, dst.TypeName, dst.Collation))
+			}
 			return nil, errors.ErrSQLTargetConvertValue.GenWithStackByArgs(problem + " for " + dst.TypeName)
 		}
 	case ir.KindDate, ir.KindTimestamp, ir.KindTimestampTZ:

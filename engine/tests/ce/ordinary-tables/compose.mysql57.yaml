@@ -1,0 +1,7 @@
+# Copyright 2026 TenSafe, Inc.
+# Overlay for the MySQL 5.7 -> TiDB ordinary-table smoke test.
+services:
+  mysql:
+    image: mysql:5.7.26
+    platform: linux/amd64
+    command: ["--server-id=143", "--log-bin=mysql-bin", "--binlog-format=ROW", "--binlog-row-image=FULL", "--lower-case-table-names=1"]

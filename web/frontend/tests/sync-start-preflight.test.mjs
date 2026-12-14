@@ -9,26 +9,35 @@ import { nextTick } from 'vue';
 const source = await readFile(new URL('../src/components/SyncPanel.vue', import.meta.url), 'utf8');
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('SyncPanel.ts', script, ts.ScriptTarget.Latest, true);
-const start = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'runTask');
-const javascript = ts.transpileModule(start.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+const names = ['runTask', 'taskDetailPath', 'openTaskListDetail', 'saveTargetTableConfig', 'applyPanelRoute'];
+const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text));
+const javascript = ts.transpileModule(functions.map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const recoverySource = await readFile(new URL('../src/sync/recovery-progress.ts', import.meta.url), 'utf8');
 const recoveryJS = ts.transpileModule(recoverySource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
 const { recoveryNeedsResync } = await import(`data:text/javascript;base64,${Buffer.from(recoveryJS).toString('base64')}`);
 
-function harness(failure = false) {
+function harness(failure = false, preflightStatus = 'failed') {
   const calls = [];
   const context = {
     selectedID: { value: 'task1' }, busy: { value: '' }, error: { value: '' }, detailTab: { value: 'config' },
     tasks: { value: [{ id: 'task1', state: 'paused' }] }, recoveryNeedsResync,
+    props: { section: 'tasks', routePath: '/sync/tasks/task1/error?from=monitor&range=1h' },
+    monitorReturnPath: { value: '' }, historyRange: { value: '1h' }, URLSearchParams, URL, Error,
+    initializedCreatePath: '', createRouteGeneration: 0, window: { location: { origin: 'http://localhost' } },
+    openDetail: (id, tab) => { context.emit('navigate', context.taskDetailPath(id, tab)); },
+    selectTab: async tab => {
+      context.detailTab.value = tab;
+      context.emit('navigate', context.taskDetailPath(context.selectedID.value, tab));
+    },
     openResyncDialog: async task => { calls.push(['resync', task.id]); },
     syncAPI: async (url, method = 'GET') => {
       calls.push([method, url]);
       if (method === 'POST' && failure) throw new Error('预检超时');
       return { state: 'running', pid: 123 };
     },
-    loadTaskPreflight: async id => { calls.push(['report', id]); return { status: 'failed', checks: [{ ok: false }] }; },
+    loadTaskPreflight: async id => { calls.push(['report', id]); return { status: preflightStatus, checks: [{ ok: false }] }; },
     loadTasks: async () => {}, loadDetail: async () => {}, signal: () => {}, emit: () => {}, nextTick,
-    taskDetailPath: (id, tab) => `${id}/${tab}`, fail: e => { context.error.value = e.message; },
+    fail: e => { context.error.value = e.message; },
   };
   vm.createContext(context);
   vm.runInContext(javascript, context);
@@ -45,14 +54,35 @@ test('start and resume go directly to backend without a client preflight', async
   }
 });
 
-test('a failed start reads the saved report once and preserves the failure', async () => {
+test('a failed start opens the existing preflight and reports the operation error', async () => {
   const { context, calls } = harness(true);
-  // The route watcher clears the previous page's message when switching to preflight.
-  context.emit = () => { queueMicrotask(() => { context.error.value = ''; }); };
+  const paths = [];
+  context.emit = (_event, path) => { paths.push(path); };
   await context.runTask('start');
   assert.deepEqual(calls, [['POST', '/tasks/task1/start'], ['report', 'task1']]);
   assert.equal(context.detailTab.value, 'preflight');
   assert.equal(context.error.value, '预检超时');
+  context.openTaskListDetail('task1', 'logs');
+  context.props.section = 'monitor';
+  assert.equal(context.taskDetailPath('task1', 'logs'), '/sync/tasks/task1/logs?from=monitor&range=1h');
+  context.props.section = 'compare';
+  assert.equal(context.taskDetailPath('task1', 'logs'), '/sync/compare/task1/logs');
+  assert.deepEqual(paths, ['/sync/tasks/task1/preflight', '/sync/tasks/task1/logs']);
+});
+
+test('a failed resume with a passing preflight opens its runtime log', async () => {
+  const { context } = harness(true, 'passed');
+  await context.runTask('resume');
+  assert.equal(context.detailTab.value, 'logs');
+  assert.equal(context.error.value, '预检超时');
+});
+
+test('legacy task error links are replaced by log links without losing monitor context', async () => {
+  const { context } = harness();
+  const destinations = [];
+  context.emit = (event, path, replace) => { destinations.push([event, path, replace]); };
+  await context.applyPanelRoute();
+  assert.deepEqual(destinations, [['navigate', '/sync/tasks/task1/logs?from=monitor&range=1h', true]]);
 });
 
 test('start and resume require resync confirmation when the old baseline cannot be reused', async () => {
@@ -67,4 +97,31 @@ test('start and resume require resync confirmation when the old baseline cannot 
       assert.equal(context.error.value, '');
     }
   }
+});
+
+test('an Oracle to SQL Server task can save and apply its own target DDL', async () => {
+  const { context, calls } = harness();
+  const ddl = 'CREATE TABLE [archive].[orders] ([label] nvarchar(40) COLLATE Latin1_General_100_CI_AS_SC)';
+  const task = { id: 'task1', engine: 'oracle', target_engine: 'mssql', state: 'stopped' };
+  context.selectedTask = { value: task };
+  context.tasks.value = [task];
+  context.targetTableForm = { mode: 'managed', ddl };
+  context.taskPreflight = { value: {} };
+  context.syncAPI = async (url, method, payload) => {
+    calls.push([method, url, payload?.mode, payload?.ddl]);
+    return { ...task, target_table_mode: 'managed', target_table_ddl: ddl };
+  };
+  await context.saveTargetTableConfig(true);
+  assert.deepEqual(calls, [
+    ['POST', '/tasks/task1/target-tables', 'managed', ddl],
+    ['POST', '/tasks/task1/prepare-target-tables', undefined, undefined],
+  ]);
+  assert.equal(context.error.value, '');
+  assert.equal(context.taskPreflight.value, null);
+  const messages = [];
+  context.signal = message => messages.push(message);
+  await context.saveTargetTableConfig();
+  assert.deepEqual(messages, ['已保存建表 SQL，任务首次启动或重新全量时执行']);
+  const createTargetSetup = source.match(/<section class="sync-target-table-setup">([\s\S]*?)<\/section>/)?.[1];
+  assert.match(createTargetSetup, /<label :class="\{ active: form\.targetTableMode === 'managed' \}">/);
 });

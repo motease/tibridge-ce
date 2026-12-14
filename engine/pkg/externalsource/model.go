@@ -119,6 +119,8 @@ type Txn struct {
 	// SourceCommitID is an optional source-native commit identifier (for
 	// example an Oracle commit SCN). It is persisted for audit only.
 	SourceCommitID string
+	// GTIDCoverage is the complete MySQL transaction coverage at Position.
+	GTIDCoverage string `json:"GTIDCoverage,omitempty"`
 	// CommitTime is the optional source commit timestamp, for audit only.
 	CommitTime string
 	// SourceXID is the optional transaction ID of the source, the xid of a

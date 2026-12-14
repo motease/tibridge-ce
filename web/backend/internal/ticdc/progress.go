@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type SyncProgress struct {
@@ -380,15 +382,16 @@ type ObjectSyncResult struct {
 }
 
 type StageProgress struct {
-	Results              map[string]ObjectSyncResult `json:"results,omitempty"`
-	Structure            []StructureRun              `json:"structure,omitempty"`
-	Objects              int                         `json:"objects"`
-	Prepared             int                         `json:"prepared"`
-	Copied               int                         `json:"copied"`
-	SnapshotWritten      *int64                      `json:"snapshot_written"`
-	ChangeWritten        *int64                      `json:"change_written"`
-	WriteCountersPartial bool                        `json:"write_counters_partial,omitempty"`
-	WriteCountSince      string                      `json:"write_count_since,omitempty"`
+	Results                map[string]ObjectSyncResult `json:"results,omitempty"`
+	Structure              []StructureRun              `json:"structure,omitempty"`
+	Objects                int                         `json:"objects"`
+	Prepared               int                         `json:"prepared"`
+	Copied                 int                         `json:"copied"`
+	SnapshotWritten        *int64                      `json:"snapshot_written"`
+	SnapshotHistoryMissing bool                        `json:"snapshot_history_missing,omitempty"`
+	ChangeWritten          *int64                      `json:"change_written"`
+	WriteCountersPartial   bool                        `json:"write_counters_partial,omitempty"`
+	WriteCountSince        string                      `json:"write_count_since,omitempty"`
 }
 
 // A folded identifier is useful for older worker logs only if it denotes a single mapping.
@@ -418,8 +421,33 @@ func (n *progressObjectNames) resolve(t Task, source string) string {
 	return n.folded[canonicalObjectName(t, source)]
 }
 
-func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgress, native nativeState) StageProgress {
+// A standalone MySQL log task publishes a streaming checkpoint only after
+// its initial baseline is durable. Imported baselines have a separate owner.
+func mysqlCheckpointShowsBaseline(t Task, checkpoints []Checkpoint) bool {
+	if t.Engine != "mysql" || taskSnapshotOnly(t) || taskWatermark(t) || t.ObjectFailurePolicy == "isolate" ||
+		t.BaselinePending || t.BaselineSourceTaskID != "" || t.ResyncPending || t.State == "resetting" || t.State == "starting" {
+		return false
+	}
+	for _, point := range checkpoints {
+		if point.Kind != "table" || point.CommitSeq == 0 || point.PositionOffset < 4 || point.PositionOffset > 1<<32-1 {
+			continue
+		}
+		server, file, ok := strings.Cut(strings.TrimPrefix(point.PositionFile, "gtid/"), "/")
+		if !ok || file == "" || strings.Contains(file, "/") {
+			continue
+		}
+		server, _, _ = strings.Cut(server, "~")
+		if id, err := uuid.Parse(server); err == nil && id != uuid.Nil {
+			return true
+		}
+	}
+	return false
+}
+
+func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgress, native nativeState, checkpoints ...Checkpoint) StageProgress {
 	p := StageProgress{Objects: len(t.Objects), Results: make(map[string]ObjectSyncResult, len(t.Objects))}
+	checkpointBaseline := mysqlCheckpointShowsBaseline(t, checkpoints)
+	confirmedBaseline, knownEmpty := false, 0
 	// Older workers report individual failures only in the terminal summary.
 	failures := map[string]string{}
 	if t.State == "failed" && strings.HasPrefix(t.Error, structureFailureTitle) {
@@ -460,13 +488,21 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 		}
 		at, _ := time.Parse(time.RFC3339Nano, phase.RecordedAt)
 		activeSnapshot := t.State == "running" && phase.Phase == "snapshot" && !at.IsZero() && !at.Before(start.Truncate(time.Second))
+		run := stats.structure[kind]
+		activePreparation := run != nil && t.State == "running" && !run.RecordedAt.Before(start.Truncate(time.Second)) && (run.Checked < run.Total || run.Failed > 0)
+		baseline := kind == "table" && checkpointBaseline && !activeSnapshot && !activePreparation
+		confirmedBaseline = confirmedBaseline || baseline
 		for _, obj := range t.Objects {
 			if obj.Kind != kind && !datafileSnapshotOnly(t) {
 				continue
 			}
 			total++
 			source := canonicalObjectName(t, obj.Source)
-			_, finished := stats.fullRows[source]
+			fullRows, finished := stats.fullRows[source]
+			finished = finished && names.folded[source] != ""
+			if finished && fullRows == 0 {
+				knownEmpty++
+			}
 			created := stats.targetCreatedAt[strings.ToLower(obj.TargetSchema+"."+obj.TargetTable)]
 			item := details[obj.Source]
 			slices.Sort(item.Warnings)
@@ -474,13 +510,13 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 				item.Failure = failure
 			}
 			result := ObjectSyncResult{State: "pending", Warnings: item.Warnings}
-			run := stats.structure[kind]
+			completed := finished || native.Complete || (baseline && item.Failure == "")
 			switch {
 			case item.Failure != "":
 				result.State, result.Reason = "failed", item.Failure
-			case run != nil && (t.State == "running" || t.State == "starting") && run.Current == obj.Source && !run.RecordedAt.Before(start.Truncate(time.Second)):
+			case run != nil && !baseline && (t.State == "running" || t.State == "starting") && run.Current == obj.Source && !run.RecordedAt.Before(start.Truncate(time.Second)):
 				result.State = "preparing"
-			case native.Complete || (finished && names.folded[source] != ""):
+			case completed:
 				result.State = "copied"
 			case activeSnapshot && (phaseSource == obj.Source || (names.folded[source] != "" && canonicalObjectName(t, phaseSource) == source)):
 				result.State = "copying"
@@ -488,10 +524,10 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 				result.State = "prepared"
 			}
 			p.Results[obj.Source] = result
-			if finished || native.Complete {
+			if completed {
 				copied++
 			}
-			if finished || !created.IsZero() || stats.prepared[source] || native.Prepared[obj.Source] || native.Complete {
+			if completed || !created.IsZero() || stats.prepared[source] || native.Prepared[obj.Source] {
 				prepared++
 			}
 		}
@@ -509,6 +545,10 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 		p.Prepared += max(prepared, copied)
 	}
 	p.SnapshotWritten = sumKindCounter(t, stats.snapshotWritten)
+	if confirmedBaseline && p.Objects > 0 && (p.SnapshotWritten == nil || (*p.SnapshotWritten == 0 && knownEmpty < p.Objects)) {
+		p.SnapshotWritten = nil
+		p.SnapshotHistoryMissing = true
+	}
 	p.ChangeWritten = sumKindCounter(t, stats.incrementalRows)
 	p.WriteCountersPartial = len(stats.partialWrites) > 0
 	p.WriteCountSince = stats.writeCountSince

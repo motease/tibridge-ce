@@ -76,6 +76,16 @@ type Default struct {
 	Value string
 }
 
+// SameNumber reports whether both defaults denote the same exact number.
+func (d Default) SameNumber(other Default) bool {
+	if d.Kind != NumberDefault || other.Kind != NumberDefault {
+		return false
+	}
+	a, ok := new(big.Rat).SetString(d.Value)
+	b, valid := new(big.Rat).SetString(other.Value)
+	return ok && valid && a.Cmp(b) == 0
+}
+
 var exactNumber = regexp.MustCompile(`^[+-]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][+-]?[0-9]+)?$`)
 var clockDefault = regexp.MustCompile(`(?i)^current_timestamp(?:\(([0-6]?)\))?$`)
 

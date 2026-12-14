@@ -38,6 +38,16 @@ unset CE_LAB_PASSWORD
 
 同一套断言也接受 `--source postgres --target tidb` 和 `--source mysql --target tidb`。重复初始化并执行 `docker compose -p "$project" -f "$suite/compose.yaml" --profile tidb up -d pg mysql tidb`。执行 `docker compose -p "$project" -f "$suite/compose.yaml" exec -T mysql mysql -htidb -P4000 -uroot -NB -e "SELECT VERSION()"` 确认 TiDB SQL 可用。PostgreSQL 作源时也先确认 `pg_isready`。该 TiDB 使用单节点 unistore，仅用于下游 SQL 写入验证。
 
+## MySQL 5.7.26 → TiDB
+
+在新的专用实验目录和 Compose 项目中运行以下命令。等待两个数据库就绪后运行冒烟测试，验证全量复制、增量写入以及强制终止后的检查点续跑。
+
+```bash
+docker compose -p "$project" -f "$suite/compose.yaml" -f "$suite/compose.mysql57.yaml" up -d mysql tidb
+python3 -B "$suite/smoke.py" --source mysql --target tidb --crash-restart --binary "$CE_TABLES_BINARY" --project "$project" --password-file "$lab/password" --results "$lab/run"
+docker compose -p "$project" -f "$suite/compose.yaml" -f "$suite/compose.mysql57.yaml" down -v
+```
+
 ## PostgreSQL WAL 回收
 
 只在新建的隔离 PostgreSQL/MySQL 容器上，在 PostgreSQL → MySQL 命令末尾追加 `--lose-pg-wal` 后再执行清理。脚本先确认本用例的非活动逻辑复制槽仍保留 WAL，再写入一条等待复制的数据。脚本会临时限制 PostgreSQL 的槽 WAL 保留，轮转日志并执行检查点，直到本用例的复制槽确实变为 `lost`。续跑必须明确报错，目标表和位点保持原值。脚本结束时恢复全局保留设置，已经丢失的本用例复制槽仍须重建。该用例会调整实验 PostgreSQL 全局配置并回收 WAL；生产库、共享库和具有其他任务的实验库禁止使用。

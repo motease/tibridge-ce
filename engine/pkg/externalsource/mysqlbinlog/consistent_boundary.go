@@ -145,6 +145,7 @@ func openSnapshotReaders(ctx context.Context, cfg *Config, workers int, prepared
 		names = append(names, v.quoted())
 	}
 	var proof externalsource.Position
+	var coverage string
 	position, rollback, err := snapshotGate(ctx, cfg.DB, conn, strings.Join(names, " READ, "), cfg.LockWait, func(lock *sql.Conn) error {
 		for _, reader := range readers[1:] {
 			rollback, err := beginSnapshotRead(ctx, reader)
@@ -208,7 +209,18 @@ func openSnapshotReaders(ctx context.Context, cfg *Config, workers int, prepared
 			}
 		}
 		return nil
-	}, func(file string, offset uint32) error {
+	}, func(file string, offset uint32, executed string) error {
+		if len(cfg.FailoverServers) > 0 {
+			text, ok := strings.CutPrefix(executed, coveragePrefix)
+			if !ok {
+				return errPositionLost("MySQL snapshot status did not include executed GTIDs")
+			}
+			set, err := parseWatermark(text)
+			if err != nil {
+				return err
+			}
+			coverage = failoverCoverage(set)
+		}
 		if cfg.SealPosition == nil {
 			return nil
 		}
@@ -245,5 +257,6 @@ func openSnapshotReaders(ctx context.Context, cfg *Config, workers int, prepared
 		boundary.seal = p.seal
 	}
 	boundary.clock = frozen
+	boundary.coverage = coverage
 	return readers, boundary, end, nil
 }

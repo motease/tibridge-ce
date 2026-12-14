@@ -30,10 +30,7 @@ import (
 
 const mySQLTargetIdentity = "SELECT @@server_uuid, VERSION(), @@version_comment, @@lower_case_table_names, @@read_only, @@super_read_only"
 
-var (
-	mySQLServerUUID          = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
-	mySQLIntegerDisplayWidth = regexp.MustCompile(`^(tinyint|smallint|mediumint|int|bigint)\([0-9]+\)( unsigned)?$`)
-)
+var mySQLServerUUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 func normalizeMySQLTarget(uri *url.URL, query url.Values) (*url.URL, error) {
 	port, err := strconv.ParseUint(uri.Port(), 10, 16)
@@ -293,7 +290,7 @@ func normalizedMySQLColumn(column mysqlbinlog.Column) mysqlbinlog.Column {
 		// TiDB can report integer display width as numeric precision, while
 		// MySQL reports digits in the integer range. The shared storage
 		// type and signedness are already specified by ColumnType.
-		column.ColumnType = mySQLIntegerDisplayWidth.ReplaceAllString(column.ColumnType, "$1$2")
+		column.ColumnType = column.StorageType()
 		column.Precision = 0
 	}
 	return column

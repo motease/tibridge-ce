@@ -39,6 +39,7 @@ import (
 
 // PostgresOptions configure the PostgreSQL source.
 type PostgresOptions struct {
+	OrderedCommit          bool
 	ConsistentSnapshot     bool
 	SnapshotStartTimeout   time.Duration
 	SnapshotWorkers        int
@@ -59,6 +60,7 @@ type PostgresOptions struct {
 }
 
 func (o *PostgresOptions) registerFlags(fs *flag.FlagSet) {
+	fs.BoolVar(&o.OrderedCommit, "pg-ordered-commit", false, "experimental single-table TiDB: parallel execution with WAL-ordered commits; requires both txn split limits set to zero")
 	fs.DurationVar(&o.SnapshotStartTimeout, "pg-snapshot-start-timeout", 5*time.Minute, "per source preparation and snapshot establishment budget in consistent mode; excludes copying and recovery (0 disables, maximum 24h)")
 	fs.DurationVar(&o.TableRepairTimeout, "pg-table-repair-timeout", 12*time.Hour, "total ordinary table snapshot reconciliation budget after snapshot export (0 disables, maximum 24h); exhaustion rolls back repair and requires intervention")
 	fs.DurationVar(&o.TableRepairLockTimeout, "pg-table-repair-lock-timeout", 30*time.Second, "per-lock wait limit during ordinary table snapshot reconciliation (0 disables, maximum 1h)")

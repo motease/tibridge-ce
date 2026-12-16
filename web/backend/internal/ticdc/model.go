@@ -172,6 +172,7 @@ type Task struct {
 	NextRestartAt       string `json:"next_restart_at,omitempty"`
 	ErrorStuckMinutes   int    `json:"error_stuck_minutes"`
 	SnapshotSpeed       string `json:"snapshot_speed"`
+	PGOrderedCommit     bool   `json:"pg_ordered_commit,omitempty"`
 	SnapshotConcurrency int    `json:"snapshot_concurrency"`
 	// SnapshotSliceRows pages the slices of an Oracle watermark View without
 	// a key of its rows (--snapshot-slice-rows); nil keeps the engine default.
@@ -747,6 +748,9 @@ func validateTask(t *Task) error {
 		if o.Kind != "table" {
 			return fmt.Errorf("不支持的对象类型 %q，仅支持普通表", o.Kind)
 		}
+		if targetEngine(*t) == "tidb" && strings.EqualFold(o.TargetSchema, "tidb_cdc") && strings.EqualFold(o.TargetTable, "pg_ordered_commit") {
+			return errors.New("tidb_cdc.pg_ordered_commit 是内部同步状态表，不能作为目标表")
+		}
 		if ordinarySnapshot(*t) && (o.ExchangeType != nil || objectRowKey(o) || o.Watermark != "" || len(o.SnapshotKey) != 0) {
 			return fmt.Errorf("仅全量普通表无需配置删除策略、整行键、断点列或水位列：%s", o.Source)
 		}
@@ -999,6 +1003,9 @@ func nextCompareTimestamp(now time.Time, intervalMinutes int, dailyTime string) 
 }
 
 func validateRecoveryConfig(t *Task) error {
+	if err := validatePGOrderedCommit(*t); err != nil {
+		return err
+	}
 	if t.Engine == "mssql" {
 		if t.MSSQLAddedColumns == "" {
 			t.MSSQLAddedColumns = defaultMSSQLAddedColumns(*t)

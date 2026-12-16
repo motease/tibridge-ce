@@ -45,6 +45,7 @@ type OracleCapabilities struct {
 }
 
 type RecoveryCapability struct {
+	PGOrderedCommitReady      bool `json:"pg_ordered_commit_ready"`
 	RuntimePolicyReady        bool `json:"runtime_policy_ready"`
 	ObjectIsolationReady      bool `json:"object_isolation_ready"`
 	InternalRetryReady        bool `json:"internal_retry_ready"`
@@ -197,6 +198,9 @@ func (c *Controller) OracleCapabilities(ctx context.Context) OracleCapabilities 
 	handoffReady := sourceCommandHelp(ctx, c.runner.cdc, "watermark", "sync", "wm-handoff", "wm-handoff-flags", "wm-handoff-verify") == nil
 	for _, engine := range []string{"oracle", "mysql", "postgres", "mssql"} {
 		capability := RecoveryCapability{Errors: []string{}, WatermarkHandoffReady: handoffReady}
+		if engine == "postgres" {
+			capability.PGOrderedCommitReady = checkPGOrderedCommitEngine(ctx, c.runner.cdc) == nil
+		}
 
 		if engine == "oracle" {
 			capability.ObjectIsolationReady = sourceCommandHelp(ctx, c.runner.cdc, engine, "sync", "object-failure-policy", "object-state-file", "object-retry-file") == nil

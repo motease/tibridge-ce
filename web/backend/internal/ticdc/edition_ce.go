@@ -15,6 +15,9 @@ const CommunityEdition = true
 var errEnterpriseFeature = errors.New("当前 TiBridge CE 构建未启用该功能")
 
 func validateEditionTask(task Task) error {
+	if err := validatePGOrderedCommit(task); err != nil {
+		return err
+	}
 	if len(task.ChaosProxies) != 0 {
 		return fmt.Errorf("%w：故障演练代理", errEnterpriseFeature)
 	}

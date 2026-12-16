@@ -43,7 +43,7 @@ source oracle-address oracle-service oracle-pdb oracle-pdb-service oracle-user o
 oracle-read-timeout oracle-snapshot-read-timeout oracle-flashback start-scn logminer-txn-state-dir
 logminer-dictionary logminer-duty logminer-max-delay logminer-lag logminer-continuous oracle-managed-dictionary
 pg-address pg-database pg-user pg-password-file pg-sslmode pg-slot pg-publication
-pg-consistent-snapshot pg-snapshot-workers pg-snapshot-slices pg-snapshot-start-timeout
+pg-ordered-commit pg-consistent-snapshot pg-snapshot-workers pg-snapshot-slices pg-snapshot-start-timeout
 pg-table-repair-timeout pg-table-repair-lock-timeout pg-table-repair-max-bytes
 mysql-address mysql-user mysql-password-file mysql-server-id mysql-tls mysql-tls-ca
 mysql-consistent-snapshot mysql-snapshot-lock mysql-snapshot-workers mysql-snapshot-slices

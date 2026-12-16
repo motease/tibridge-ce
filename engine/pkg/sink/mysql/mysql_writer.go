@@ -53,10 +53,11 @@ const (
 
 // Writer is responsible for writing various dml events, ddl events, syncpoint events to mysql downstream.
 type Writer struct {
-	id     int
-	ctx    context.Context
-	cancel context.CancelFunc
-	db     *sql.DB
+	orderedCommit func(*sql.Tx) error
+	id            int
+	ctx           context.Context
+	cancel        context.CancelFunc
+	db            *sql.DB
 	// asyncDB is used only by the TiDB ADD INDEX execution path, whose
 	// read timeout is intentionally independent from the regular DB.
 	asyncDB      *sql.DB
@@ -272,7 +273,7 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, admit func(context.Contex
 		return errors.Trace(err)
 	}
 	defer dmlsPool.Put(dmls)
-	if admit != nil && (dmls.rowCount == 0 || len(dmls.sqls) == 0) {
+	if (admit != nil || w.orderedCommit != nil) && (dmls.rowCount == 0 || len(dmls.sqls) == 0) {
 		return errors.ErrMySQLInvalidConfig.GenWithStackByArgs("snapshot event did not produce SQL writes")
 	}
 	if dmls.rowCount == 0 {
@@ -289,7 +290,7 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, admit func(context.Contex
 		counters := writecounter.Statements(events, true, w.id)
 		err = w.execDMLWithMaxRetries(dmls, admit, counters)
 		// If the error is a duplicate entry error, we will retry the dmls.
-		if w.checkIsDuplicateEntryError(err) {
+		if w.orderedCommit == nil && w.checkIsDuplicateEntryError(err) {
 			log.Info("Meet Duplicate Entry Error, retry the dmls in safemode", zap.Error(err))
 			for _, event := range events {
 				event.Rewind()

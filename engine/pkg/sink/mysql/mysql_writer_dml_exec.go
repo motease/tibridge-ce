@@ -66,7 +66,7 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Co
 			admitted, err := w.dmlSession.withConn(w, writeTimeout, func() bool {
 				return w.writeGate == nil || w.writeGate.IsWritable()
 			}, func(conn *sql.Conn) error {
-				if admit != nil || fallbackToSeqWay || !w.cfg.MultiStmtEnable {
+				if w.orderedCommit != nil || admit != nil || fallbackToSeqWay || !w.cfg.MultiStmtEnable {
 					// use sequence way to execute the dmls
 					tx, err := conn.BeginTx(w.ctx, nil)
 					if err != nil {
@@ -79,7 +79,25 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Co
 							return err
 						}
 					}
-					err = w.sequenceExecute(dmls, tx, writeTimeout)
+					// Keep the normal multi-statement fast path, but never include
+					// COMMIT in this packet: later writers must wait for their turn.
+					if w.orderedCommit != nil && !fallbackToSeqWay && w.cfg.MultiStmtEnable && len(dmls.sqls) > 1 {
+						var args []any
+						for _, values := range dmls.values {
+							args = append(args, values...)
+						}
+						call, cancel := context.WithTimeout(w.ctx, writeTimeout)
+						res, execErr := tx.ExecContext(call, strings.Join(dmls.sqls, ";"), args...)
+						cancel()
+						if execErr != nil {
+							return orderedAbort(tx, execErr)
+						}
+						if affected, statErr := res.RowsAffected(); statErr == nil {
+							w.recordTotalRowsAffected(affected, int64(len(dmls.sqls)))
+						}
+					} else {
+						err = w.sequenceExecute(dmls, tx, writeTimeout)
+					}
 					if err != nil {
 						return err
 					}
@@ -88,12 +106,23 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Co
 						_, err := tx.ExecContext(ctx, counter.SQL, counter.Args...)
 						cancel()
 						if err != nil {
+							if w.orderedCommit != nil {
+								return orderedAbort(tx, err)
+							}
 							_ = tx.Rollback()
 							return err
 						}
 					}
 
+					if w.orderedCommit != nil {
+						if err = w.orderedCommit(tx); err != nil {
+							return orderedAbort(tx, err)
+						}
+					}
 					if err = tx.Commit(); err != nil {
+						if w.orderedCommit != nil {
+							return orderedCommitResult(err)
+						}
 						return err
 					}
 					for _, conflict := range dmls.conflicts {
@@ -125,6 +154,9 @@ func (w *Writer) execDMLWithMaxRetries(dmls *preparedDMLs, admit func(context.Co
 				return dmls.rowCount, dmls.approximateSize, nil
 			}
 		}
+	}
+	if w.orderedCommit != nil {
+		return orderedRetry(w.ctx, func() error { return w.statistics.RecordBatchExecution(tryExec) })
 	}
 	return retry.Do(w.ctx, func() error {
 		failpoint.Inject("MySQLSinkTxnRandomError", func() {
@@ -171,7 +203,7 @@ func (w *Writer) sequenceExecute(
 		ctx, cancelFunc := context.WithTimeout(w.ctx, writeTimeout)
 
 		var prepStmt *sql.Stmt
-		if w.cfg.CachePrepStmts && dmls.external[i] == nil {
+		if w.orderedCommit == nil && w.cfg.CachePrepStmts && dmls.external[i] == nil {
 			if stmt, ok := w.stmtCache.Get(query); ok {
 				prepStmt = stmt.(*sql.Stmt)
 			} else if stmt, err := w.db.Prepare(query); err == nil {
@@ -202,6 +234,10 @@ func (w *Writer) sequenceExecute(
 		}
 
 		if execError != nil {
+			if w.orderedCommit != nil {
+				cancelFunc()
+				return orderedAbort(tx, execError)
+			}
 			log.Error("ExecContext", zap.Error(execError), zap.Any("dmls", dmls), zap.Int("writerID", w.id))
 			if rbErr := tx.Rollback(); rbErr != nil {
 				if !errors.Is(errors.Cause(rbErr), context.Canceled) {

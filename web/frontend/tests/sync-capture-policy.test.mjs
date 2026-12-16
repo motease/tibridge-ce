@@ -6,7 +6,18 @@ import ts from 'typescript';
 
 const source = await readFile(new URL('../src/sync/capture-policy.ts', import.meta.url), 'utf8');
 const javascript = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
-const { normalizeCapturePolicies, resetCapturePolicies, submittedPolicies } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { normalizeCapturePolicies, orderedCommitDisabledReason, resetCapturePolicies, submittedPolicies } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+test('ordered commit requires a compatible engine and one PostgreSQL table streaming to TiDB', () => {
+  const form = { ...newForm(), engine: 'postgres', targetEngine: 'tidb' };
+  assert.equal(orderedCommitDisabledReason(form, 1, true), '');
+  for (const change of [{ engine: 'mysql' }, { targetEngine: 'mysql' }, { captureMode: 'snapshot' },
+    { captureMode: 'watermark' }, { schemaRecovery: 'follow' }]) {
+    assert.ok(orderedCommitDisabledReason({ ...form, ...change }, 1, true));
+  }
+  for (const count of [0, 2]) assert.ok(orderedCommitDisabledReason(form, count, true));
+  for (const ready of [false, undefined]) assert.ok(orderedCommitDisabledReason(form, 1, ready));
+});
 
 // setEngine and setCaptureMode as the panel runs them: the engine switch
 // picks the isolation default of a log task, then normalizes.

@@ -106,6 +106,9 @@ func baselineCompatible(proposed, origin Task) bool {
 }
 
 func baselineTransition(proposed, origin Task, evidence baselineEvidence) error {
+	if proposed.PGOrderedCommit || origin.PGOrderedCommit {
+		return errors.New("有序提交位点绑定原任务，请恢复原任务或为新任务重新全量")
+	}
 	if scnResultPolling(origin) {
 		return errSCNResultBaselineImport
 	}

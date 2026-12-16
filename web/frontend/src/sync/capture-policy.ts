@@ -16,6 +16,20 @@ export interface CapturePolicyForm {
   schemaRecovery: SchemaRecovery;
 }
 
+export function orderedCommitDisabledReason(
+  form: CapturePolicyForm & { targetEngine: string },
+  tableCount: number,
+  ready?: boolean,
+): string {
+  if (form.engine !== 'postgres' || form.targetEngine !== 'tidb') return '仅适用于 PostgreSQL 到 TiDB。';
+  if (form.captureMode !== 'log') return '请选择全量接增量模式。';
+  if (tableCount !== 1) return '仅支持单表任务，请选择一张普通表。';
+  if (form.schemaRecovery === 'follow') return '请先在上一步将结构恢复策略设为“停止并等待人工确认”。';
+  if (ready === false) return '当前引擎不支持按源端事务顺序提交，请升级引擎。';
+  if (!ready) return '尚未确认引擎支持，请重新检测。';
+  return '';
+}
+
 // normalizeCapturePolicies applies the constraints of the capture mode to
 // the form.
 export function normalizeCapturePolicies(form: CapturePolicyForm): void {

@@ -135,6 +135,11 @@ func (c *Controller) Resync(id string, request ResyncRequest) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	if task.PGOrderedCommit {
+		if err := checkPGOrderedCommitEngine(ctx, c.runner.cdc); err != nil {
+			return err
+		}
+	}
 	if err := c.executeResync(ctx, task, challenge); err != nil {
 		return err
 	}
@@ -509,7 +514,31 @@ func deleteTaskCheckpoints(ctx context.Context, db resyncSQL, task Task) error {
 			return fmt.Errorf("清理任务同步状态 %s 失败: %w", table, err)
 		}
 	}
+	if task.PGOrderedCommit {
+		scope, err := pgOrderedCommitScope(task)
+		if err != nil {
+			return err
+		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM tidb_cdc.pg_ordered_commit WHERE scope = ?", scope); err != nil && !missingStateTable(err) {
+			return fmt.Errorf("清理任务有序提交位点失败: %w", err)
+		}
+	}
 	return nil
+}
+
+// Match Engine app.newSink and defaultSlotName. Web task IDs are ASCII,
+// limited to 48 bytes and only '$' needs replacing in a PostgreSQL slot.
+func pgOrderedCommitScope(task Task) (string, error) {
+	data, err := mapping(task, "table")
+	if err != nil {
+		return "", err
+	}
+	applier := task.ID + "_table"
+	slot := "ticdc_" + strings.ReplaceAll(strings.ToLower(applier), "$", "_")
+	identity := strings.Join([]string{"postgres:" + task.ID + ":table", applier, task.Source.Address,
+		task.Source.Database, slot, string(data)}, "\x00")
+	digest := sha256.Sum256([]byte(identity))
+	return hex.EncodeToString(digest[:]), nil
 }
 
 func deletePortableTaskCheckpoints(ctx context.Context, db resyncSQL, task Task) error {

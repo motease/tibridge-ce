@@ -229,6 +229,7 @@ func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Tas
 		ID: config.ID, Name: strings.TrimSpace(config.Name), Engine: source.Engine,
 		SourceDataSourceID: source.SourceDataSourceID, TargetDataSourceID: source.TargetDataSourceID,
 		MySQLFailoverServerUUIDs: source.MySQLFailoverServerUUIDs,
+		PGOrderedCommit:          source.PGOrderedCommit,
 		Source:                   source.Source, Target: source.Target, TestOnly: true,
 		CompareIntervalMinutes: 0, ExactNumbers: source.ExactNumbers,
 		ErrorStuckMinutes: source.ErrorStuckMinutes, SnapshotSpeed: source.SnapshotSpeed, SnapshotConcurrency: source.SnapshotConcurrency, SnapshotSliceRows: source.SnapshotSliceRows, SchemaRecovery: source.SchemaRecovery,

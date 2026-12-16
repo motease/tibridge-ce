@@ -301,9 +301,15 @@ func sinkEnv(engine string) string {
 	}
 }
 
-func snapshotSpeedArgs(speed string) []string {
-	_, _, splitRows := sinkWriteProfile(speed)
-	args := []string{"--txn-split-rows", strconv.Itoa(splitRows)}
+func snapshotSpeedArgs(t Task) []string {
+	speed := t.SnapshotSpeed
+	var args []string
+	if t.PGOrderedCommit {
+		args = []string{"--pg-ordered-commit", "--txn-split-rows", "0", "--txn-split-bytes", "0"}
+	} else {
+		_, _, splitRows := sinkWriteProfile(speed)
+		args = []string{"--txn-split-rows", strconv.Itoa(splitRows)}
+	}
 	switch speed {
 	case "low":
 		return append(args, "--snapshot-batch-pause", "250ms", "--snapshot-object-pause", "2s", "--max-inflight-bytes", "67108864")
@@ -484,7 +490,7 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 		if targetEngine(t) == "oracle" {
 			args = append(args, "--checkpoint-schema", targetCheckpointSchema(t))
 		}
-		args = append(args, snapshotSpeedArgs(t.SnapshotSpeed)...)
+		args = append(args, snapshotSpeedArgs(t)...)
 		args = append(args, snapshotConcurrencyArgs(t, snapshotWorkerFlag(t.Engine, "sync"))...)
 		if CommunityEdition && kind == "table" {
 			// The core appliers own the snapshot and its matching log start.
@@ -689,7 +695,7 @@ func (r *runner) watermarkCommand(t Task, kind string) (*exec.Cmd, error) {
 		"--source-id", t.Engine+":"+t.ID+":"+kind, "--applier-name", t.ID+"_"+kind,
 		"--log-file", r.store.path(t.ID, kind+".log"))
 	args = append(args, r.committedWriteCounterArgs(t, kind, args[1], args[2])...)
-	args = append(args, snapshotSpeedArgs(t.SnapshotSpeed)...)
+	args = append(args, snapshotSpeedArgs(t)...)
 	args = append(args, snapshotConcurrencyArgs(t, snapshotWorkerFlag(args[1], args[2]))...)
 	args = append(args, snapshotSliceRowsArgs(t)...)
 	if kind == "table" && watermarkHandoff(t) {
@@ -801,6 +807,12 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	}()
 	prepareCtx, prepareCancel := context.WithTimeout(ctx, taskPreflightBudget(t))
 	defer prepareCancel()
+	// Check before target setup, which can execute user-provided DDL.
+	if t.PGOrderedCommit {
+		if err := checkPGOrderedCommitEngine(prepareCtx, r.cdc); err != nil {
+			return err
+		}
+	}
 	if err := r.prepareTaskCheckpoint(prepareCtx, t); err != nil {
 		return err
 	}

@@ -107,6 +107,9 @@ func taskBinaryChecks(ctx context.Context, binary string, task Task) (checks []C
 		}
 	}
 	required.sync = append(required.sync, "error-stuck-duration")
+	if task.PGOrderedCommit {
+		required.sync = append(required.sync, pgOrderedCommitFlags...)
+	}
 	if task.Engine == "mysql" && (CommunityEdition && taskHasKind(task, "table") || task.MySQLFailoverServerUUIDs != "") {
 		required.sync = append(required.sync, "mysql-consistent-snapshot")
 		if task.MySQLFailoverServerUUIDs != "" {
@@ -159,7 +162,7 @@ func taskBinaryChecks(ctx context.Context, binary string, task Task) (checks []C
 	check := func(command string, requiredFlags []string) Check {
 		name := fmt.Sprintf("TiCDC %s %s", task.Engine, command)
 		probe := sourceCommandHelp
-		if task.Engine == "oracle" {
+		if task.Engine == "oracle" || (task.PGOrderedCommit && command == "sync") {
 			probe = sourceCommandOptions
 		}
 		if err := probe(ctx, binary, task.Engine, command, requiredFlags...); err != nil {

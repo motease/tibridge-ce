@@ -315,6 +315,12 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 			}
 		}
 	}
+	ordered, orderedMode := a.sink.(interface {
+		SubmitOrdered(context.Context, *commonEvent.DMLEvent, uint64) error
+	})
+	if orderedMode && len(events) > 1 {
+		return 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("cannot submit a split transaction to the ordered sink")
+	}
 	var rows uint64
 	for _, ev := range events {
 		if a.cfg.TargetWriteGuard != nil {
@@ -346,7 +352,13 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 			onFlush()
 		})
 		rows += n
-		a.sink.AddDMLEvent(ev)
+		if orderedMode {
+			if err := ordered.SubmitOrdered(ctx, ev, txn.CommitSeq); err != nil {
+				return 0, err
+			}
+		} else {
+			a.sink.AddDMLEvent(ev)
+		}
 	}
 	if a.cfg.AtomicApply != nil {
 		rows = uint64(len(txn.Rows))

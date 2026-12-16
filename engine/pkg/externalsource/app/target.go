@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -674,7 +675,25 @@ func newSink(ctx context.Context, o *Options, cfg *config.ChangefeedConfig, id c
 	if o.target().mysql() {
 		switch config.GetScheme(u) {
 		case config.MySQLScheme, config.MySQLSSLScheme, config.TiDBScheme, config.TiDBSSLScheme:
-			return mysqlsink.New(ctx, id, cfg, u, common.DefaultKeyspaceID)
+			if !o.Postgres.OrderedCommit {
+				return mysqlsink.New(ctx, id, cfg, u, common.DefaultKeyspaceID)
+			}
+			mapping, err := os.ReadFile(o.MappingFile)
+			if err != nil {
+				return nil, err
+			}
+			identity := strings.Join([]string{o.SourceID, o.ApplierName, o.Postgres.Address, o.Postgres.Database, o.Postgres.Slot, string(mapping)}, "\x00")
+			digest := sha256.Sum256([]byte(identity))
+			s, err := mysqlsink.New(ctx, id, cfg, u, common.DefaultKeyspaceID)
+			if err != nil {
+				return nil, err
+			}
+			ordered, err := s.Ordered(ctx, o.CheckpointSchema, hex.EncodeToString(digest[:]))
+			if err != nil {
+				s.Close()
+				return nil, err
+			}
+			return ordered, nil
 		default:
 			return nil, errors.ErrSinkURIInvalid.GenWithStackByArgs(util.MaskSensitiveDataInURIForError(cfg.SinkURI))
 		}

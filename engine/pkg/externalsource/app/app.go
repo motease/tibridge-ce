@@ -1252,6 +1252,9 @@ func pipelineMapping(o *Options, ext Extension) (*externalsource.MappingConfig, 
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if o.Postgres.OrderedCommit && (!o.target().mysql() || len(mapping.Tables) != 1) {
+		return nil, nil, nil, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("ordered commit requires one PostgreSQL base table and a TiDB target")
+	}
 	router, err := externalsource.NewRouter(mapping)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1791,6 +1794,9 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		keyConv.Rounded = nil
 		wmSource.TargetKeys = &watermarkTargetKeys{db: db, ts: o.target(), router: router, tables: schemas, conv: &keyConv}
 	}
+	if o.Postgres.OrderedCommit && (o.Source != SourcePostgres || !o.target().mysql() || len(mapping.Tables) != 1 || o.TxnSplitRows != 0 || o.TxnSplitBytes != 0 || o.SchemaRecovery == schemaRecoveryFollow || o.SnapshotMode == SnapshotTruncate || capture.Wrap != nil || atomicApply != nil) {
+		return false, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("ordered commit requires one PostgreSQL base table, TiDB, no transaction splitting, no rebuild")
+	}
 	builder := externalsource.NewBuilder(router, schemas, conv, mapping.SchemaDrift, o.TxnSplitRows)
 	builder.RuntimePolicies = o.RuntimePolicies
 	builder.SetRowErrors(o.RowErrors)
@@ -2101,6 +2107,12 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 }
 
 func (o *Options) complete() error {
+	// Reject static conflicts before preparing any source or target state.
+	// A new snapshot can truncate its target before the sink is constructed.
+	if o.Postgres.OrderedCommit && (o.Source != SourcePostgres || o.SnapshotMode == SnapshotTruncate ||
+		o.TxnSplitRows != 0 || o.TxnSplitBytes != 0 || o.SchemaRecovery == schemaRecoveryFollow) {
+		return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("ordered commit requires one PostgreSQL base table, TiDB, no transaction splitting, no rebuild")
+	}
 	if o.Source == retiredSharedLogMiner {
 		return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("shared-logminer is EE-only; restore the original edition to resume")
 	}

@@ -1,6 +1,6 @@
 # 使用 TiBridge CE 从 SQL Server 迁移到 TiDB
 
-本文以订单库为例，把 SQL Server 数据库 `sales_sql` 中的 `[TBC1201E7A4].[orders]` 迁到 TiDB 的 `sales_mig.orders`。TiBridge CE 的 Engine 和 Web 已在 SQL Server 2022 Developer（`16.0.4255.1`）与 TiDB 8.5.8 之间验证过普通表同步。[Engine 验证记录](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/COMPATIBILITY.md) · [Web 验证记录](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/web/COMPATIBILITY.md)
+本文以订单库为例，把 SQL Server 数据库 `sales_sql` 中的 `[TBC1201E7A4].[orders]` 迁到 TiDB 的 `sales_mig.orders`。
 
 **迁移期间还要接单，选日志 CDC。** TiBridge 先复制已有订单，再把复制期间和后续提交的新增、修改、删除写入 TiDB。应用可以继续写 SQL Server，等到切换前再停写核对。
 
@@ -12,13 +12,13 @@
 
 在 SQL Server 上，**变更数据捕获（CDC）** 负责从事务日志提取行变更。本例由 SQL Server Agent 调度捕获作业，把变更和事务提交时的日志序列号（LSN）写入 CDC 变更表。TiBridge Engine 通过 SQL 连接读取业务表和变更表。
 
-任务启动时，Engine 先根据 CDC 已捕获的最大 LSN 和各表捕获实例的有效起点确定起始 LSN，再按主键分块复制订单。各批数据的读取时间可能不同。例如，某笔订单在扫描前刚改过金额，全量读到的可能已经是新值。全量结束后，Engine 仍会从起始 LSN 之后按提交顺序回放变更，按键处理两次读到的同一笔订单。因此，**全量完成后还要等增量追平，才能做最终核对**。[起始 LSN 的确定](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/setup.go) · [分块复制](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/snapshot.go) · [增量读取](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/stream.go)
+任务启动时，Engine 先根据 CDC 已捕获的最大 LSN 和各表捕获实例的有效起点确定起始 LSN，再按主键分块复制订单。各批数据的读取时间可能不同。例如，某笔订单在扫描前刚改过金额，全量读到的可能已经是新值。全量结束后，Engine 仍会从起始 LSN 之后按提交顺序回放变更，按键处理两次读到的同一笔订单。因此，**全量完成后还要等增量追平，才能做最终核对**。
 
 ## 1. 核对表结构
 
 优先选择有主键或稳定、非空唯一键的普通表。迁移期间暂停所选表的 DDL。盘点应用依赖的存储过程、触发器、视图、SQL Server Agent 业务作业和 T-SQL 查询，分别安排改造和验证。
 
-下表列出常用字段的自动建表结果。试迁时，用业务数据分别检查全量值和更新后的值。[SQL Server 类型映射](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/schema.go)
+下表列出常用字段的自动建表结果。试迁时，用业务数据分别检查全量值和更新后的值。
 
 | SQL Server 声明 | TiDB 建表结果 | 核对要点 |
 | --- | --- | --- |
@@ -53,7 +53,7 @@ GO
 
 ## 2. 环境准备
 
-在能连接两端数据库的 Linux 主机上部署 TiBridge CE。示例使用 `v1.1.0` 和内置 SQLite 元数据库，SQL Server 监听 `1433`，TiDB SQL 服务监听 `4000`。当前 Web 连接 SQL Server 时设置了 `encrypt=disable`，请在受控网络中部署。使用 Docker 时还需确认容器能解析并访问两个数据库地址。[Web 源库连接实现](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/web/backend/internal/ticdc/database.go)
+在能连接两端数据库的 Linux 主机上部署 TiBridge CE。示例使用 `v1.1.0` 和内置 SQLite 元数据库，SQL Server 监听 `1433`，TiDB SQL 服务监听 `4000`。当前 Web 连接 SQL Server 时设置了 `encrypt=disable`，请在受控网络中部署。使用 Docker 时还需确认容器能解析并访问两个数据库地址。
 
 ### 方式一：使用 Linux 二进制包（bin）
 
@@ -134,8 +134,7 @@ GRANT CREATE, ALTER, SELECT, INSERT, UPDATE, DELETE
 ON sales_mig.* TO 'tibridge_writer'@'192.0.2.10';
 ```
 
-**使用已有表。** DBA 先准备好结构兼容的空表，再逐表授权。`SELECT` 用于核对目标数据。即使业务表已经建好，检查点库仍需保留 `CREATE` 权限。[检查点表实现](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/checkpoint.go)
-
+**使用已有表。** DBA 先准备好结构兼容的空表，再逐表授权。`SELECT` 用于核对目标数据。即使业务表已经建好，检查点库仍需保留 `CREATE` 权限。
 ```sql
 GRANT SELECT, INSERT, UPDATE, DELETE
 ON sales_mig.orders TO 'tibridge_writer'@'192.0.2.10';
@@ -165,7 +164,7 @@ GO
 
 ### 开启库级和表级 CDC
 
-**可以只给一个业务库开启 CDC。** 本例只在 `sales_sql` 启用数据库级 CDC，并为订单表创建捕获实例。TiBridge Web 会检查日志 CDC 采集账号是否具备源库 `db_owner` 权限，以便管理表级捕获实例。这个角色对整个 `sales_sql` 生效，即使任务只勾选一张表，账号仍拥有该库的管理权限。[Web 启动预检](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/web/backend/internal/ticdc/database.go) · [Microsoft 库级和表级 CDC 说明](https://learn.microsoft.com/zh-cn/sql/relational-databases/track-changes/enable-and-disable-change-data-capture-sql-server?view=sql-server-ver16)
+**可以只给一个业务库开启 CDC。** 本例只在 `sales_sql` 启用数据库级 CDC，并为订单表创建捕获实例。TiBridge Web 会检查日志 CDC 采集账号是否具备源库 `db_owner` 权限，以便管理表级捕获实例。这个角色对整个 `sales_sql` 生效，即使任务只勾选一张表，账号仍拥有该库的管理权限。 [Microsoft 库级和表级 CDC 说明](https://learn.microsoft.com/zh-cn/sql/relational-databases/track-changes/enable-and-disable-change-data-capture-sql-server?view=sql-server-ver16)
 
 **检查版本和 Agent。** DBA 在 SSMS 中执行以下查询。Express 和 LocalDB 无法运行这条日志 CDC 链路。Standard 版至少需要 SQL Server 2016 SP1。确认 SQL Server Agent 正在运行，建议设为自动启动。
 
@@ -190,7 +189,7 @@ IF IS_ROLEMEMBER(N'db_owner', N'tibridge_capture') = 0
 GO
 ```
 
-**检查活动事务和服务状态。** 以下为 SQL Server 2022 的服务器级诊断权限，分别用于查看 Agent 服务和活动事务。SQL Server 2019 及更早版本按需授予 `VIEW SERVER STATE`。若未授予这些权限，DBA 需自行核实 Agent 状态，并确认启用 CDC 前已开始的写事务都已结束，再启动迁移。跨越启用时刻的事务可能只有后半段变更被捕获。[采集启动检查](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/setup.go)
+**检查活动事务和服务状态。** 以下为 SQL Server 2022 的服务器级诊断权限，分别用于查看 Agent 服务和活动事务。SQL Server 2019 及更早版本按需授予 `VIEW SERVER STATE`。若未授予这些权限，DBA 需自行核实 Agent 状态，并确认启用 CDC 前已开始的写事务都已结束，再启动迁移。跨越启用时刻的事务可能只有后半段变更被捕获。
 
 ```sql
 USE [master];
@@ -219,7 +218,7 @@ END;
 GO
 ```
 
-Engine 逐笔读取变更，示例按项目实库用例设置 `@supports_net_changes = 0`。向导为有主键的表生成的脚本设为 `1`，会额外提供净变更查询。两种设置都能查询全部变更，每张源表最多有两个捕获实例。[项目实库用例](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/tests/ce/ordinary-tables/smoke.py) · [Microsoft 捕获实例参数](https://learn.microsoft.com/zh-cn/sql/relational-databases/system-stored-procedures/sys-sp-cdc-enable-table-transact-sql?view=sql-server-ver16)
+Engine 逐笔读取变更，示例按项目实库用例设置 `@supports_net_changes = 0`。向导为有主键的表生成的脚本设为 `1`，会额外提供净变更查询。两种设置都能查询全部变更，每张源表最多有两个捕获实例。
 
 ### 检查捕获进度和保留时间
 
@@ -265,7 +264,7 @@ GO
 
 ![将 SQL Server 的 TBC1201E7A4.orders 映射到 TiDB 的 sales_mig.orders。](images/sqlserver-table-mapping.zh.png)
 
-日志 CDC 任务可在此展开 **SQL Server 开启项与授权 SQL**，点击 **下载 .sql**，把按当前表清单生成的脚本交给 DBA。登录名需提前创建。用 `sysadmin` 在 SSMS 原样执行下载的脚本，默认只检测权限。按 `MISSING` 和 `NOTE` 逐项处理后再复检。页面下方的 **配置与最小授权 SQL** 包含实际授权和开通操作，执行前先核对库名、账号和表名。[检测脚本生成逻辑](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/web/frontend/src/sync/mssql-grant-script.ts)
+日志 CDC 任务可在此展开 **SQL Server 开启项与授权 SQL**，点击 **下载 .sql**，把按当前表清单生成的脚本交给 DBA。登录名需提前创建。用 `sysadmin` 在 SSMS 原样执行下载的脚本，默认只检测权限。按 `MISSING` 和 `NOTE` 逐项处理后再复检。页面下方的 **配置与最小授权 SQL** 包含实际授权和开通操作，执行前先核对库名、账号和表名。
 
 ![SQL Server 开启项与授权 SQL 页面，包含预检清单、权限检测脚本下载入口和只读检查 SQL。](images/sqlserver-cdc-grants.zh.png)
 
@@ -317,7 +316,7 @@ FROM tidb_cdc.external_source_checkpoint
 WHERE applier_name = '<进程名>';
 ```
 
-全量期间 `position_file` 以 `snapshot/` 开头。进入常规增量阶段后，格式为 `恢复分支 GUID/提交 LSN`。取末尾 20 位十六进制数，与上面删除操作的 `__$start_lsn` 去掉 `0x` 后比较。两者必须来自同一数据库、同一恢复分支。检查点达到或超过该 LSN，且 TiDB 已查不到订单 `900001`，才算验证了最后这次删除。[检查点格式](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/position.go) · [SQL Server → TiDB 实库演练](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/tests/ce/ordinary-tables/README.md#sql-server--tidb)
+全量期间 `position_file` 以 `snapshot/` 开头。进入常规增量阶段后，格式为 `恢复分支 GUID/提交 LSN`。取末尾 20 位十六进制数，与上面删除操作的 `__$start_lsn` 去掉 `0x` 后比较。两者必须来自同一数据库、同一恢复分支。检查点达到或超过该 LSN，且 TiDB 已查不到订单 `900001`，才算验证了最后这次删除。
 
 ## 5. 停写、核对和切换
 
@@ -337,4 +336,4 @@ WHERE applier_name = '<进程名>';
 | 任务一直显示等待 LSN | 查看 Agent 服务、捕获作业历史和 `sys.dm_cdc_errors`。新建实例需要等待首次扫描。已有业务变更却看不到捕获进度时，先处理捕获作业错误。 |
 | 提示等待捕获空位 | 在任务详情核对同一表的两个捕获实例及使用者。已停止的进程也可能需要原实例恢复，确认所有使用者都已退出且无需续跑后再回收。 |
 | 短时断网，或重启后提示 CDC 历史缺失 | 保留任务目录、检查点和原捕获实例。连接恢复且历史完整时，从原任务恢复。如果检查点之后需要读取的第一条 LSN 已早于捕获实例的 `min_lsn`，增加保留时间也找不回已清理的数据。确认目标表处理方式后重新全量。 |
-| 表没有可靠唯一键 | 优先补齐稳定键。若选择按整行内容生成行键，先由 DBA 评估并开启 `ALLOW_SNAPSHOT_ISOLATION`，再验证全量期间的并发写入。未启用时，同一行可能被全量和增量重复写入。[整行键处理](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/engine/pkg/externalsource/mssqlcdc/gate.go) |
+| 表没有可靠唯一键 | 优先补齐稳定键。若选择按整行内容生成行键，先由 DBA 评估并开启 `ALLOW_SNAPSHOT_ISOLATION`，再验证全量期间的并发写入。未启用时，同一行可能被全量和增量重复写入。 |

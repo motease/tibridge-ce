@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="812" viewBox="0 0 1280 812" role="img" aria-labelledby="title desc">
+  <title id="title">TiBridge CE 系统架构</title>
+  <desc id="desc">Web 负责连接、预检和任务管理。外部源库的数据由 Engine 直接采集、映射并写入目标库，图中以 TiDB 为目标。TiDB 作为源库时，在固定 TSO 读取全量，再由 TiCDC 从同一位置接续增量。</desc>
+  <defs>
+    <marker id="flow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#008478"/></marker>
+    <marker id="control" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 10 5 0 10Z" fill="#55749c"/></marker>
+    <marker id="light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#94ecda"/></marker>
+    <g id="db" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round">
+      <ellipse cx="15" cy="6" rx="13" ry="5"/><path d="M2 6v19c0 7 26 7 26 0V6M2 15c0 7 26 7 26 0"/>
+    </g>
+    <style>
+      text{font-family:"Segoe UI","Microsoft YaHei","Noto Sans CJK SC","PingFang SC",sans-serif;fill:#153444}
+      .title{font-weight:700;font-size:31px}.head{font-size:25px;font-weight:700}.label{font-size:22px;font-weight:650}
+      .desc{font-size:18px;fill:#425e6b}.small{font-size:17px;fill:#446185}.white{fill:#fff}.mint{fill:#a9f1e3}
+      .mid{text-anchor:middle}.teal{fill:#006d65}.panel{fill:#f5f9fa;stroke:#cddfe3;stroke-width:1.5}
+      .ctrl{stroke:#55749c;stroke-width:2.5;fill:none;stroke-dasharray:7 5;marker-end:url(#control)}
+      .data{stroke:#008478;stroke-width:3.5;fill:none;marker-end:url(#flow)}
+      .inside{stroke:#94ecda;stroke-width:2.6;fill:none;marker-end:url(#light)}
+    </style>
+  </defs>
+  <rect width="1280" height="812" rx="18" fill="#fff"/>
+  <text x="30" y="49" class="title">TiBridge CE 系统架构</text>
+  <path d="M884 39h45" class="data"/><text x="944" y="45" class="desc">数据流</text>
+  <path d="M1045 39h45" class="ctrl"/><text x="1106" y="45" class="desc">任务控制与状态</text>
+
+  <!-- The Web process manages jobs and metadata. Table data bypasses it. -->
+  <rect x="30" y="79" width="314" height="111" rx="13" fill="#f3f6fc" stroke="#cad9eb"/>
+  <g transform="translate(53 104)" fill="none" stroke="#496b99" stroke-width="2.3">
+    <rect y="1" width="34" height="26" rx="4"/><path d="M0 9h34M6 5h3m3 0h3"/>
+  </g>
+  <text x="100" y="127" class="head">浏览器</text>
+  <text x="52" y="164" class="desc">配置连接、选表、查看进度</text>
+  <path d="M350 134H404" class="ctrl" marker-start="url(#control)"/>
+  <rect x="410" y="79" width="460" height="111" rx="13" fill="#edf3fd" stroke="#b5cbe7"/>
+  <text x="640" y="126" class="head mid">TiBridge Web</text>
+  <text x="640" y="164" class="desc mid">权限预检　任务管理　运行监控　数据校验</text>
+  <path d="M876 134H930" class="ctrl" marker-start="url(#control)"/>
+  <rect x="936" y="79" width="314" height="111" rx="13" fill="#f3f6fc" stroke="#cad9eb"/>
+  <use href="#db" x="959" y="102" color="#496b99"/>
+  <text x="1003" y="127" class="head">Web 元数据库</text>
+  <text x="958" y="164" class="desc">SQLite / MySQL / PostgreSQL</text>
+  <path d="M505 192V252" class="ctrl"/><text x="520" y="229" class="small">启停与配置</text>
+  <path d="M680 256V196" class="ctrl"/><text x="695" y="229" class="small">状态与日志</text>
+
+  <!-- The four external adapters share the mapping and apply pipeline. -->
+  <rect x="30" y="260" width="314" height="366" rx="15" class="panel"/>
+  <use href="#db" x="52" y="279" color="#007c72"/>
+  <text x="97" y="304" class="head">外部源库</text>
+  <path d="M52 325h270M52 399h270M52 472h270M52 545h270" fill="none" stroke="#d5e3e6"/>
+  <text x="54" y="354" class="label">MySQL</text>
+  <text x="54" y="381" class="desc">InnoDB 快照 · ROW binlog</text>
+  <text x="54" y="428" class="label">Oracle</text>
+  <text x="54" y="455" class="desc">Flashback · LogMiner</text>
+  <text x="54" y="501" class="label">PostgreSQL</text>
+  <text x="54" y="528" class="desc">逻辑复制 · pgoutput 内置插件</text>
+  <text x="54" y="574" class="label">SQL Server</text>
+  <text x="54" y="601" class="desc">分块读表 · CDC 变更表</text>
+  <path d="M345 442H402" class="data"/>
+
+  <rect x="410" y="260" width="460" height="366" rx="15" fill="#103c48"/>
+  <text x="434" y="306" class="head white">TiBridge Engine</text>
+  <text x="844" y="305" class="desc mint" text-anchor="end">支持独立 CLI</text>
+  <rect x="434" y="330" width="196" height="74" rx="8" fill="#e8f9f6"/>
+  <rect x="650" y="330" width="196" height="74" rx="8" fill="#e8f9f6"/>
+  <text x="532" y="361" class="label teal mid">全量读取</text>
+  <text x="532" y="387" class="desc mid">分批复制存量数据</text>
+  <text x="748" y="361" class="label teal mid">增量采集</text>
+  <text x="748" y="387" class="desc mid">接收已提交的变更</text>
+  <path d="M532 405v13h216v-13" fill="none" stroke="#94ecda" stroke-width="2.6"/>
+  <path d="M640 418v16" class="inside"/>
+  <rect x="434" y="439" width="412" height="61" rx="8" fill="#fff"/>
+  <text x="640" y="477" class="label mid">表与列映射　·　数据类型转换</text>
+  <path d="M640 501v25" class="inside"/>
+  <rect x="434" y="531" width="412" height="70" rx="8" fill="#fff"/>
+  <text x="640" y="574" class="label mid">写入目标库　·　确认提交进度</text>
+  <path d="M847 566h54V395h28" class="data"/>
+  <path d="M901 566h28" class="data"/>
+  <circle cx="901" cy="566" r="4.5" fill="#008478"/>
+
+  <rect x="936" y="260" width="314" height="366" rx="15" fill="#f0faf7" stroke="#bdded6" stroke-width="1.5"/>
+  <use href="#db" x="958" y="279" color="#007c72"/>
+  <text x="1002" y="304" class="head">目标库</text>
+  <text x="1227" y="303" class="desc teal" text-anchor="end">以 TiDB 为例</text>
+  <rect x="958" y="331" width="270" height="121" rx="10" fill="#fff" stroke="#cee6de"/>
+  <text x="979" y="368" class="label teal">业务表</text>
+  <text x="979" y="402" class="desc">初始装载与后续增删改</text>
+  <text x="979" y="429" class="desc">按映射写入目标列</text>
+  <rect x="958" y="478" width="270" height="123" rx="10" fill="#fff" stroke="#cee6de"/>
+  <text x="979" y="517" class="label teal">检查点</text>
+  <text x="979" y="551" class="desc">记录可恢复的源端位点</text>
+  <text x="979" y="578" class="desc">默认库名为 tidb_cdc</text>
+
+  <!-- TiDB upstream uses native bootstrap and changefeed rather than the external adapters. -->
+  <path d="M30 655h1220" stroke="#cbdde0" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <rect x="30" y="681" width="314" height="105" rx="12" class="panel"/>
+  <text x="187" y="723" class="head mid">TiDB 作源库</text>
+  <text x="187" y="758" class="desc mid">固定 TSO 读取全量</text>
+  <path d="M345 734h57" class="data"/>
+  <rect x="410" y="681" width="460" height="105" rx="12" fill="#e8f7f4" stroke="#b8ded5"/>
+  <text x="640" y="723" class="head mid teal">TiDB 原生同步</text>
+  <text x="640" y="758" class="desc mid">TiCDC 从同一 TSO 接续增量</text>
+  <path d="M871 734h57" class="data"/>
+  <rect x="936" y="681" width="314" height="105" rx="12" class="panel"/>
+  <text x="1093" y="723" class="label mid">MySQL / PostgreSQL</text>
+  <text x="1093" y="757" class="label mid">Oracle / SQL Server</text>
+</svg>

@@ -16,6 +16,18 @@
 | TiDB → Oracle | 8.5.8 → Free 23.26.3.0.0 | `NUMBER(10,0)` 主键、`VARCHAR2(32 CHAR)`、`NUMBER(18,5)`、`RAW(8)`。预建空表，使用明确的 PDB 服务及 `oracle-strict=true`。 |
 | TiDB → SQL Server | 8.5.8 → 2022 Developer `16.0.4255.1` | `INT` 主键、`NVARCHAR(64)`、`DECIMAL(12,2)`、`VARBINARY(16)`。预建空表，URI 显式提供目录原名 `database`。 |
 
+## 自动建表时的列默认值
+
+普通表全量和日志同步按最终映射的列名、类型和目标库能力转换默认值。自动建表前会先检查同一批映射表。发现无法保留的默认值时，预检会列出表、列、默认值和原因。可调整列映射，或提供目标库建表 SQL。使用已有表或预置 SQL 时，列默认值由用户维护。已有恢复点的任务不会在续传时补写默认值。
+
+命令行可在 `sync` 或 `snapshot` 原有参数上加 `--create-target-tables --check-defaults-only`，只检查建表转换。TiDB 到 TiDB 的原生日志同步直接沿用源表定义。
+
+如已核对业务影响，可在 **任务配置 → 目标表准备方式** 勾选 **允许此任务有损转换默认值**，命令行对应 `--allow-default-loss`。该选项默认关闭，仅允许以下处理，其他不支持的表达式仍会报错。
+
+- 目标不支持文本常量默认值时，省略相应的 `TEXT` 系列列默认值。应用直接写入目标表时需显式传值。
+- Oracle 的 `VARCHAR2` 列允许空字符串转为 `NULL` 时，可同步为可空列并使用 `DEFAULT NULL`。行键和严格写入检查仍然生效。
+- MySQL 兼容目标不支持 UTC 时间表达式时，可使用 `CURRENT_TIMESTAMP`。依赖该默认值的写入连接应使用 UTC 时区。
+
 ## 配置及连接
 
 - 使用显式可靠键、兼容的目标表结构和已验证的列类型。暂停源表结构变更和目标外部写入。应用可能分批可见，核对和修复应选择可比时点并确认权威端。SQL Server 稳定结构模式使用 `--schema-recovery=off --mssql-added-columns=stop` 与 `schema_drift=block`。

@@ -53,7 +53,7 @@ func (c *Controller) PrepareResync(id string) (ResyncPlan, error) {
 	if err != nil {
 		return ResyncPlan{}, err
 	}
-	if err := c.checkResyncNumericDDL(context.Background(), task); err != nil {
+	if err := c.checkResyncDDL(context.Background(), task); err != nil {
 		return ResyncPlan{}, err
 	}
 	targets := resyncTargets(task)
@@ -147,7 +147,14 @@ func (c *Controller) Resync(id string, request ResyncRequest) error {
 	return nil
 }
 
-func (c *Controller) checkResyncNumericDDL(ctx context.Context, task Task) error {
+func (c *Controller) checkResyncDDL(ctx context.Context, task Task) error {
+	ctx, cancel := context.WithTimeout(ctx, taskPreflightBudget(task))
+	defer cancel()
+	if usesDefaultConversion(task) {
+		if err := c.runner.checkTableDefinitions(ctx, task, "--check-defaults-only"); err != nil {
+			return fmt.Errorf("重新全量前无法确认目标表可重建：%w", err)
+		}
+	}
 	if !oracleSQLServerAutoTarget(task) {
 		return nil
 	}
@@ -157,8 +164,6 @@ func (c *Controller) checkResyncNumericDDL(ctx context.Context, task Task) error
 	}
 	source := task.Source
 	source.Password = string(password)
-	ctx, cancel := context.WithTimeout(ctx, taskPreflightBudget(task))
-	defer cancel()
 	// Every mapped table is recreated, even if it can be used as-is today.
 	if check := oracleSQLServerNumericCheck(ctx, task, source, task.Objects); !check.OK {
 		return fmt.Errorf("重新全量前无法确认目标表可重建: %s", check.Detail)
@@ -176,17 +181,18 @@ func randomResyncToken() (string, error) {
 
 func resyncFingerprint(task Task) string {
 	data, _ := json.Marshal(struct {
-		ID              string
-		Name            string
-		State           string
-		Engine          string
-		TargetEngine    string
-		Source          Endpoint
-		Target          Endpoint
-		Objects         []Object
-		TargetTableMode string
-		TargetTableDDL  string
-	}{task.ID, task.Name, task.State, task.Engine, targetEngine(task), task.Source, task.Target, task.Objects, task.TargetTableMode, task.TargetTableDDL})
+		ID               string
+		Name             string
+		State            string
+		Engine           string
+		TargetEngine     string
+		Source           Endpoint
+		Target           Endpoint
+		Objects          []Object
+		TargetTableMode  string
+		TargetTableDDL   string
+		AllowDefaultLoss bool
+	}{task.ID, task.Name, task.State, task.Engine, targetEngine(task), task.Source, task.Target, task.Objects, task.TargetTableMode, task.TargetTableDDL, task.AllowDefaultLoss})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -289,7 +295,7 @@ func (c *Controller) checkPostgresResyncPeer(ctx context.Context, db targetQueri
 }
 
 func (c *Controller) executeResync(ctx context.Context, task Task, challenge resyncChallenge) error {
-	if err := c.checkResyncNumericDDL(ctx, task); err != nil {
+	if err := c.checkResyncDDL(ctx, task); err != nil {
 		return err
 	}
 	db, err := c.openResyncTarget(ctx, task)

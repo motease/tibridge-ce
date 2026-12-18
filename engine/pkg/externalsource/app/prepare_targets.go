@@ -161,7 +161,7 @@ func prepareMySQLTargetTablesOnly(ctx context.Context, o *Options, target *sql.D
 		if err != nil {
 			return err
 		}
-		return createMySQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), source, target, tables, mapping, router)
+		return createMySQLTargetTables(ctx, o, source, target, tables, mapping, router)
 	}
 	tables := make([]*mysqlbinlog.Table, len(sources))
 	if err := walkInitialStructures(ctx, mapping.Tables, "inspect", func(i int, rule externalsource.TableRule) error {
@@ -179,7 +179,7 @@ func prepareMySQLTargetTablesOnly(ctx context.Context, o *Options, target *sql.D
 	}); err != nil {
 		return err
 	}
-	return createMySQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), source, target, tables, mapping, router)
+	return createMySQLTargetTables(ctx, o, source, target, tables, mapping, router)
 }
 
 func prepareMSSQLTargetTablesOnly(ctx context.Context, o *Options, target *sql.DB,
@@ -223,7 +223,7 @@ func prepareMSSQLTargetTablesOnly(ctx context.Context, o *Options, target *sql.D
 	}); err != nil {
 		return err
 	}
-	return createMSSQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), source, target, tables, mapping, router, uniques)
+	return createMSSQLTargetTables(ctx, o, source, target, tables, mapping, router, uniques)
 }
 
 func mappedSources(mapping *externalsource.MappingConfig) ([]string, error) {

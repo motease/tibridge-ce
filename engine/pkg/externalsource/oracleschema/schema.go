@@ -455,6 +455,7 @@ var mysqlIdentityType = regexp.MustCompile(`(?i)^(tinyint|smallint|mediumint|int
 func CreateTableWithAttributes(schema, table string, cols []TargetColumn, key []string, indexes []initialddl.Index, attrs initialddl.Attributes) (string, error) {
 	noBackslash := attrs.NoBackslashEscapes
 	clauses := make([]string, len(cols))
+	var missingDefaults []string
 	var start uint64
 	names := make(map[string]bool, len(cols))
 	for i, c := range cols {
@@ -465,12 +466,14 @@ func CreateTableWithAttributes(schema, table string, cols []TargetColumn, key []
 		names[name] = true
 		a := c.Attributes
 		if a.DefaultOnNull {
-			return "", fmt.Errorf("column %s: DEFAULT ON NULL has no equivalent MySQL-compatible mapping", c.Name)
+			missingDefaults = append(missingDefaults, fmt.Sprintf("%s (%s) 源默认值 DEFAULT ON NULL %q（目标无法等价转换）", c.Name, c.Type, a.Default.Value))
+			continue
 		}
 		if a.Default.Kind != initialddl.NoDefault {
 			value, err := attrs.MySQLColumnDefault(c.Name, c.Type, a.Default)
 			if err != nil {
-				return "", fmt.Errorf("column %s: %w", c.Name, err)
+				missingDefaults = append(missingDefaults, fmt.Sprintf("%s (%s) 源默认值 %q（%v）", c.Name, c.Type, a.Default.Value, err))
+				continue
 			}
 			// MySQL requires matching fractional precision on temporal column defaults.
 			if strings.HasPrefix(value, "CURRENT_TIMESTAMP") {
@@ -533,6 +536,10 @@ func CreateTableWithAttributes(schema, table string, cols []TargetColumn, key []
 		if a.Comment != "" {
 			clauses[i] += " COMMENT " + initialddl.MySQLLiteral(a.Comment, noBackslash)
 		}
+	}
+	if len(missingDefaults) > 0 {
+		return "", fmt.Errorf("目标表 %s.%s 无法等价保留默认值：%s。请调整列映射或使用预置建表 SQL",
+			schema, table, strings.Join(missingDefaults, "、"))
 	}
 	ddl := renderCreateTable(schema, table, cols, key, indexes, clauses, attrs)
 	if start > 1 {

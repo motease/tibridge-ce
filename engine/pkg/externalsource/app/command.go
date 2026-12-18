@@ -114,7 +114,7 @@ func (c *Command) Execute(ctx context.Context, name string, ext Extension) error
 	// task a session serves, and a session that outlived its process.
 	c.Options.Oracle.Program = c.Options.ApplierName
 	return c.execute(ctx, name, func() error {
-		if c.Options.ValidateTargetTablesOnly || c.Options.PrepareTargetTablesOnly || c.Options.SelfHealPreflight {
+		if c.Options.CheckDefaultsOnly || c.Options.ValidateTargetTablesOnly || c.Options.PrepareTargetTablesOnly || c.Options.SelfHealPreflight {
 			return Run(ctx, &c.Options, ext)
 		}
 		if c.Options.ObjectWorkerParent > 0 {

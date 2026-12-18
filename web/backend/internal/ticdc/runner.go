@@ -480,7 +480,7 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 			args = append(args, "--object-failure-policy", "isolate", "--object-state-file", r.store.path(t.ID, kind+"-objects.json"), "--object-retry-file", r.store.path(t.ID, kind+"-object-retries.json"))
 		}
 		if targetTableMode(t) == TargetTableModeAuto {
-			args = append(args, "--create-target-tables")
+			args = append(args, autoCreateArgs(t)...)
 		}
 		args = append(args, "--progress-interval", "5s",
 			"--error-stuck-duration", fmt.Sprintf("%dm", t.ErrorStuckMinutes),
@@ -688,7 +688,7 @@ func (r *runner) watermarkCommand(t Task, kind string) (*exec.Cmd, error) {
 		}
 	}
 	if targetTableMode(t) == TargetTableModeAuto {
-		args = append(args, "--create-target-tables")
+		args = append(args, autoCreateArgs(t)...)
 	}
 	args = append(args, "--progress-interval", "5s",
 		"--error-stuck-duration", fmt.Sprintf("%dm", t.ErrorStuckMinutes),

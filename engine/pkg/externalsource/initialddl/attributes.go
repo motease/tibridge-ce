@@ -17,6 +17,7 @@ type Attributes struct {
 	Source               string // Source object used for reporting initial DDL omissions.
 	NoBackslashEscapes   bool   // Target session literal mode, set before rendering.
 	MySQLDefaults        MySQLDefaultSupport
+	AllowDefaultLoss     bool // Explicit consent for non-equivalent defaults during automatic DDL.
 	IgnoreIndexDirection bool // TiDB and MySQL 5.x accept DESC but store ascending index parts.
 	Comment              string
 	Columns              map[string]ColumnAttributes

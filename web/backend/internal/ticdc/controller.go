@@ -278,6 +278,7 @@ func (c *Controller) CloneTask(sourceID string, config CloneTaskConfig) (Task, e
 		return Task{}, err
 	}
 	clone := source
+	clone.AllowDefaultLoss = false
 	clone.SCNSync = nil
 	clone.ExchangeTypeResnapshot = false
 	clone.ID = config.ID

@@ -259,6 +259,8 @@ type Options struct {
 	// catalog and exits before opening or changing the capture checkpoint.
 	PrepareTargetTablesOnly  bool
 	ValidateTargetTablesOnly bool
+	CheckDefaultsOnly        bool
+	AllowDefaultLoss         bool
 	SelfHealPreflight        bool
 	SchemaRecovery           string
 	SchemaRecoveryTarget     string
@@ -945,19 +947,22 @@ func Run(ctx context.Context, o *Options, ext Extension) error {
 		}
 		return capture.fingerprintAdmission(ctx, false)
 	}
-	if o.ObjectFailurePolicy == "isolate" {
+	if o.ObjectFailurePolicy == "isolate" && !o.CheckDefaultsOnly {
 		return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("object isolation requires the command coordinator")
 	}
 	if err := o.complete(); err != nil {
 		return err
 	}
-	if o.ValidateTargetTablesOnly {
+	if o.CheckDefaultsOnly || o.ValidateTargetTablesOnly {
 		switch o.Source {
 		case SourceLogMiner, SourceMySQL, SourceMSSQL, SourcePostgres, SourceWatermark:
 		default:
-			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("source does not support --validate-target-tables-only")
+			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("source does not support target table preflight")
 		}
-		if !o.BaseTablesOnly || o.CreateTargetTables || o.PrepareTargetTablesOnly {
+		if o.CheckDefaultsOnly && (!o.BaseTablesOnly || !o.CreateTargetTables || o.PrepareTargetTablesOnly || o.ValidateTargetTablesOnly) {
+			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--check-defaults-only requires automatic creation of ordinary target tables")
+		}
+		if o.ValidateTargetTablesOnly && (!o.BaseTablesOnly || o.CreateTargetTables || o.PrepareTargetTablesOnly) {
 			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--validate-target-tables-only requires ordinary precreated targets")
 		}
 		mapping, router, ext, err := pipelineMapping(o, ext)
@@ -1359,11 +1364,18 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		return false, err
 	}
 	if recovery != nil {
-		var check func(context.Context, *externalsource.MappingConfig) error
-		if o.Source == SourceLogMiner {
-			check = func(ctx context.Context, mapping *externalsource.MappingConfig) error {
-				return oracleRecoverable(ctx, o, mapping)
+		check := func(ctx context.Context, mapping *externalsource.MappingConfig) error {
+			if o.Source == SourceLogMiner {
+				if err := oracleRecoverable(ctx, o, mapping); err != nil {
+					return err
+				}
 			}
+			if !o.CreateTargetTables || !o.BaseTablesOnly {
+				return nil
+			}
+			probe := *o
+			probe.CheckDefaultsOnly = true
+			return prepareTargetTablesOnly(ctx, &probe, mapping, router, ext)
 		}
 		if err := recovery.prepare(ctx, store, check); err != nil {
 			return false, err

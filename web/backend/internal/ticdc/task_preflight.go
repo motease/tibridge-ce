@@ -297,29 +297,31 @@ func (r *runner) capturePreflight(ctx context.Context, task Task) (Preflight, er
 		result.Checks = append(result.Checks, targetTableModeCheck(task))
 		result.Checks = append(result.Checks, checkNonTiDBTarget(ctx, task, source, target.Password, result.Checks)...)
 		result.Checks = append(result.Checks, r.existingStructureCheck(ctx, task)...)
-		redactChecks(result.Checks, target.Password)
-		return result, nil
-	}
-	result.Checks = append(result.Checks, tidbTargetCheck(ctx, target))
-	if ordinarySnapshot(task) && task.Engine == "tidb" {
-		if overlaps := sourceTargetOverlaps(task); len(overlaps) > 0 {
-			result.Checks = append(result.Checks, snapshotTiDBOverlapCheck(ctx, source, target, overlaps))
+	} else {
+		result.Checks = append(result.Checks, tidbTargetCheck(ctx, target))
+		if ordinarySnapshot(task) && task.Engine == "tidb" {
+			if overlaps := sourceTargetOverlaps(task); len(overlaps) > 0 {
+				result.Checks = append(result.Checks, snapshotTiDBOverlapCheck(ctx, source, target, overlaps))
+			}
 		}
-	}
-	if nativeTiDBTask(task) {
-		var sourceClusterID uint64
-		if result.TiDBNative != nil {
-			sourceClusterID = result.TiDBNative.SourceClusterID
+		if nativeTiDBTask(task) {
+			var sourceClusterID uint64
+			if result.TiDBNative != nil {
+				sourceClusterID = result.TiDBNative.SourceClusterID
+			}
+			result.Checks = append(result.Checks, tiDBTargetClusterCheck(ctx, task, target, sourceClusterID, r.store.path(task.ID, "tidb-native.json")))
 		}
-		result.Checks = append(result.Checks, tiDBTargetClusterCheck(ctx, task, target, sourceClusterID, r.store.path(task.ID, "tidb-native.json")))
+		result.Checks = append(result.Checks, targetTableModeCheck(task))
+		if targetTableMode(task) == TargetTableModeExisting && task.ObjectFailurePolicy != "isolate" {
+			result.Checks = append(result.Checks, tidbTargetTablesCheck(ctx, target, task))
+			result.Checks = append(result.Checks, r.existingStructureCheck(ctx, task)...)
+		}
+		result.Checks = append(result.Checks, exchangeTargetChecks(ctx, target, task)...)
+		result.Checks = append(result.Checks, quickTargetColumnChecks(ctx, target, task, result.Checks)...)
 	}
-	result.Checks = append(result.Checks, targetTableModeCheck(task))
-	if targetTableMode(task) == TargetTableModeExisting && task.ObjectFailurePolicy != "isolate" {
-		result.Checks = append(result.Checks, tidbTargetTablesCheck(ctx, target, task))
-		result.Checks = append(result.Checks, r.existingStructureCheck(ctx, task)...)
+	if usesDefaultConversion(task) && allChecksPass(result.Checks) {
+		result.Checks = append(result.Checks, r.targetDefaultCheck(ctx, task, target.Password))
 	}
-	result.Checks = append(result.Checks, exchangeTargetChecks(ctx, target, task)...)
-	result.Checks = append(result.Checks, quickTargetColumnChecks(ctx, target, task, result.Checks)...)
 	redactChecks(result.Checks, target.Password)
 	return result, nil
 }

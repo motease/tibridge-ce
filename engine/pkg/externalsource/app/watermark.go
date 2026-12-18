@@ -1017,7 +1017,7 @@ func createWatermarkTargetTables(ctx context.Context, o *Options, target *sql.DB
 			}
 			tables[i] = t
 		}
-		return createMySQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), src.DB, target, tables, mapping, router)
+		return createMySQLTargetTables(ctx, o, src.DB, target, tables, mapping, router)
 	case *watermark.MSSQL:
 		tables := make([]*mssqlcdc.Table, len(sources))
 		uniques := make(map[*mssqlcdc.Table][]mssqlcdc.UniqueIndex, len(sources))
@@ -1035,7 +1035,7 @@ func createWatermarkTargetTables(ctx context.Context, o *Options, target *sql.DB
 			}
 			tables[i] = t
 		}
-		return createMSSQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), src.DB, target, tables, mapping, router, uniques)
+		return createMSSQLTargetTables(ctx, o, src.DB, target, tables, mapping, router, uniques)
 	case *watermark.Postgres:
 		return createPostgresTargetTables(ctx, target, src.Config, src.Database, mapping, router, o, nil)
 	case *watermark.Oracle:

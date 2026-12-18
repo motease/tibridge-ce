@@ -49,6 +49,19 @@ func targetTableMode(task Task) string {
 	return mode
 }
 
+func usesDefaultConversion(task Task) bool {
+	// Native TiDB replication reuses and verifies the complete SHOW CREATE TABLE.
+	return targetTableMode(task) == TargetTableModeAuto && !(nativeTiDBTask(task) && targetEngine(task) == "tidb")
+}
+
+func autoCreateArgs(task Task) []string {
+	args := []string{"--create-target-tables"}
+	if usesDefaultConversion(task) && task.AllowDefaultLoss {
+		args = append(args, "--allow-default-loss")
+	}
+	return args
+}
+
 func validateTargetDDL(engine, mode, ddl string) error {
 	mode = normalizeTargetTableMode(mode)
 	if mode != TargetTableModeAuto && mode != TargetTableModeExisting && mode != TargetTableModeManaged {
@@ -478,6 +491,7 @@ func (r *runner) updateTargetTables(id string, config TargetTableConfig) (Task, 
 		}
 		task.TargetTableMode = mode
 		task.TargetTableDDL = strings.TrimSpace(config.DDL)
+		task.AllowDefaultLoss = usesDefaultConversion(*task) && config.AllowDefaultLoss
 		return validateTaskTarget(*task)
 	}); err != nil {
 		return Task{}, err
@@ -672,7 +686,7 @@ func (r *runner) existingStructureCheck(ctx context.Context, task Task) []Check 
 		return nil
 	}
 	check := Check{Name: "预建目标表结构"}
-	if err := r.validatePrecreatedTables(ctx, task); err != nil {
+	if err := r.checkTableDefinitions(ctx, task, "--validate-target-tables-only"); err != nil {
 		check.Detail = err.Error()
 	} else {
 		check.OK = true
@@ -681,7 +695,49 @@ func (r *runner) existingStructureCheck(ctx context.Context, task Task) []Check 
 	return []Check{check}
 }
 
-func (r *runner) validatePrecreatedTables(ctx context.Context, task Task) error {
+func (r *runner) hasTargetBaseline(ctx context.Context, task Task, password string) (bool, error) {
+	if nativeTiDBTask(task) {
+		state, err := readNativeState(r.store.path(task.ID, "tidb-native.json"))
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return state.StartTS != 0, err
+	}
+	db, err := openCheckpointTarget(ctx, task, password)
+	if err != nil {
+		return false, err
+	}
+	defer db.Close()
+	return targetPreparationHasCheckpoint(ctx, db, task)
+}
+
+func (r *runner) targetDefaultCheck(ctx context.Context, task Task, password string) Check {
+	check := Check{Name: "自动建表默认值"}
+	found, err := r.hasTargetBaseline(ctx, task, password)
+	if err != nil {
+		check.Detail = "读取目标恢复点失败：" + redactDBError(err, password).Error()
+		return check
+	}
+	if found {
+		check.OK, check.Detail = true, "沿用已有恢复点，本次启动跳过自动建表"
+		return check
+	}
+	if err := r.checkTableDefinitions(ctx, task, "--check-defaults-only"); err != nil {
+		check.Detail = err.Error()
+		return check
+	}
+	check.OK, check.Detail = true, "映射后的列默认值检查通过"
+	if task.AllowDefaultLoss {
+		check.Level, check.Detail = CheckWarning, "本任务已允许自动建表时跳过不兼容的文本默认值或转换空字符串和 UTC 时间默认值"
+	}
+	return check
+}
+
+func (r *runner) checkTableDefinitions(ctx context.Context, task Task, flag string) error {
+	if nativeTiDBTask(task) {
+		// The cross-database bootstrap reads the TiDB catalog with the MySQL driver.
+		task.Engine = "mysql"
+	}
 	cmd, err := r.command(task, "table", "sync")
 	if err != nil {
 		return err
@@ -708,7 +764,7 @@ func (r *runner) validatePrecreatedTables(ctx context.Context, task Task) error 
 			args[i+1] = filepath.Join(dir, "preflight.log")
 		}
 	}
-	probe := exec.CommandContext(ctx, cmd.Path, append(args, "--validate-target-tables-only")...)
+	probe := exec.CommandContext(ctx, cmd.Path, append(args, flag)...)
 	probe.Env = cmd.Env
 	output, err := probe.CombinedOutput()
 	if err != nil {

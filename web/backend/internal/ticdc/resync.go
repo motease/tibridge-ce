@@ -53,6 +53,9 @@ func (c *Controller) PrepareResync(id string) (ResyncPlan, error) {
 	if err != nil {
 		return ResyncPlan{}, err
 	}
+	if _, _, err := c.runner.mysqlRowPreflight(context.Background(), task); err != nil {
+		return ResyncPlan{}, fmt.Errorf("重新全量前大行预检失败: %w", err)
+	}
 	if err := c.checkResyncDDL(context.Background(), task); err != nil {
 		return ResyncPlan{}, err
 	}
@@ -139,6 +142,9 @@ func (c *Controller) Resync(id string, request ResyncRequest) error {
 		if err := checkPGOrderedCommitEngine(ctx, c.runner.cdc); err != nil {
 			return err
 		}
+	}
+	if _, _, err := c.runner.mysqlRowPreflight(ctx, task); err != nil {
+		return fmt.Errorf("大行预检失败，未清理目标表和检查点: %w", err)
 	}
 	if err := c.executeResync(ctx, task, challenge); err != nil {
 		return err

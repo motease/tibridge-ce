@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Copyright 2026 TenSafe, Inc.
 import { communityEdition } from '../edition';
+import { t as translate } from '../i18n';
 import ProcessResourceCard, { type ProcessResources } from './ProcessResourceCard.vue';
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { ChevronRight, CircleAlert, DatabaseZap, FileDiff, FileUp, HardDrive, Play, Plus, RefreshCw, Search, ShieldCheck, Square, Table2 } from '@lucide/vue';
@@ -2171,7 +2172,7 @@ async function switchCaptcha() {
   const current = loginSettings.value;
   if (!current || current.captchaForcedOff || captchaSwitching.value) return;
   const next = !current.captchaEnabled;
-  if (!next && !window.confirm('关闭后，登录只需用户名和口令，不再校验验证码。确认关闭登录验证码？')) return;
+  if (!next && !window.confirm(translate('关闭后，登录只需用户名和口令，不再校验验证码。确认关闭登录验证码？'))) return;
   captchaSwitching.value = true;
   error.value = '';
   try {
@@ -2581,7 +2582,7 @@ const canRemoveFailedTable = computed(() => canManageSelectedTask.value && selec
 async function removeFailedTable(source: string) {
   const task = selectedTask.value;
   if (!task || !canRemoveFailedTable.value || busy.value || task.objects.length < 2) return;
-  if (!window.confirm('从任务中移除 ' + source + '？源表和目标表都会保留，继续同步时将跳过这张表。')) return;
+  if (!window.confirm(translate(`从任务中移除 ${source}？源表和目标表都会保留，继续同步时将跳过这张表。`))) return;
   busy.value = 'objects-remove'; error.value = '';
   try {
     const updated = await syncAPI<Task>('/tasks/' + encodeURIComponent(task.id) + '/objects', 'POST', { remove_source: source });
@@ -4046,7 +4047,7 @@ onUnmounted(() => {
       </div>
       <div v-if="dataSourceFormOpen" class="sync-modal-backdrop" @click.self="closeDataSourceForm" @keydown.esc="closeDataSourceForm">
         <form ref="dataSourceDialog" class="sync-card sync-datasource-dialog" @keydown="trapDialogFocus" role="dialog" aria-modal="true" aria-labelledby="datasource-dialog-title" @submit.prevent="saveDataSource">
-          <div class="sync-card-head"><strong id="datasource-dialog-title">{{ editingDataSourceID ? '编辑连接' : '新增连接' }}</strong><button type="button" class="sync-button" :disabled="busy === 'data-source-save'" @click="closeDataSourceForm">关闭</button></div>
+          <div class="sync-card-head"><strong id="datasource-dialog-title">{{ editingDataSourceID ? '编辑连接' : '新增连接' }}</strong><button type="button" class="sync-button" data-i18n-context="dialog" :disabled="busy === 'data-source-save'" @click="closeDataSourceForm">关闭</button></div>
           <div class="sync-datasource-dialog-body">
             <p v-if="editingSource" class="sync-note">{{ editingSource.references.length ? `已有 ${editingSource.references.length} 个任务引用此连接。` : '暂无任务引用此连接。' }} 修改后的设置用于新任务，已有任务继续使用创建时的连接。<span v-if="editingSource.tested_at"> 上次检测：{{ dataSourceTestLabel(editingSource) }} · {{ formatTime(editingSource.tested_at) }}（保存后请重新检测）。</span></p>
             <div class="sync-form">

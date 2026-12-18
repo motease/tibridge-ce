@@ -9,6 +9,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc --noEmit && vite build",
     "test": "node --test tests/*.test.mjs",
+    "i18n:check": "node --test tests/i18n-coverage.test.mjs",
     "preview": "vite preview --host 127.0.0.1"
   },
   "dependencies": {

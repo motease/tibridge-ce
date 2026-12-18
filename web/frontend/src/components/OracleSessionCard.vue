@@ -114,7 +114,7 @@ function closeFallback(s: Session) { const next = { ...sqlFallback.value }; dele
           <td>{{ s.event || '—' }}<small v-if="s.wait_class">{{ s.wait_class }}</small></td>
           <td class="sql"><span class="mono">{{ s.sql_id || '—' }}</span><small v-if="s.sql_text">{{ s.sql_text }}</small>
             <span v-if="s.sql_id && loadText" class="session-sql-copy"><button type="button" @click="copyFullSQL(s)">复制完整 SQL</button><em v-if="sqlCopy[sessionKey(s)]">{{ sqlCopy[sessionKey(s)] }}</em></span>
-            <span v-if="sqlFallback[sessionKey(s)]" class="session-sql-fallback"><textarea :id="`session-sql-${sessionKey(s)}`" readonly rows="6" :value="sqlFallback[sessionKey(s)]" @focus="($event.target as HTMLTextAreaElement).select()"></textarea><button type="button" @click="closeFallback(s)">关闭</button></span></td>
+            <span v-if="sqlFallback[sessionKey(s)]" class="session-sql-fallback"><textarea :id="`session-sql-${sessionKey(s)}`" readonly rows="6" :value="sqlFallback[sessionKey(s)]" @focus="($event.target as HTMLTextAreaElement).select()"></textarea><button type="button" data-i18n-context="dialog" @click="closeFallback(s)">关闭</button></span></td>
           <td>{{ longOp(s) || '—' }}</td>
         </tr></tbody>
       </table></div>

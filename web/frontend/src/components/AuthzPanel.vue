@@ -380,7 +380,7 @@ function submitDisableMFA() {
           <input v-model="mfaCode" required autocomplete="one-time-code" inputmode="numeric" maxlength="6" placeholder="动态口令" />
           <button class="primary-button" type="submit" :disabled="mfaBusy || (!user.mfaEnabled && !mfaSetup)">
             <ShieldCheck :size="14" />
-            <span>{{ user.mfaEnabled ? '关闭' : '启用' }}</span>
+            <span data-i18n-context="toggle">{{ user.mfaEnabled ? '关闭' : '启用' }}</span>
           </button>
         </form>
       </div>

@@ -5,6 +5,7 @@ import { DataZoomComponent, GridComponent, LegendComponent, MarkAreaComponent, T
 import { init, use } from 'echarts/core';
 import { CanvasRenderer } from 'echarts/renderers';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { locale, t } from '../i18n';
 
 export interface MetricChartSeries {
   name: string;
@@ -45,9 +46,9 @@ function renderChart() {
       : windowMilliseconds > 60 * 60 * 1000
         ? 60 * 60 * 1000
         : 15 * 60 * 1000;
-  const axes = [{ type: 'value', name: props.unit || '', splitNumber: 4, scale: true }];
+  const axes = [{ type: 'value', name: t(props.unit || ''), splitNumber: 4, scale: true }];
   if (props.series.some(item => item.axis === 1)) {
-    axes.push({ type: 'value', name: props.secondaryUnit || '', splitNumber: 4, scale: true });
+    axes.push({ type: 'value', name: t(props.secondaryUnit || ''), splitNumber: 4, scale: true });
   }
   chart.setOption({
     animationDuration: 260,
@@ -108,7 +109,7 @@ function renderChart() {
     })),
     dataZoom: props.timestamps.length > 48 ? [{ type: 'inside', start: 0, end: 100 }, { type: 'slider', start: 0, end: 100, height: 15, bottom: 6, borderColor: 'transparent', fillerColor: 'rgba(19,139,155,.16)' }] : [],
     series: props.series.map((item, seriesIndex) => ({
-      name: item.name,
+      name: t(item.name),
       type: 'line',
       yAxisIndex: item.axis || 0,
       data: item.data.map((value, index) => [Date.parse(props.timestamps[index]), value]),
@@ -121,14 +122,15 @@ function renderChart() {
         silent: true,
         itemStyle: { color: 'rgba(135,148,164,.10)' },
         label: { color: '#6d7886', fontSize: 10, position: 'insideTop' },
-        data: props.inactiveRegions.map(region => [{ name: region.label, xAxis: region.from }, { xAxis: region.to }]),
+        data: props.inactiveRegions.map(region => [{ name: t(region.label), xAxis: region.from }, { xAxis: region.to }]),
       } : undefined,
       emphasis: { focus: 'series' },
     })),
   }, { notMerge: true });
 }
 
-watch(() => [props.timestamps, props.series, props.windowFrom, props.windowTo, props.inactiveRegions], () => nextTick(renderChart), { deep: true });
+// the canvas is outside the DOM translator's reach, so labels go through t()
+watch(() => [props.timestamps, props.series, props.windowFrom, props.windowTo, props.inactiveRegions, locale.value], () => nextTick(renderChart), { deep: true });
 
 onMounted(() => {
   renderChart();

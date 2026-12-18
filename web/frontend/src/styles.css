@@ -117,6 +117,13 @@ input:focus {
   min-height: 48px;
 }
 
+.login-card__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
 .login-form {
   display: grid;
   gap: 14px;

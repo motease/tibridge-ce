@@ -954,7 +954,7 @@ test('removing a failed table submits only its source and keeps the task stopped
   const ctx = panel(['removeFailedTable','canRemoveFailedTable','statisticsRequestID'], {
     selectedTask:computed(()=>tasks.value[0]), canManageSelectedTask:ref(true), selectedID:ref(task.id), tasks,
     busy:ref(''),error:ref(''),statistics:ref({}),progress:ref({}),taskPreflight:ref({}),signal(){},
-    window:{confirm:()=>true}, syncAPI:async(path,method,body)=>{ requests.push([path,method,JSON.stringify(body)]);return updated; },
+    window:{confirm:()=>true}, translate:text=>text, syncAPI:async(path,method,body)=>{ requests.push([path,method,JSON.stringify(body)]);return updated; },
   });
   await ctx.removeFailedTable('db.bad');
   await ctx.removeFailedTable('db.keep');

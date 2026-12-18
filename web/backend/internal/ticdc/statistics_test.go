@@ -13,6 +13,53 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 )
 
+func TestCachedStatisticsAfterTargetCreation(t *testing.T) {
+	s := newTestStore(t)
+	task := newTestTask("target_creation")
+	task.Objects = []Object{{Source: "supply_monitor_8850.periods", Kind: "table", TargetSchema: "supply_monitor", TargetTable: "periods"}}
+	if _, err := s.create(task); err != nil {
+		t.Fatal(err)
+	}
+	const line = "[2026/12/16 12:01:00.123 +08:00] [INFO] [\"created a target table\"] [source=supply_monitor_8850.periods] [table=`supply_monitor`.`periods`]\n"
+	if err := os.WriteFile(s.path(task.ID, "table.log"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := &Controller{store: s, statistics: make(map[string]TaskStatistics)}
+	const before = "2026-12-16T04:00:00Z"
+	const after = "2026-12-16T04:02:00Z"
+	const missing = "Error 1146: Table 'supply_monitor.periods' doesn't exist"
+	const targetError = "目标库: " + missing
+	const sourceError = "源库: Error 1146: Table 'supply_monitor_8850.periods' doesn't exist"
+	for _, tc := range []struct {
+		name, at, failedAt, message, want, status string
+	}{
+		{"before creation", before, before, targetError, "", "pending"},
+		{"legacy prefix", before, "", "TiDB: " + missing, "", "pending"},
+		{"both endpoints", before, before, sourceError + "；" + targetError, sourceError, "error"},
+		{"permission denied", before, before, "目标库: Error 1142: denied", "目标库: Error 1142: denied", "error"},
+		{"after creation", after, "", targetError, targetError, "error"},
+		{"queued count after creation", before, after, targetError, targetError, "error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failedAt, _ := time.Parse(time.RFC3339, tc.failedAt)
+			c.statistics[task.ID] = TaskStatistics{TaskID: task.ID, CollectedAt: tc.at, Status: "error",
+				Objects: []ObjectStatistics{{Source: task.Objects[0].Source, Kind: "table", Target: "supply_monitor.periods",
+					SourceRows: int64Pointer(11), Error: tc.message, Status: "error", targetErrorAt: failedAt}}}
+			got, err := c.CachedStatistics(task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			item := got.Objects[0]
+			if item.Error != tc.want || item.Status != tc.status || got.Status != tc.status {
+				t.Fatalf("task status %s, object %+v", got.Status, item)
+			}
+			if item.SourceRows == nil || *item.SourceRows != 11 || item.TargetRows != nil || item.DifferenceRows != nil {
+				t.Fatalf("unexpected counts: %+v", item)
+			}
+		})
+	}
+}
+
 func TestResyncWaitsForProgressPoll(t *testing.T) {
 	s := newTestStore(t)
 	task, err := s.create(newTestTask("resync_poll"))

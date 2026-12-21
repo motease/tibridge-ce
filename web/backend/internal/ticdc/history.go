@@ -130,7 +130,7 @@ func (c *Controller) collectNextDueStatistics(ctx context.Context) {
 }
 
 func (c *Controller) sampleMetricHistory(ctx context.Context, collectStatistics bool) {
-	for _, task := range c.store.list() {
+	for _, task := range c.store.visibleTasks() {
 		if ctx.Err() != nil {
 			return
 		}
@@ -158,7 +158,7 @@ func taskProcessAlive(task Task) bool {
 func (c *Controller) collectMetricHistoryPoint(ctx context.Context, task Task, collectStatistics bool) (MetricHistoryPoint, error) {
 	var metric map[string]interface{}
 	if task.State != "running" && !taskProcessAlive(task) {
-		telemetry, err := c.taskTelemetry(ctx, task.ID, false)
+		telemetry, err := c.groupTelemetry(ctx, task.ID, c.store.tableWorkers(task.ID), false)
 		if err != nil {
 			return MetricHistoryPoint{}, err
 		}
@@ -216,6 +216,13 @@ func (c *Controller) collectMetricHistoryPoint(ctx context.Context, task Task, c
 		}
 	}
 	statistics = c.refreshLogCounters(task, statistics)
+	if len(task.AddedTables) > 0 {
+		var err error
+		statistics, err = c.DisplayStatistics(ctx, task.ID, false)
+		if err != nil {
+			return MetricHistoryPoint{}, err
+		}
+	}
 	point.FullSyncedRows = cloneInt64(statistics.FullSyncedRows)
 	point.IncrementalSyncedRows = cloneInt64(statistics.IncrementalSyncedRows)
 	point.WriteCountersPartial = statistics.WriteCountersPartial

@@ -772,6 +772,7 @@ func detailForCheck(err error) string {
 }
 
 type Checkpoint struct {
+	Source             string   `json:"source,omitempty"`
 	ApplierName        string   `json:"applier_name,omitempty"`
 	Kind               string   `json:"kind"`
 	PositionFile       string   `json:"position_file"`
@@ -926,6 +927,11 @@ func ensureMySQLCheckpointTable(ctx context.Context, db *sql.DB, allowCreate boo
 
 func (c *Controller) readMonitoringCheckpoints(ctx context.Context, t Task, password string) ([]Checkpoint, error) {
 	result, err := checkpoints(ctx, t, password, c.store.path(t.ID, "tidb-native.json"))
+	if t.parentID != "" && len(t.Objects) == 1 {
+		for i := range result {
+			result[i].Source = t.Objects[0].Source
+		}
+	}
 	if t.Engine == "oracle" {
 		c.fillOraclePositionTimes(ctx, t, result)
 	}

@@ -174,6 +174,7 @@ type DDLPlan func(*externalsource.Txn) ([]*Table, error)
 
 // Config configures a MySQL source.
 type Config struct {
+	LiveJoin        *externalsource.TableJoin
 	OceanBaseBinlog *sql.DB
 	// ConsistentSnapshot coordinates all mapped InnoDB tables and captures
 	// complete binlog transactions concurrently into a bounded disk spool.
@@ -571,6 +572,14 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		cfg.Tables = tables
 	}
 	asm := newAssembler(cfg, file, pos, seq)
+	if len(cfg.FailoverServers) > 0 || cfg.LiveJoin.Worker() && len(cfg.RowKeyTables) > 0 {
+		cfg.LiveJoin = nil
+	}
+	stopJoins, err := asm.watchJoin(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer stopJoins()
 	defer func() {
 		if asm.group != nil {
 			asm.group.closeSpill()
@@ -639,7 +648,15 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		ready = nil
 	}
 	remainingSilence := silence
+	lastEvent := time.Now()
+	var nextJoin time.Time
 	for {
+		if cfg.LiveJoin != nil && asm.group == nil && !time.Now().Before(nextJoin) {
+			if err := asm.joinTick(cfg); err != nil {
+				return err
+			}
+			nextJoin = time.Now().Add(150 * time.Millisecond)
+		}
 		retention.probe(ctx, cfg, time.Now())
 		var runtimeDue time.Time
 		if runtime != nil {
@@ -705,6 +722,11 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		if !idleDue.IsZero() && idleDue.Before(deadline) {
 			deadline, heartbeat, viewCheck, runtimeCheck, idleCheck = idleDue, false, false, false, true
 		}
+		joinCheck := false
+		if cfg.LiveJoin != nil && asm.group == nil && nextJoin.Before(deadline) && nextJoin.Before(lastEvent.Add(silence)) {
+			deadline = nextJoin
+			joinCheck = true
+		}
 		wait, cancel := context.WithDeadline(ctx, deadline)
 		var ev *replication.BinlogEvent
 		if runtime != nil {
@@ -719,6 +741,9 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 			}
 			if !errors.Is(err, context.DeadlineExceeded) {
 				return err
+			}
+			if joinCheck {
+				continue
 			}
 			if idleCheck {
 				continue // Actual idle delivery and its runtime check happen above.
@@ -743,6 +768,7 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 			lastHeartbeat, heldSince = time.Now(), time.Time{}
 			continue
 		}
+		lastEvent = time.Now()
 		if cfg.PollViewDefinitions && time.Since(lastViewCheck) >= 30*time.Second {
 			if err := checkViewDefinitions(ctx, cfg); err != nil {
 				return err
@@ -766,6 +792,12 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		txns, err := asm.event(ev)
 		if err != nil {
 			return err
+		}
+		if cfg.LiveJoin.Worker() && len(txns) > 0 {
+			if err := cfg.LiveJoin.Withdraw(); err != nil {
+				return err
+			}
+			asm.lastWorkerWrite = gate{file: asm.file, pos: asm.end}
 		}
 		if err := rotation.observe(txns); err != nil {
 			return err

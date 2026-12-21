@@ -152,6 +152,41 @@ func TestTargetCheckpointRowSQL(t *testing.T) {
 	}
 }
 
+func TestMSSQLCaptureOracleMetadata(t *testing.T) {
+	task := Task{ID: "so", Engine: "mssql", TargetEngine: "oracle", Target: Endpoint{User: "capture"}}
+	if got := mssqlCaptureTableSQL(task); got != `"CAPTURE"."external_source_mssql_capture"` {
+		t.Fatal(got)
+	}
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now()
+	mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"applier_name", "source_id", "source_table", "capture_instance", "state", "start_lsn", "detail", "updated_at"}).
+		AddRow("so_table", "mssql:so:table", "dbo.t", "ticdc_t", "reading", nil, nil, now).
+		AddRow("so_table", "mssql:so:table", "dbo.t", "ticdc_t", "released", "0123", "previous", now))
+	rows, err := db.Query("SELECT * FROM " + mssqlCaptureTableSQL(task))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var usages []MSSQLCaptureUsage
+	for rows.Next() {
+		u, err := scanMSSQLCaptureUsage(rows, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		usages = append(usages, u)
+	}
+	if rows.Err() != nil || len(usages) != 2 || usages[0].TaskID != "so" || usages[0].StartLSN != "" || usages[0].Detail != "" || usages[1].StartLSN != "0123" || usages[1].Detail != "previous" {
+		t.Fatalf("invalid capture usage: %+v, %v", usages, rows.Err())
+	}
+	if len(mssqlCaptureCandidates(usages)) != 0 {
+		t.Fatal("active reader must prevent retirement")
+	}
+}
+
 func TestCheckpointMonitoringBeforeFirstStart(t *testing.T) {
 	missing := &mysql.MySQLError{Number: 1146, Message: "checkpoint table doesn't exist"}
 	denied := &mysql.MySQLError{Number: 1142, Message: "SELECT denied"}

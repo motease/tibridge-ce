@@ -33,6 +33,9 @@ func (r *runner) requireTargetRelationsAvailable(task Task, targets []resyncRela
 		}
 		var overlap string
 		if !claimed {
+			if r.comparing[other.ID] && other.Compare == "repairing" {
+				other = withTableWorkers(other, r.store.tableWorkers(other.ID))
+			}
 			otherTargets = resyncTargets(other)
 		}
 		for _, a := range targets {
@@ -105,4 +108,34 @@ func targetEndpointKey(e Endpoint) string {
 		host = ip.String()
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// A table may be repaired alongside its own live capture. Check competing
+// writers under each member's identity so its worker is not a false conflict.
+func (r *runner) checkRepairWriters(parent Task, workers []Task, objects []Object) error {
+	selected := make(map[CompareObjectRef]bool, len(objects))
+	for _, ref := range compareObjectRefs(objects) {
+		selected[ref] = true
+	}
+	for _, member := range append(workers, parent) {
+		var mapped []Object
+		for _, o := range member.Objects {
+			if selected[CompareObjectRef{Source: o.Source, Kind: o.Kind}] {
+				mapped = append(mapped, o)
+			}
+		}
+		if len(mapped) == 0 {
+			continue
+		}
+		if member.State != "running" {
+			if err := r.requireNoResidualProcesses(member); err != nil {
+				return fmt.Errorf("差异修复尚未开始: %w", err)
+			}
+		}
+		member.Objects = mapped
+		if err := r.requireTargetAvailable(member); err != nil {
+			return err
+		}
+	}
+	return nil
 }

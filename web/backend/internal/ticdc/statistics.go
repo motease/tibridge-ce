@@ -82,8 +82,11 @@ type StatisticsSummary struct {
 // snapshots and missing tasks are reported through Partial/AvailableTasks.
 func (c *Controller) StatisticsSummary() StatisticsSummary {
 	tasks := c.store.list()
-	out := StatisticsSummary{TaskCount: len(tasks)}
+	out := StatisticsSummary{}
 	for _, task := range tasks {
+		if task.parentID == "" {
+			out.TaskCount++
+		}
 		out.ObjectCount += len(task.Objects)
 		for _, object := range task.Objects {
 			if object.Kind == "table" {
@@ -103,11 +106,14 @@ func (c *Controller) StatisticsSummary() StatisticsSummary {
 	for _, task := range tasks {
 		statistics, ok := snapshots[task.ID]
 		if ok {
-			out.AvailableTasks++
+			if task.parentID == "" {
+				out.AvailableTasks++
+			}
 			if statistics.CollectedAt > out.CollectedAt {
 				out.CollectedAt = statistics.CollectedAt
 			}
 		} else {
+			out.Partial = true
 			statistics = TaskStatistics{TaskID: task.ID, Objects: make([]ObjectStatistics, len(task.Objects))}
 			for index, object := range task.Objects {
 				statistics.Objects[index] = ObjectStatistics{Source: object.Source, Kind: object.Kind, Target: object.TargetSchema + "." + object.TargetTable}
@@ -153,7 +159,7 @@ func (c *Controller) StatisticsSummary() StatisticsSummary {
 	if differenceKnown {
 		out.DifferenceRows = int64Pointer(differenceRows)
 	}
-	out.Partial = out.AvailableTasks < out.TaskCount || out.WriteCountersPartial
+	out.Partial = out.Partial || out.AvailableTasks < out.TaskCount || out.WriteCountersPartial
 	return out
 }
 
@@ -697,6 +703,7 @@ func sourceCountQuery(task Task, object Object) (string, error) {
 }
 
 type taskLogStats struct {
+	runtime         ObjectRuntimeReport
 	objectDDL       map[string]objectDDLEvidence
 	structure       map[string]*StructureRun
 	prepared        map[string]bool
@@ -802,6 +809,15 @@ func (c *Controller) taskLogStatistics(task Task) taskLogStats {
 			result.objectWrites[kind] = mappedObjectWrites(task, kind, state)
 		}
 		c.readCommittedWriteCounters(task, kind, &result)
+	}
+	addMergedCounters(task, &result)
+	result.runtime = objectRuntimeReport(c.store, task)
+	// Snapshot logs count rows scanned, even when an isolated batch was
+	// discarded. Keep actual committed-write counters intact.
+	for _, obj := range result.runtime.Objects {
+		if obj.State == "failed" || obj.Resnapshot && obj.Stage == "snapshot" {
+			delete(result.fullRows, canonicalObjectName(task, obj.Source))
+		}
 	}
 	return result
 }

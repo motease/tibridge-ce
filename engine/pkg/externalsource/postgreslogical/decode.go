@@ -42,6 +42,7 @@ type relation struct {
 }
 
 type openTxn struct {
+	ignored      map[uint32]bool
 	completeCost int
 	finalLSN     pglogrepl.LSN
 	xid          uint32
@@ -55,6 +56,8 @@ type openTxn struct {
 // committed transactions. pgoutput sends a transaction as a whole when it
 // commits, in commit order, so no transaction is ever open across another.
 type assembler struct {
+	ignored          map[uint32]uint64
+	firstChange      func(uint32) error
 	ddlPrefix        string
 	pendingDDL       [][]byte
 	expected         map[uint32][]Column
@@ -159,6 +162,7 @@ func (a *assembler) add(msg pglogrepl.Message) (*externalsource.Txn, error) {
 				return nil, errSchema(fmt.Sprintf("TRUNCATE of %s in the transaction with commit LSN %s: its target rows are stale, "+
 					"delete the checkpoint and restart to take a new snapshot", name, a.finalLSN()))
 			}
+			a.ignore(id)
 		}
 	case *pglogrepl.CommitMessage:
 		if a.txn == nil {
@@ -169,6 +173,9 @@ func (a *assembler) add(msg pglogrepl.Message) (*externalsource.Txn, error) {
 				return nil, errUnsupported("PostgreSQL DDL commit does not match its ordered WAL transaction")
 			}
 			a.pendingDDL = a.txn.ddl
+		}
+		for id := range a.txn.ignored {
+			a.ignored[id] = uint64(m.TransactionEndLSN)
 		}
 		rows, xid := a.txn.rows, a.txn.xid
 		a.txn = nil
@@ -267,6 +274,16 @@ func (a *assembler) appendRow(row externalsource.RowChange) error {
 	return a.limitRow()
 }
 
+func (a *assembler) ignore(id uint32) {
+	if a.ignored == nil || a.txn == nil {
+		return
+	}
+	if a.txn.ignored == nil {
+		a.txn.ignored = make(map[uint32]bool)
+	}
+	a.txn.ignored[id] = true
+}
+
 // change returns the relation of a row change, or nil for a table that is not
 // captured.
 func (a *assembler) change(id uint32) (*relation, error) {
@@ -277,7 +294,13 @@ func (a *assembler) change(id uint32) (*relation, error) {
 	if rel == nil {
 		return nil, errUnsupported(fmt.Sprintf("a change of relation %d before its Relation message", id))
 	}
+	if !rel.tracked && !a.txn.ignored[id] && a.firstChange != nil {
+		if err := a.firstChange(id); err != nil {
+			return nil, err
+		}
+	}
 	if !rel.tracked {
+		a.ignore(id)
 		return nil, nil
 	}
 	return rel, nil

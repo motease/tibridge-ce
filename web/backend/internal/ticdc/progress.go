@@ -446,6 +446,10 @@ func mysqlCheckpointShowsBaseline(t Task, checkpoints []Checkpoint) bool {
 
 func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgress, native nativeState, checkpoints ...Checkpoint) StageProgress {
 	p := StageProgress{Objects: len(t.Objects), Results: make(map[string]ObjectSyncResult, len(t.Objects))}
+	runtime := make(map[string]ObjectRuntime, len(stats.runtime.Objects))
+	for _, obj := range stats.runtime.Objects {
+		runtime[obj.Source] = obj
+	}
 	checkpointBaseline := mysqlCheckpointShowsBaseline(t, checkpoints)
 	confirmedBaseline, knownEmpty := false, 0
 	// Older workers report individual failures only in the terminal summary.
@@ -511,7 +515,20 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 			}
 			result := ObjectSyncResult{State: "pending", Warnings: item.Warnings}
 			completed := finished || native.Complete || (baseline && item.Failure == "")
+			status := runtime[obj.Source]
 			switch {
+			case status.State == "failed":
+				completed = false
+				result.State, result.Reason = "failed", status.Reason
+			case status.State == "initializing" && status.Resnapshot:
+				completed = false
+				result.State = "preparing"
+				if status.Stage == "snapshot" {
+					result.State = "copying"
+				}
+			case status.State == "running" && status.Stage == "stream":
+				completed = true
+				result.State = "copied"
 			case item.Failure != "":
 				result.State, result.Reason = "failed", item.Failure
 			case run != nil && !baseline && (t.State == "running" || t.State == "starting") && run.Current == obj.Source && !run.RecordedAt.Before(start.Truncate(time.Second)):

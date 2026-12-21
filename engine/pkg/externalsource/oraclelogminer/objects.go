@@ -478,9 +478,7 @@ func (s *objectsSink) ObjectDone(i int) error {
 	}
 	rows, took := s.planner.watch.Done(i)
 	if o := s.planner.objs[i]; o != nil {
-		log.Info("oracle logminer snapshot copied a table",
-			zap.String("table", o.st.owner+"."+o.st.table), zap.Uint64("scn", s.scn), zap.Int64("rows", rows),
-			zap.Int("slices", o.jobs), zap.Duration("duration", took))
+		s.m.logSnapshotTable(s.sink, o.st.owner+"."+o.st.table, s.scn, rows, zap.Int("slices", o.jobs), zap.Duration("duration", took))
 	}
 	return nil
 }

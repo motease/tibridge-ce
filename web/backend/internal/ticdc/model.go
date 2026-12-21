@@ -81,7 +81,15 @@ type CompareRequest struct {
 }
 
 type Task struct {
-	CanRemoveFailedTable bool `json:"can_remove_failed_table,omitempty"`
+	// The persisted relationship is private. AddedTables is a read-only projection.
+	parentID             string
+	merged               []mergedTable
+	joinRecoveryError    string // startup quarantine only, never persisted
+	pgStreaming          bool   // set only on the copy used for capture preflight
+	existingTargets      []string
+	AddedTables          []AddedTable `json:"added_tables,omitempty"`
+	CanAddTable          bool         `json:"can_add_table,omitempty"`
+	CanRemoveFailedTable bool         `json:"can_remove_failed_table,omitempty"`
 	// Internal creation hint: allocate an automatic quality name under the store lock.
 	qualityDefaultName bool
 	QualityReportID    string                 `json:"quality_report_id,omitempty"`
@@ -226,6 +234,9 @@ type Task struct {
 
 // storedTask is the owner's persisted format. API inputs and outputs use Task.
 type storedTask struct {
+	ExistingTargets []string      `json:"existing_targets,omitempty"`
+	Merged          []mergedTable `json:"merged_tables,omitempty"`
+	ParentID        string        `json:"table_parent_id,omitempty"`
 	*Task
 	OracleDictionaryGeneration string `json:"oracle_dictionary_generation,omitempty"`
 }
@@ -235,6 +246,9 @@ func decodeStoredTask(data []byte, task *Task) error {
 	if err := json.Unmarshal(data, &onDisk); err != nil {
 		return err
 	}
+	task.parentID = onDisk.ParentID
+	task.merged = onDisk.Merged
+	task.existingTargets = onDisk.ExistingTargets
 	task.oracleDictionaryGeneration = onDisk.OracleDictionaryGeneration
 	return nil
 }
@@ -422,7 +436,7 @@ func (s *store) saveLocked(t *Task) error {
 	if s.hot {
 		return s.saveHotTaskLocked(t)
 	}
-	data, err := json.MarshalIndent(storedTask{Task: t, OracleDictionaryGeneration: t.oracleDictionaryGeneration}, "", "  ")
+	data, err := json.MarshalIndent(storedTask{Task: t, ParentID: t.parentID, Merged: t.merged, ExistingTargets: t.existingTargets, OracleDictionaryGeneration: t.oracleDictionaryGeneration}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -513,6 +527,10 @@ func (s *store) create(t Task) (Task, error) {
 }
 
 func (s *store) createWithBaseline(t Task, origin string, reset bool) (Task, error) {
+	t.AddedTables, t.CanAddTable = nil, false
+	t.merged = nil
+	t.joinRecoveryError = ""
+	t.existingTargets = nil
 	if err := validateNewSharedCapture(t.OracleSharedCapture); err != nil {
 		return Task{}, err
 	}

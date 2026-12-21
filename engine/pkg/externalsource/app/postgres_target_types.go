@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -22,6 +23,7 @@ import (
 // restart. Check the same immutable requirements at startup, carrier creation,
 // and sink plan creation; a startup-only comparison leaves a DDL race.
 type postgresNumericTargets struct {
+	mu            sync.RWMutex
 	columns       map[[2]string]map[string]ir.Type
 	allowRounding bool
 }
@@ -111,6 +113,8 @@ func (contracts *postgresNumericTargets) validate(target *sqltarget.TargetTable)
 	if contracts == nil {
 		return nil
 	}
+	contracts.mu.RLock()
+	defer contracts.mu.RUnlock()
 	for name, source := range contracts.columns[[2]string{target.Schema, target.Name}] {
 		var column *sqltarget.TargetColumn
 		for i := range target.Columns {

@@ -497,9 +497,7 @@ func (s *parallelSink) Done(job int) error {
 	s.slicesDone++
 	if o.done == o.jobs {
 		s.objectsDone++
-		log.Info("oracle logminer snapshot copied a table",
-			zap.String("table", o.st.owner+"."+o.st.table), zap.Uint64("scn", s.scn), zap.Int64("rows", o.rows),
-			zap.Int("slices", o.jobs))
+		s.m.logSnapshotTable(s.sink, o.st.owner+"."+o.st.table, s.scn, o.rows, zap.Int("slices", o.jobs))
 		if s.objectsDone == s.objects {
 			log.Info("oracle logminer snapshot finished",
 				zap.Int("objects", s.objects), zap.Int64("rows", s.rows), zap.Uint64("scn", s.scn))

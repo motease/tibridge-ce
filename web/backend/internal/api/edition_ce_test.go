@@ -67,8 +67,10 @@ func TestCommunityOrdinaryTasksWithoutLicense(t *testing.T) {
 	if out := request(http.MethodGet, "/sync/tasks", "", ""); out.Code != http.StatusOK || out.Body.String() != index {
 		t.Errorf("SPA navigation: got %d %s, want the index", out.Code, out.Body.String())
 	}
-	const body = `{"id":"%s","name":"CE task","engine":"mysql","source":{"address":"127.0.0.1:3306","user":"root","password":"sample-source-pass"},"target":{"address":"127.0.0.1:4000","user":"root","password":"sample-target-pass"},"objects":[{"source":"db.orders","kind":"%s","target_schema":"db","target_table":"%s"}]}`
-	const oracle = `{"id":"%s","name":"CE Oracle","engine":"oracle","source":{"address":"127.0.0.1:1521","user":"reader","password":"sample-source-pass","service":"ORCLCDB"},"target":{"address":"127.0.0.1:4000","user":"root"},"objects":[{"source":"APP.ORDERS","kind":"table","target_schema":"db","target_table":"oracle_orders"}]%s}`
+	// A precreated PostgreSQL target defers DB access until start. These
+	// route tests must run without a live MySQL checkpoint database.
+	const body = `{"id":"%s","name":"CE task","engine":"mysql","source":{"address":"127.0.0.1:3306","user":"root","password":"sample-source-pass"},"target_engine":"postgres","target":{"address":"127.0.0.1:5432","database":"dest","user":"root","password":"sample-target-pass"},"objects":[{"source":"db.orders","kind":"%s","target_schema":"db","target_table":"%s"}]}`
+	const oracle = `{"id":"%s","name":"CE Oracle","engine":"oracle","source":{"address":"127.0.0.1:1521","user":"reader","password":"sample-source-pass","service":"ORCLCDB"},"target_engine":"postgres","target":{"address":"127.0.0.1:5432","database":"dest","user":"root"},"objects":[{"source":"APP.ORDERS","kind":"table","target_schema":"db","target_table":"oracle_orders"}]%s}`
 	const datafile = `,"datafile":{"dir":"/not-an-export"}`
 	for _, test := range []struct {
 		method, path, token, body string
@@ -77,6 +79,11 @@ func TestCommunityOrdinaryTasksWithoutLicense(t *testing.T) {
 		{http.MethodPost, "/api/ticdc/tasks", "", fmt.Sprintf(body, "anonymous", "table", "orders0"), http.StatusUnauthorized},
 		{http.MethodPost, "/api/ticdc/tasks", session.Token, fmt.Sprintf(body, "first", "table", "orders1"), http.StatusCreated},
 		{http.MethodPost, "/api/ticdc/tasks", session.Token, fmt.Sprintf(body, "second", "table", "orders2"), http.StatusCreated},
+		{http.MethodPost, "/api/ticdc/tasks/first/add-table", "", "{}", http.StatusUnauthorized},
+		{http.MethodPost, "/api/ticdc/tasks/first/add-table", session.Token, `{"object":{"kind":"table","source":"db.extra","target_schema":"db","target_table":"extra"}}`, http.StatusConflict},
+		{http.MethodPost, "/api/ticdc/tasks/first/add-table", session.Token, `{"table_parent_id":"second"}`, http.StatusBadRequest},
+		{http.MethodPost, "/api/ticdc/tasks/first/retry-table", session.Token, `{"source":"db.extra"}`, http.StatusConflict},
+		{http.MethodPost, "/api/ticdc/tasks/first/discard-table", session.Token, `{"source":"db.extra"}`, http.StatusConflict},
 		{http.MethodPost, "/api/ticdc/tasks", session.Token, fmt.Sprintf(body, "with_view", "view", "orders3"), http.StatusBadRequest},
 		{http.MethodGet, "/api/ticdc/tasks/page?workflow_owners=1", session.Token, "", http.StatusOK},
 		{http.MethodGet, "/api/ticdc/workflows", "", "", http.StatusUnauthorized},

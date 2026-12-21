@@ -41,6 +41,12 @@ const maxTxnBytes = 32 << 20
 // an XID (or COMMIT), or a single statement such as DDL. The end of a group is
 // where streaming can resume.
 type assembler struct {
+	// One floor per waiting table. Traffic on unrelated tables does not
+	// invalidate an offer even if it continually advances the binlog.
+	joinFloor       map[string]gate
+	lastWorkerWrite gate
+
+	joined  map[*Table]gate
 	planDDL func(database, statement string, sqlMode uint64) (DDLPlan, error)
 
 	server   string
@@ -91,7 +97,8 @@ type assembler struct {
 
 // group is the open event group of one transaction.
 type group struct {
-	start uint32
+	waiting map[string]bool
+	start   uint32
 	// begun is set by BEGIN: statements up to the COMMIT belong to the
 	// transaction.
 	begun      bool
@@ -378,7 +385,16 @@ func (a *assembler) rows(typ replication.EventType, e *replication.RowsEvent) ([
 		return nil, errUnsupported("complete GTID coverage found row events without their GTID")
 	}
 	t := a.captured.get(string(e.Table.Schema), string(e.Table.Table))
-	if t == nil {
+	if t == nil && len(a.joinFloor) > 0 && a.group != nil {
+		key := a.captured.key(string(e.Table.Schema), string(e.Table.Table))
+		if _, ok := a.joinFloor[key]; ok {
+			if a.group.waiting == nil {
+				a.group.waiting = map[string]bool{}
+			}
+			a.group.waiting[key] = true
+		}
+	}
+	if t == nil || a.copiedByWorker(t) {
 		return nil, nil
 	}
 	if a.group == nil {
@@ -507,6 +523,11 @@ func (a *assembler) finish(end uint32) ([]*externalsource.Txn, error) {
 	g := a.group
 	if a.completeGTIDs && (g == nil || g.gtid == "" || g.flushed) {
 		return nil, errUnsupported("complete GTID coverage found an incomplete transaction boundary")
+	}
+	if g != nil {
+		for k := range g.waiting {
+			a.joinFloor[k] = gate{file: a.file, pos: end}
+		}
 	}
 	if g != nil && g.spill != nil {
 		if err := g.restoreSpill(); err != nil {

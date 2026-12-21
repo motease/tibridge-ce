@@ -8,7 +8,7 @@ import ts from 'typescript';
 const source = await readFile(new URL('../src/components/SyncPanel.vue', import.meta.url), 'utf8');
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('SyncPanel.ts', script, ts.ScriptTarget.Latest, true);
-const names = ['readTaskDetail', 'openDetail', 'loadStatistics', 'loadMetrics'];
+const names = ['displayedObjects', 'readTaskDetail', 'openDetail', 'loadStatistics', 'loadMetrics'];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text));
 const javascript = ts.transpileModule(functions.map(node => node.getText(ast)).join('\n'), {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
@@ -147,4 +147,17 @@ test('monitor metrics load only after selecting a task that exists in the list',
   c.selectedTask.value = task;
   await c.loadMetrics();
   assert.deepEqual(paths, [`/tasks/${task.id}/metrics`]);
+});
+
+test('a task with added tables accepts all mappings and rejects an incomplete sample', async () => {
+  const data = response();
+  const c = harness(async () => data);
+  const added = { source: 'tenant.customers', kind: 'table', target_schema: 'archive', target_table: 'customers' };
+  c.selectedTask.value = { ...task, added_tables: [{ object: added }] };
+  await c.loadStatistics();
+  assert.equal(c.statistics.value, null);
+  data.objects.push({ source: added.source, kind: added.kind, target: 'archive.customers' });
+  await c.loadStatistics();
+  assert.equal(c.statistics.value.objects.length, 2);
+  assert.equal(c.statisticsError.value, '');
 });

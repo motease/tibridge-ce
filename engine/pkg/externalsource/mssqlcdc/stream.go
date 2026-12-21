@@ -58,7 +58,12 @@ func stream(ctx context.Context, cfg *Config, from LSN, seq uint64, f *flow) err
 	wait := cfg.PollInterval
 	var pendingDDL LSN // the last DDL checkPendingDDL checked
 	var job captureJobWatch
+	stop := cfg.watchJoin(ctx)
+	defer stop()
 	for {
+		if err := cfg.joinTick(ctx, from); err != nil {
+			return err
+		}
 		to, err := MaxLSN(ctx, cfg.DB)
 		if err != nil {
 			return err
@@ -71,6 +76,9 @@ func stream(ctx context.Context, cfg *Config, from LSN, seq uint64, f *flow) err
 		}
 		capped := false
 		if to.Compare(from) > 0 {
+			if err := cfg.LiveJoin.Withdraw(); err != nil {
+				return err
+			}
 			// A window ends where a table moves to a new capture instance.
 			to = switchBound(cfg, from, to)
 			commits, windowCapped, err := windowCommits(ctx, cfg.DB, from, to, cfg.MaxWindowTxns)

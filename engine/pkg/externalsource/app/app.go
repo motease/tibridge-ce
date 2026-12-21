@@ -251,6 +251,7 @@ type Options struct {
 	ObjectStateFile       string
 	ObjectRetryFile       string
 	ObjectWorkerParent    int
+	detachedJoins         map[string]bool
 	ObjectWorkerErrorFile string
 
 	MappingFile        string
@@ -1299,6 +1300,24 @@ func pipelineMapping(o *Options, ext Extension) (*externalsource.MappingConfig, 
 func runPipeline(ctx context.Context, o *Options, mapping *externalsource.MappingConfig, router *externalsource.Router,
 	ext Extension, recovery *schemaRecovery,
 ) (bool, error) {
+	// Rebuild from the immutable receipt on in-process retries as well as
+	// controller restarts. A claimed worker is fenced before opening a sink.
+	local := *mapping
+	local.Tables = append([]externalsource.TableRule(nil), mapping.Tables...)
+	join, joinErr := openTableJoin(o, &local)
+	if errors.Is(joinErr, externalsource.ErrTableJoined) {
+		return false, nil
+	}
+	if joinErr != nil {
+		return false, joinErr
+	}
+	if join != nil {
+		mapping = &local
+		router, joinErr = externalsource.NewRouter(mapping)
+		if joinErr != nil {
+			return false, joinErr
+		}
+	}
 	o.healApplier = &atomic.Pointer[externalsource.Applier]{}
 	if o.RowErrorDir != "" && o.handoffPrepare == nil {
 		journal, err := externalsource.OpenRowErrors(filepath.Join(o.RowErrorDir, o.ApplierName), router)
@@ -1874,6 +1893,14 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		defer stop()
 		counterSchema = o.CheckpointSchema
 	}
+	checkpointInterval := o.CheckpointInterval
+	if o.Source == SourcePostgres && capture.Wrap == nil && o.BaseTablesOnly && !o.Postgres.OrderedCommit && pgSource.Files == nil && pgSource.DDLPrefix == "" && pgSource.Stream == nil {
+		pgSource.LiveJoin = postgresLiveJoin(o, db, mapping, router, pgSource)
+		// Only the temporary reader needs a low-latency durable frontier.
+		if pgSource.LiveJoin != nil && pgSource.LiveJoin.Worker != "" && (checkpointInterval <= 0 || checkpointInterval > 25*time.Millisecond) {
+			checkpointInterval = 25 * time.Millisecond
+		}
+	}
 	applier, start, err := externalsource.NewApplier(ctx, externalsource.ApplierConfig{
 		TargetWriteGuard:   capture.TargetWriteGuard,
 		RuntimePolicies:    o.RuntimePolicies,
@@ -1883,7 +1910,7 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		AtomicApply:        atomicApply,
 		MaxInflightTxns:    o.MaxInflightTxns,
 		MaxInflightBytes:   o.MaxInflightBytes,
-		CheckpointInterval: o.CheckpointInterval,
+		CheckpointInterval: checkpointInterval,
 		ProgressInterval:   o.ProgressInterval,
 	}, mysqlSink, builder, store)
 	if err != nil {
@@ -1902,6 +1929,17 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 	o.healApplier.Store(applier)
 	if capture.Wrap != nil {
 		txnSink = capture.Wrap(applier)
+	} else if o.ObjectWorkerParent > 0 && o.Source == SourceLogMiner && o.BaseTablesOnly && atomicApply == nil && resnap == nil {
+		original, loadErr := loadIsolationMapping(o)
+		if loadErr != nil {
+			return false, loadErr
+		}
+		isolated, err := newSnapshotIsolationSink(applier, o.MappingFile, original)
+		if err != nil {
+			return false, err
+		}
+		isolated.detached = o.detachedJoins
+		txnSink = isolated
 	}
 	name := "oracle applier"
 	switch o.Source {
@@ -1950,6 +1988,14 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 			return err
 		})
 		stopStage = func() { cancelStage(); <-stageDone }
+	}
+	if join != nil && capture.Wrap == nil {
+		join.Persisted = applier.Persisted
+		join.PrepareRoute = joinRoute(o, db, mapping, router)
+		mysqlSource.LiveJoin = join
+		mssqlSource.LiveJoin = join
+	} else {
+		join = nil
 	}
 	sourceDone := make(chan struct{})
 	g.Go(func() error { return mysqlSink.Run(gctx) })
@@ -2005,6 +2051,7 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 			}
 			defer closeDatafile()
 			err = oraclelogminer.Run(gctx, oraclelogminer.Config{
+				LiveJoin:           join,
 				RowLocators:        capture.OracleRowLocators,
 				Fusion:             o.OracleFusionID != "",
 				FusionID:           o.OracleFusionID,
@@ -2076,6 +2123,9 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		return context.Cause(gctx)
 	})
 	err = g.Wait()
+	if errors.Is(err, postgreslogical.ErrJoined) || errors.Is(err, externalsource.ErrTableJoined) {
+		err = nil
+	}
 	if errors.Is(err, watermark.ErrSnapshotComplete) {
 		err = nil
 		if o.Source == SourceLogMiner && o.BaselineOutputFile != "" {

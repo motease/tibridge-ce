@@ -50,15 +50,18 @@ test('configured objects and editable catalog search across pages and keep off-p
   const catalog = ref(objects.map(o => ({ name: o.source, targetSchema: o.target_schema, targetTable: o.target_table, checked: false, kind: 'table' })));
   const term = ref(''), open = ref(false);
   const ctx = panel(['objectListPage', 'objectListPageSize', 'editingTaskObjects', 'objectSearchTerm', 'matchesObjectSearch',
-    'configuredObjects', 'visibleObjectEditCatalog', 'objectListTotal', 'objectListPageCount', 'objectPageItems',
+    'displayedObjects', 'configuredObjects', 'visibleObjectEditCatalog', 'objectListTotal', 'objectListPageCount', 'objectPageItems',
     'pagedConfiguredObjects', 'pagedObjectEditCatalog'], {
-    selectedTask, objectEditorOpen: open, objectEditCatalog: catalog, objectEditFilter: term, objectEditSchema: ref(''),
+    selectedTask, addingTable: ref(false), objectEditorOpen: open, objectEditCatalog: catalog, objectEditFilter: term, objectEditSchema: ref(''),
   });
   const run = code => vm.runInContext(code, ctx);
   assert.equal(run('pagedConfiguredObjects.value.length'), 10);
   run('objectListPage.value = 3');
   assert.equal(run('pagedConfiguredObjects.value[0].target_table'), 'copy20');
-  selectedTask.value.objects.pop();
+  selectedTask.value.added_tables = [{ object: selectedTask.value.objects.pop() }];
+  await nextTick();
+  assert.equal(run('pagedConfiguredObjects.value[0].target_table'), 'copy20');
+  selectedTask.value.added_tables = [];
   await nextTick();
   assert.equal(run('objectListPage.value'), 2);
   term.value = ' ARCHIVE.Copy19 ';
@@ -986,4 +989,68 @@ test('a TiDB default schema edit reaches loaded objects and preserves per-table 
   assert.deepEqual(catalog.value.map(o=>o.targetSchema),['archive','manual']);
   page.changeTargetSchema({target:{value:''}});
   assert.deepEqual(catalog.value.map(o=>o.targetSchema),['sales','manual']);
+});
+
+test('running task submits only the newly selected table and keeps the original mapping', async () => {
+  const task = { id: 'sales', state: 'running', can_add_table: true, engine: 'mysql',
+    objects: [{source:'sales.a', target_schema:'dest', target_table:'a'}],
+    added_tables: [{object:{source:'sales.b'}}] };
+  const selectedTask = ref(task), objectEditorOpen = ref(false), objectEditCatalog = ref([]);
+  const calls = [];
+  const page = panel(['displayedObjects','openObjectEditor','selectAddedTable','saveObjectEditor','tableCount'], {
+    selectedTask, canManageSelectedTask: ref(true), addingTable: ref(false), busy: ref(''), error: ref(''),
+    objectEditorOpen, objectEditCatalog, objectEditFilter: ref(''), objectEditSchema: ref(''),
+    prepareCatalog: (items, saved, schema) => {
+      assert.equal(saved.length, 0);
+      assert.equal(schema, 'dest');
+      return items;
+    },
+    taskWatermark: () => false, taskOffline: () => false, signal: () => {},
+    buildSyncObjects: catalog => catalog.filter(item => item.checked).map(item => ({source:item.name})),
+    fail: err => { throw err; },
+    loadTasks: async () => selectedTask.value.added_tables.push({object:{source:'sales.d'}}),
+    syncAPI: async (path, method, data) => {
+      if (path.endsWith('/catalog')) return ['a','b','c','d'].map(name => ({kind:'table', name:'sales.'+name}));
+      calls.push([path, method, data.object.source]);
+    },
+  });
+  await page.openObjectEditor(true);
+  assert.deepEqual(Array.from(objectEditCatalog.value, item => item.name), ['sales.c','sales.d']);
+  page.selectAddedTable(objectEditCatalog.value[0]);
+  page.selectAddedTable(objectEditCatalog.value[1]);
+  await page.saveObjectEditor();
+  assert.deepEqual(calls, [['/tasks/sales/add-table','POST','sales.d']]);
+  assert.equal(objectEditorOpen.value, false);
+  assert.equal(page.tableCount(selectedTask.value), 3);
+  assert.equal(task.objects.length, 1);
+});
+
+test('compare dialog includes added tables by default and submits only the chosen mappings', async () => {
+  const original = { kind: 'table', source: 'db.orders', target_schema: 'dst', target_table: 'orders' };
+  const added = { ...original, source: 'db.customers', target_table: 'customers' };
+  const task = { id: 'sales', objects: [original], added_tables: [{ object: added }] };
+  const compareCandidate = ref(null), compareObjectSearch = ref(''), compareSelectedKeys = ref(new Set());
+  const selection = await readFile(new URL('../src/sync/compare-selection.ts', import.meta.url), 'utf8');
+  const exports = {};
+  vm.runInNewContext(ts.transpileModule(selection, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText, { exports });
+  let submitted;
+  const page = panel(['displayedObjects', 'compareOptions', 'filteredCompareObjects', 'compareTask', 'setComparePreset',
+    'toggleCompareObject', 'selectedCompareObjectCount', 'confirmCompareSelection', 'taskDestination'], {
+    ...exports, compareCandidate, compareObjectSearch, compareSelectedKeys, compareObjectKind: ref('all'),
+    compareRecheck: ref(false), compareMissingCount: ref(0), compareDialog: ref(null), nextTick,
+    props: {canManage:true}, ordinaryTask: () => true, document: {}, HTMLElement: class {},
+    mode: ref('detail'), selectedID: ref(task.id), detailTab: ref('diff'),
+    runTask: async (_, id, body) => { submitted = body.objects.map(o => o.source); },
+  });
+  page.compareTask(task);
+  assert.equal(vm.runInContext('selectedCompareObjectCount.value', page), 2);
+  assert.match(page.taskDestination(task), /2 个对象/);
+  compareObjectSearch.value = 'dst.customers';
+  assert.equal(vm.runInContext('filteredCompareObjects.value[0].source', page), added.source);
+  page.setComparePreset('none');
+  page.toggleCompareObject(added, true);
+  await page.confirmCompareSelection();
+  assert.deepEqual(Array.from(submitted), [added.source]);
+  page.compareTask({...task, last_compare_objects:[original]}, true);
+  assert.equal(vm.runInContext('selectedCompareObjectCount.value', page), 1);
 });

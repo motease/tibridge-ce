@@ -61,7 +61,7 @@ func (c *Controller) CreateBaselineTask(ctx context.Context, request BaselineCre
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	origin, ok := c.store.get(request.OriginTaskID)
-	if !ok {
+	if !ok || origin.parentID != "" {
 		return Task{}, os.ErrNotExist
 	}
 	if !overlappingTargets(proposed, origin) || !baselineCompatible(proposed, origin) {

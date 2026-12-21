@@ -147,6 +147,10 @@ func (c *Controller) BaselineCandidates(ctx context.Context, input Task) ([]Base
 		if !overlappingTargets(proposed, task) {
 			continue
 		}
+		if task.parentID != "" {
+			out = append(out, BaselineCandidate{TaskID: task.parentID, TaskName: task.Name, State: task.State, TargetObjects: resyncTargetObjects(task), Reason: "目标表属于动态加表，请在原任务中管理"})
+			continue
+		}
 		candidate := BaselineCandidate{TaskID: task.ID, TaskName: task.Name, State: task.State, Mode: baselineMode(task), TargetObjects: resyncTargetObjects(task), Points: []BaselinePoint{}}
 		if targetEngine(proposed) != "tidb" {
 			candidate.Reason = errBaselineTarget.Error()

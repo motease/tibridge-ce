@@ -45,6 +45,7 @@ import (
 
 // Config configures a LogMiner source.
 type Config struct {
+	LiveJoin *externalsource.TableJoin
 	// RowLocators retains optional physical evidence for bounded View reads.
 	RowLocators bool
 	// Fusion enables the fixed SCN snapshot and durable log buffer protocol.
@@ -692,6 +693,25 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 	if cfg.Fusion {
 		m.query = fusionQuery(m.query)
 	}
+	if cfg.NoDictionary || cfg.Fusion && cfg.LiveJoin.Worker() || cfg.Replay != nil || cfg.Resnapshot != nil || cfg.LiveJoin.Worker() && len(lobs) > 0 {
+		cfg.LiveJoin = nil
+	}
+	m.cfg.LiveJoin = cfg.LiveJoin
+	// Keep a stable reader for live recovery as well as normal commits. Its
+	// first session, if needed, is prepared off the mining loop.
+	if cfg.LiveJoin != nil && !cfg.LiveJoin.Worker() {
+		if reader == nil {
+			reader = &lobReader{catalog: catalog, tables: map[string]*lobTable{}, maxTxn: cfg.LOBTxnMaxBytes, asOf: m.asOf, fusion: cfg.Fusion}
+		} else {
+			// prepareLOBs may share this map with the assembler's LOB metadata.
+			reader.tables = maps.Clone(reader.tables)
+		}
+	}
+	live, stopJoin, err := m.watchJoin(ctx, &cfg, asm, reader, sink.Watermark().CommitSeq)
+	if err != nil {
+		return err
+	}
+	defer stopJoin()
 	clock := &scnClock{lag: cfg.Lag}
 	var (
 		windows, transactions int
@@ -776,6 +796,9 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 					return err
 				}
 			}
+			if err := live.beforeApply(txn); err != nil {
+				return err
+			}
 			accepted, err := sink.Apply(ctx, txn)
 			if err != nil {
 				return err
@@ -829,6 +852,9 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 		return err
 	}
 	for {
+		if err := live.tick(m, lo); err != nil {
+			return err
+		}
 		cur, err := m.currentSCN(ctx)
 		if err != nil {
 			return err
@@ -913,6 +939,9 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 			stats.rowLimit = maxSparseWindowRows
 		}
 		err = m.mineWindow(ctx, m.conn, lo, hi, m.query, m.args, &online, stats, func(r minedRow) error {
+			if live.observe(r) {
+				return nil
+			}
 			return asm.addOrdered(r, func(txns []*externalsource.Txn) error {
 				var now []*externalsource.Txn
 				now, held = holdOnline(held, txns, online)
@@ -1000,7 +1029,7 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 			return err
 		}
 		lo = hi + 1
-		if hi == safe && m.streams(time.Now()) {
+		if hi == safe && !cfg.LiveJoin.Worker() && !cfg.LiveJoin.Pending() && m.streams(time.Now()) {
 			end, err := m.tail(ctx, lo, asm, clock, apply, beat, func(readSCN uint64) {
 				m.reportWatermarks(ctx, sink, readSCN)
 			})
@@ -1017,7 +1046,8 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 				// outbox until the next window atomically replaces the mining
 				// state. A crash before then can safely replay that older window.
 				asm.close()
-				asm = newAsm(seq)
+				nextAsm := newAsm(seq)
+				*asm = *nextAsm
 				lo = m.sessionStart(ctx, end.lo)
 				continue
 			}

@@ -6,6 +6,20 @@
 // `npm run i18n:check` to list text that still lacks an entry.
 
 const en: Record<string, string> = {
+  "增量同步中": "Streaming changes",
+  "全量同步中 · 已读取 {0} 行": "Copying snapshot · {0} rows read",
+  "取消添加 {0}？保留源表和目标表。": "Cancel adding {0}? Both source and target tables will be kept.",
+  "请在运行中的任务里选择一张新表": "Select one new table in a running task.",
+  "已启动新增表同步，原表继续运行": "The new table has started syncing. Existing tables continue running.",
+  "部分表异常": "Some tables failed",
+  "{0} · 检查点": "{0} · Checkpoint",
+  "取消加表": "Cancel addition",
+  "动态加表": "Add table",
+  "每次可添加一张表。新表先通过独立连接完成全量并追赶增量，原表继续同步。符合条件的新表追平后会自动并入原进程。TiDB 源端保留独立的 changefeed，由原进程统一监控。": "Add one table at a time. New tables use a separate connection for the snapshot and catch-up while existing tables keep syncing. Eligible tables automatically join the original process once caught up. TiDB sources keep separate changefeeds under a single local monitor.",
+  "已启动过的任务不能直接改动原有映射。在线日志增量任务运行时可动态加表。": "Existing mappings are locked after startup. You can add a table while log-based replication is running.",
+  "请选择一张新表，核对目标映射。目标表应为空。原任务使用自定义建表 SQL 时，请先建好新表。": "Select a new table and check the target mapping. The target should be empty. If the task uses custom DDL, create the new target first.",
+  "添加并启动同步": "Add and start sync",
+
   "企业数据复制平台": "Enterprise Data Replication Platform",
   "数据同步": "Data Sync",
   "连接管理": "Connections",

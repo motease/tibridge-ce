@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Copyright 2026 TenSafe, Inc.
 import { computed, ref, watch } from 'vue';
+import { t } from '../i18n';
 import { isSnapshotting, objectStageName, objectStateName, type ObjectRuntimeReport } from '../sync/object-status';
 const props = defineProps<{ report?: ObjectRuntimeReport; taskState?: string; canManage: boolean; busy?: boolean }>();
 const emit = defineEmits<{ retry: [source: string] }>();
@@ -22,7 +23,7 @@ function updatedAt(value?: string) {
   return Number.isNaN(date.getTime()) ? '时间不可确定' : date.toLocaleString('zh-CN', { hour12: false });
 }
 function retry(source: string, target: string) {
-  if (window.confirm(`修复后重试 ${source}？\n该对象将从新快照重新全量，替换目标表 ${target} 的数据，再接续增量。其他对象继续同步。`)) emit('retry', source);
+  if (window.confirm(t(`修复后重试 ${source}？\n该对象将从新快照重新全量，替换目标表 ${target} 的数据，再接续增量。其他对象继续同步。`))) emit('retry', source);
 }
 </script>
 <template>

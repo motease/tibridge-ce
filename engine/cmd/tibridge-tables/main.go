@@ -121,6 +121,10 @@ wm-address wm-user wm-password-file wm-database wm-read-timeout wm-tls wm-tls-ca
 	}
 	selected := flag.NewFlagSet(strings.Join(args[:2], " "), flag.ContinueOnError)
 	selected.SetOutput(diagnostics)
+	if args[1] != "sync-cmp" {
+		selected.BoolVar(&syncCmd.Options.CheckDefaultsOnly, "check-defaults-only", false, "check mapped column defaults without creating target tables or starting capture")
+		selected.BoolVar(&syncCmd.Options.AllowDefaultLoss, "allow-default-loss", false, "allow documented lossy default conversions when creating tables")
+	}
 	for _, name := range strings.Fields(flags) {
 		if original := defaults.Lookup(name); original != nil {
 			help := original.Usage

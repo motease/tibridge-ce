@@ -9,7 +9,7 @@ import { nextTick } from 'vue';
 const source = await readFile(new URL('../src/components/SyncPanel.vue', import.meta.url), 'utf8');
 const script = source.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
 const ast = ts.createSourceFile('SyncPanel.ts', script, ts.ScriptTarget.Latest, true);
-const names = ['runTask', 'taskDetailPath', 'openTaskListDetail', 'saveTargetTableConfig', 'applyPanelRoute'];
+const names = ['runTask', 'taskDetailPath', 'openTaskListDetail', 'saveTargetTableConfig', 'loadTargetTableForm', 'applyPanelRoute'];
 const functions = ast.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text));
 const javascript = ts.transpileModule(functions.map(node => node.getText(ast)).join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 const recoverySource = await readFile(new URL('../src/sync/recovery-progress.ts', import.meta.url), 'utf8');
@@ -124,4 +124,33 @@ test('an Oracle to SQL Server task can save and apply its own target DDL', async
   assert.deepEqual(messages, ['已保存建表 SQL，任务首次启动或重新全量时执行']);
   const createTargetSetup = source.match(/<section class="sync-target-table-setup">([\s\S]*?)<\/section>/)?.[1];
   assert.match(createTargetSetup, /<label :class="\{ active: form\.targetTableMode === 'managed' \}">/);
+});
+
+test('default loss requires explicit acceptance for the selected task', async () => {
+  const { context } = harness();
+  const task = { id: 'pg1', engine: 'postgres', target_table_mode: 'auto', state: 'stopped' };
+  context.selectedTask = { value: task };
+  context.tasks.value = [task];
+  context.targetTableForm = {};
+  context.signal = () => {};
+  const saved = [];
+  context.syncAPI = async (_url, _method, payload) => {
+    saved.push(payload.allow_default_loss);
+    return { ...task, allow_default_loss: payload.allow_default_loss };
+  };
+  context.loadTargetTableForm(task);
+  await context.saveTargetTableConfig();
+  context.targetTableForm.allowDefaultLoss = true;
+  await context.saveTargetTableConfig();
+  assert.equal(context.targetTableForm.allowDefaultLoss, true);
+  context.targetTableForm.ddl = 'CREATE TABLE dst.t (id BIGINT)';
+  await context.saveTargetTableConfig();
+  assert.deepEqual(saved, [false, true, false]);
+  context.targetTableForm.ddl = '';
+  context.targetTableForm.allowDefaultLoss = true;
+  const pending = context.saveTargetTableConfig();
+  context.selectedTask.value = { ...task, id: 'other', engine: 'mssql', target_engine: 'oracle' };
+  context.loadTargetTableForm(context.selectedTask.value);
+  await pending;
+  assert.equal(context.targetTableForm.allowDefaultLoss, false);
 });

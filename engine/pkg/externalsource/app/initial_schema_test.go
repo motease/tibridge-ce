@@ -58,7 +58,7 @@ func TestPostgresMySQLInitialDefaults(t *testing.T) {
 		t.Run(tc.version, func(t *testing.T) {
 			core, logs := observer.New(zap.WarnLevel)
 			t.Cleanup(log.ReplaceGlobals(zap.New(core), &log.ZapProperties{}))
-			attrs := initialddl.Attributes{Source: "public.test", MySQLDefaults: (mysqlDefinitionEnvironment{version: tc.version}).defaultSupport()}
+			attrs := initialddl.Attributes{Source: "public.test", AllowDefaultLoss: true, MySQLDefaults: (mysqlDefinitionEnvironment{version: tc.version}).defaultSupport()}
 			var columns []oracleschema.TargetColumn
 			for _, c := range []struct{ name, typ, expr string }{
 				{"id", "CHAR(36)", "uuid_generate_v4()"},
@@ -105,6 +105,49 @@ func TestPostgresMySQLInitialDefaults(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInitialDDLPostgresTextDefaultAdmission(t *testing.T) {
+	r := externalsource.TableRule{
+		Source: "app.public.messages", TargetSchema: "dst", TargetTable: "messages",
+		Columns: map[string]string{"body": "rendered_content"}, IgnoreColumns: []string{"ignored"},
+	}
+	router, err := externalsource.NewRouter(&externalsource.MappingConfig{Tables: []externalsource.TableRule{r}})
+	require.NoError(t, err)
+	rule, _, err := router.Resolve(r.Source)
+	require.NoError(t, err)
+	attrs := initialddl.Attributes{
+		Source: r.Source, MySQLDefaults: initialddl.TiDBDefaults,
+		Columns: map[string]initialddl.ColumnAttributes{
+			"body":    {Default: initialddl.PostgresDefault("''::text")},
+			"note":    {Default: initialddl.PostgresDefault("'A''中'::text")},
+			"ignored": {Default: initialddl.PostgresDefault("'skipped'::text")},
+		},
+	}
+	columns := []sourceColumn{{Name: "id", tidb: func(bool) (string, bool) { return "BIGINT", true }}}
+	for _, name := range []string{"body", "note", "ignored"} {
+		columns = append(columns, sourceColumn{Name: name, tidb: func(bool) (string, bool) { return "LONGTEXT", true }})
+	}
+	render := func() (string, error) {
+		return createTableSQLWithIndexes(rule, r, "PostgreSQL", columns, []string{"id"}, nil, attrs)
+	}
+	ddl, err := render()
+	require.Empty(t, ddl)
+	require.ErrorContains(t, err, "dst.messages")
+	require.ErrorContains(t, err, `rendered_content (LONGTEXT) 源默认值 ""`)
+	require.ErrorContains(t, err, `note (LONGTEXT) 源默认值 "A'中"`)
+	require.NotContains(t, err.Error(), "ignored")
+
+	attrs.AllowDefaultLoss = true
+	ddl, err = render()
+	require.NoError(t, err)
+	require.NotContains(t, ddl, "LONGTEXT NOT NULL DEFAULT")
+	attrs.AllowDefaultLoss = false
+	r.ColumnTypes = map[string]string{"body": "VARCHAR(512)", "note": "VARCHAR(80)"}
+	ddl, err = render()
+	require.NoError(t, err)
+	require.Contains(t, ddl, "DEFAULT ''")
+	require.Contains(t, ddl, "DEFAULT 'A''中'")
 }
 
 func TestInitialDDLMySQLMapping(t *testing.T) {
@@ -455,7 +498,7 @@ func TestInitialSQLServerMySQLDefaultsAndIdentity(t *testing.T) {
 			t.Cleanup(log.ReplaceGlobals(zap.New(core), &log.ZapProperties{}))
 			mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version", "product", "mode"}).AddRow(tc.version, "", ""))
 			gen := &initialddl.Generator{Source: "IDENTITY", Start: tc.seed, Increment: "5", Next: tc.next}
-			attrs := initialddl.Attributes{Source: "s.t", Columns: map[string]initialddl.ColumnAttributes{
+			attrs := initialddl.Attributes{Source: "s.t", AllowDefaultLoss: true, Columns: map[string]initialddl.ColumnAttributes{
 				"id":         {Generator: gen},
 				"updated_at": {Default: initialddl.SourceFunction("SQL Server", "(sysutcdatetime())")},
 				"token":      {Default: initialddl.SourceFunction("SQL Server", "(CONVERT([varbinary](16),newid()))")},
@@ -545,5 +588,68 @@ func TestInitialDDLIdentityNormalizationLimits(t *testing.T) {
 		if g != want {
 			t.Errorf("unexpected normalization of %+v to %+v", want, g)
 		}
+	}
+}
+
+func TestInitialDDLPlanChecksEveryDefaultBeforeApplying(t *testing.T) {
+	tables := []externalsource.TableRule{{Source: "app.valid"}, {Source: "app.first_error"}, {Source: "app.last_error"}}
+	var applied []string
+	run := func(checkOnly bool, support initialddl.MySQLDefaultSupport) error {
+		var plan initialDDLPlan
+		return plan.run(t.Context(), tables, checkOnly, func(i int, rule externalsource.TableRule) error {
+			attrs := initialddl.Attributes{Source: rule.Source, MySQLDefaults: support}
+			if i > 0 {
+				if _, err := attrs.MySQLColumnDefault("body", "TEXT", initialddl.Default{Kind: initialddl.TextDefault, Value: "abc"}); err != nil {
+					return err
+				}
+			}
+			return plan.add(func() error { applied = append(applied, rule.Source); return nil })
+		})
+	}
+	for _, checkOnly := range []bool{true, false} {
+		err := run(checkOnly, initialddl.TiDBDefaults)
+		require.ErrorContains(t, err, "app.first_error")
+		require.ErrorContains(t, err, "app.last_error")
+		require.Empty(t, applied)
+	}
+	require.NoError(t, run(true, initialddl.MySQL8Defaults))
+	require.Empty(t, applied)
+	require.NoError(t, run(false, initialddl.MySQL8Defaults))
+	require.Equal(t, []string{"app.valid", "app.first_error", "app.last_error"}, applied)
+}
+
+func TestInitialDDLDefaultPolicyByTarget(t *testing.T) {
+	utc := initialddl.SourceFunction("SQL Server", "(sysutcdatetime())")
+	literal := initialddl.Default{Kind: initialddl.TextDefault, Value: "O'Brien"}
+	for _, support := range []initialddl.MySQLDefaultSupport{initialddl.TiDBDefaults, initialddl.LegacyMySQLDefaults} {
+		attrs := initialddl.Attributes{Source: "dbo.orders", MySQLDefaults: support}
+		for _, typ := range []string{"TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT"} {
+			_, err := attrs.MySQLColumnDefault("label", typ, literal)
+			require.ErrorContains(t, err, "文本常量默认值")
+		}
+		_, err := attrs.MySQLColumnDefault("created", "DATETIME(6)", utc)
+		require.ErrorContains(t, err, "UTC")
+		value, err := attrs.MySQLColumnDefault("label", "VARCHAR(100)", literal)
+		require.NoError(t, err)
+		require.Equal(t, "'O''Brien'", value)
+		attrs.AllowDefaultLoss = true
+		value, err = attrs.MySQLColumnDefault("created", "DATETIME(6)", utc)
+		require.NoError(t, err)
+		require.Equal(t, "CURRENT_TIMESTAMP", value)
+		_, err = attrs.MySQLColumnDefault("created", "DATETIME(6)", initialddl.Default{Kind: initialddl.NativeExpression, Value: "unknown()"})
+		require.Error(t, err)
+	}
+	attrs := initialddl.Attributes{MySQLDefaults: initialddl.MySQL8Defaults}
+	value, err := attrs.MySQLColumnDefault("created", "DATETIME(6)", utc)
+	require.NoError(t, err)
+	require.Equal(t, "(UTC_TIMESTAMP(6))", value)
+	for _, tc := range []struct{ target, typ, want string }{
+		{"Oracle", "CLOB", " DEFAULT EMPTY_CLOB()"},
+		{"PostgreSQL", "text", " DEFAULT E''"},
+		{"SQL Server", "nvarchar(max)", " DEFAULT N''"},
+	} {
+		clause, err := initialddl.PortableColumnClause(tc.target, tc.typ, initialddl.ColumnAttributes{Default: initialddl.Default{Kind: initialddl.TextDefault}})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, clause)
 	}
 }

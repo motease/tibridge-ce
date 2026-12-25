@@ -16,6 +16,7 @@ import (
 
 const statisticsQueryTimeout = 3 * time.Second
 const statisticsCacheTTL = 30 * time.Minute
+const targetStatisticsPrefix = "目标库: "
 
 type ObjectStatistics struct {
 	Source                string `json:"source" public:"identifier"`
@@ -32,6 +33,7 @@ type ObjectStatistics struct {
 	Status                string `json:"status"`
 	Error                 string `json:"error,omitempty"`
 	CountsStale           bool   `json:"counts_stale,omitempty"`
+	targetErrorAt         time.Time
 }
 
 type TaskStatistics struct {
@@ -213,12 +215,17 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 		// successful CREATE invalidates that missing-table error, but does not
 		// provide an exact row count or justify querying the source again.
 		createdAt := logs.targetCreatedAt[strings.ToLower(item.Target)]
-		if sampleTimeErr == nil && createdAt.After(sampledAt) && item.TargetRows == nil {
+		// A queued COUNT may run after CREATE even if the batch started before it.
+		failedAt := item.targetErrorAt
+		if failedAt.IsZero() {
+			failedAt = sampledAt
+		}
+		if !failedAt.IsZero() && createdAt.After(failedAt) && item.TargetRows == nil && item.Error != "" {
 			parts := strings.Split(item.Error, "；")
 			remaining := make([]string, 0, len(parts))
 			removed := false
 			for _, part := range parts {
-				if strings.HasPrefix(part, "TiDB: ") && strings.Contains(part, "Error 1146:") {
+				if strings.HasPrefix(part, targetStatisticsPrefix+"Error 1146:") || strings.HasPrefix(part, "TiDB: Error 1146:") {
 					removed = true
 					continue
 				}
@@ -260,7 +267,7 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 		result.TargetRows = sumObjectValues(result.Objects, func(o ObjectStatistics) *int64 { return o.TargetRows })
 		result.DifferenceRows = sumObjectValues(result.Objects, func(o ObjectStatistics) *int64 { return o.DifferenceRows })
 	}
-	if clearedInitializationError {
+	if clearedInitializationError && result.Status != "cancelled" {
 		failures := 0
 		for _, item := range result.Objects {
 			if item.Status == "error" {
@@ -553,9 +560,10 @@ func (c *Controller) collectStatistics(ctx context.Context, task Task) TaskStati
 				item.SourceRows = int64Pointer(rows)
 			}
 			if targetErr != nil {
-				errorsFound = append(errorsFound, "目标库: 凭据或连接不可用")
+				errorsFound = append(errorsFound, targetStatisticsPrefix+"凭据或连接不可用")
 			} else if rows, err := countTargetObject(ctx, targetDB, task, object); err != nil {
-				errorsFound = append(errorsFound, "目标库: "+safeStatisticsError(err, string(targetPassword)))
+				item.targetErrorAt = time.Now()
+				errorsFound = append(errorsFound, targetStatisticsPrefix+safeStatisticsError(err, string(targetPassword)))
 			} else {
 				item.TargetRows = int64Pointer(rows)
 			}

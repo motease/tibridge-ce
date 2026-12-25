@@ -190,6 +190,7 @@ type Task struct {
 	MSSQLAddedColumns      string             `json:"mssql_added_columns,omitempty"`
 	TargetTableMode        string             `json:"target_table_mode"`
 	TargetTableDDL         string             `json:"target_table_ddl,omitempty"`
+	AllowDefaultLoss       bool               `json:"allow_default_loss,omitempty"`
 	LogMinerDuty           *float64           `json:"logminer_duty"`
 	LogMinerMaxDelaySec    *float64           `json:"logminer_max_delay_seconds"`
 	LogMinerLagSec         *float64           `json:"logminer_lag_seconds"`
@@ -245,8 +246,9 @@ const (
 )
 
 type TargetTableConfig struct {
-	Mode string `json:"mode"`
-	DDL  string `json:"ddl,omitempty"`
+	Mode             string `json:"mode"`
+	DDL              string `json:"ddl,omitempty"`
+	AllowDefaultLoss bool   `json:"allow_default_loss,omitempty"`
 }
 
 type RecoveryConfig struct {

@@ -76,6 +76,18 @@ func TestMySQLTableSyncExposesGTIDFailover(t *testing.T) {
 	require.Contains(t, diagnostics.String(), "-mysql-gtid-state-dir")
 }
 
+func TestTableDefaultFlags(t *testing.T) {
+	for _, driver := range []string{"oracle", "mysql", "postgres", "mssql"} {
+		for _, command := range []string{"sync", "snapshot", "sync-cmp"} {
+			var out, diagnostics bytes.Buffer
+			require.Zero(t, run(t.Context(), []string{driver, command, "--help"}, &out, &diagnostics))
+			for _, option := range []string{"-check-defaults-only", "-allow-default-loss"} {
+				require.Equal(t, command != "sync-cmp", bytes.Contains(diagnostics.Bytes(), []byte(option)))
+			}
+		}
+	}
+}
+
 func TestTableSnapshotCommands(t *testing.T) {
 	for _, driver := range []string{"oracle", "mysql", "postgres", "mssql"} {
 		var out, diagnostics bytes.Buffer

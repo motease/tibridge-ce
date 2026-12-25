@@ -64,7 +64,8 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		}
 	}
 	oracleMajor := 0
-	if allowCreate && (options.Source == SourceLogMiner || options.Source == SourceFingerprint) {
+	oracleSnapshot := options.Source == SourceWatermark && options.Watermark.Type == WatermarkOracle && options.BaseTablesOnly
+	if allowCreate && (options.Source == SourceLogMiner || options.Source == SourceFingerprint || oracleSnapshot) {
 		oracleMajor, err = oraclelogminer.ServerMajor(ctx, conn)
 		if err != nil {
 			return err
@@ -91,7 +92,8 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		}
 		defer batch.FinishTargetColumns()
 	}
-	return walkInitialStructures(ctx, mapping.Tables, "prepare", func(_ int, r externalsource.TableRule) error {
+	var plan initialDDLPlan
+	return plan.run(ctx, mapping.Tables, options.CheckDefaultsOnly, func(_ int, r externalsource.TableRule) error {
 		rule, ok, err := router.Resolve(r.Source)
 		if err != nil || !ok {
 			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf("cannot resolve table %s", r.Source))
@@ -151,9 +153,10 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 			}
 		}
 		attrs.Source = r.Source
+		attrs.AllowDefaultLoss = options.AllowDefaultLoss
 		attrs.SelectKey(key, r.Key)
 		if !ts.mysql() {
-			if err := preparePortableColumns(ctx, ts, target, rule, r, database, srcCols, key, keys, attrs, allowCreate); err != nil {
+			if err := preparePortableColumns(&plan, ctx, ts, target, rule, r, database, srcCols, key, keys, attrs, allowCreate); err != nil {
 				return err
 			}
 			return nil
@@ -171,10 +174,9 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 			fillMissingTableComment: options.BaseTablesOnly && options.Source == SourceLogMiner &&
 				options.CreateTargetTables && attrs.MySQLDefaults == initialddl.TiDBDefaults,
 		}
-		if err := prepareInitialMySQL(ctx, options.target(), target, rule, ddl, allowCreate, attrs, opts); err != nil {
-			return err
-		}
-		return nil
+		return plan.add(func() error {
+			return prepareInitialMySQL(ctx, options.target(), target, rule, ddl, allowCreate, attrs, opts)
+		})
 	})
 }
 

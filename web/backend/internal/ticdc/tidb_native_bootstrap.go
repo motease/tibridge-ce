@@ -466,7 +466,8 @@ func prepareNativeCrossTarget(ctx context.Context, t Task, dir, binary, password
 	case TargetTableModeAuto:
 		// TiDB exposes its source catalog over the MySQL SQL interface.
 		t.Engine = "mysql"
-		args := []string{"source", "mysql", "sync", "--create-target-tables", "--prepare-target-tables-only", "--source-id", "tidb:" + t.ID + ":table", "--mapping", filepath.Join(dir, "tables.json")}
+		args := []string{"source", "mysql", "sync", "--prepare-target-tables-only", "--source-id", "tidb:" + t.ID + ":table", "--mapping", filepath.Join(dir, "tables.json")}
+		args = append(args, autoCreateArgs(t)...)
 		args = append(args, sourceArgs(t, filepath.Join(dir, "source.pwd"))...)
 		if targetEngine(t) == "oracle" {
 			args = append(args, "--checkpoint-schema", targetCheckpointSchema(t))

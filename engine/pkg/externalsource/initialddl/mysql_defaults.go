@@ -29,6 +29,13 @@ func (a Attributes) MySQLColumnDefault(name, typ string, d Default) (string, err
 			return "", fmt.Errorf("UUID expression defaults require MySQL 8.0.13 or later")
 		}
 	}
+	if d.Kind == UTCClock && a.MySQLDefaults != MySQL8Defaults {
+		if !a.AllowDefaultLoss {
+			return "", fmt.Errorf("目标只能使用会话时区的 CURRENT_TIMESTAMP，无法保证 UTC 时间")
+		}
+		Warn(a.Source, fmt.Sprintf("列 %s 的 UTC 默认值 %s 转为 CURRENT_TIMESTAMP；依赖该默认值的目标写入连接需使用 +00:00 时区", name, d.Value))
+		return "CURRENT_TIMESTAMP", nil
+	}
 	if d.Kind != TextDefault {
 		return d.MySQLDefault(a.NoBackslashEscapes)
 	}
@@ -45,6 +52,9 @@ func (a Attributes) MySQLColumnDefault(name, typ string, d Default) (string, err
 		return mysqlJSONDefault(d.Value, a.NoBackslashEscapes, a.MySQLDefaults)
 	case "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT":
 		if a.MySQLDefaults != MySQL8Defaults {
+			if !a.AllowDefaultLoss {
+				return "", fmt.Errorf("目标不支持文本常量默认值")
+			}
 			Warn(a.Source, fmt.Sprintf("目标列 %s (%s) 跳过文本常量默认值：目标不支持此表达式；目标端单独插入时需显式提供该值", name, typ))
 			return "", nil
 		}

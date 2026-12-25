@@ -480,7 +480,7 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 			args = append(args, "--object-failure-policy", "isolate", "--object-state-file", r.store.path(t.ID, kind+"-objects.json"), "--object-retry-file", r.store.path(t.ID, kind+"-object-retries.json"))
 		}
 		if targetTableMode(t) == TargetTableModeAuto {
-			args = append(args, "--create-target-tables")
+			args = append(args, autoCreateArgs(t)...)
 		}
 		args = append(args, "--progress-interval", "5s",
 			"--error-stuck-duration", fmt.Sprintf("%dm", t.ErrorStuckMinutes),
@@ -688,7 +688,7 @@ func (r *runner) watermarkCommand(t Task, kind string) (*exec.Cmd, error) {
 		}
 	}
 	if targetTableMode(t) == TargetTableModeAuto {
-		args = append(args, "--create-target-tables")
+		args = append(args, autoCreateArgs(t)...)
 	}
 	args = append(args, "--progress-interval", "5s",
 		"--error-stuck-duration", fmt.Sprintf("%dm", t.ErrorStuckMinutes),
@@ -813,6 +813,10 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 			return err
 		}
 	}
+	rowLimit, rowDetail, err := r.mysqlRowPreflight(prepareCtx, t)
+	if err != nil {
+		return fmt.Errorf("[manual_recovery_required] 大行预检失败: %w", err)
+	}
 	if err := r.prepareTaskCheckpoint(prepareCtx, t); err != nil {
 		return err
 	}
@@ -828,6 +832,9 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	result, err := r.preflightTask(ctx, t)
 	if err != nil {
 		return err
+	}
+	if rowLimit > 0 {
+		result.Checks = append(result.Checks, Check{Name: "MySQL → TiDB 单行大小", OK: true, Detail: rowDetail})
 	}
 	result.Status = "passed"
 	if !allChecksPass(result.Checks) {
@@ -919,6 +926,10 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		cmd, err := r.command(t, kind, "sync")
 		if err != nil {
 			return err
+		}
+		if kind == "table" && rowLimit > 0 {
+			limit := strconv.FormatInt(rowLimit, 10)
+			cmd.Args = append(cmd.Args, "--max-row-bytes", limit, "--txn-split-bytes", limit)
 		}
 		if err := r.attachRuntimePolicy(t, kind, cmd); err != nil {
 			return err

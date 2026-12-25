@@ -78,7 +78,7 @@ func TestInitialOracleSQLServerDecimalMapping(t *testing.T) {
 	defer db.Close()
 	mock.ExpectQuery("SELECT t.object_id").WithArgs("replica", "target_table").
 		WillReturnRows(sqlmock.NewRows([]string{"id", "schema", "table"}))
-	err = preparePortableColumns(t.Context(), target, db, rule, ruleConfig, "Oracle", columns, []string{"ID"}, nil, initialddl.Attributes{}, true)
+	err = preparePortableColumns(nil, t.Context(), target, db, rule, ruleConfig, "Oracle", columns, []string{"ID"}, nil, initialddl.Attributes{}, true)
 	for _, want := range []string{"APP.SOURCE_TABLE", "val (NUMBER)", "free_number (NUMBER)", "oracle_float (FLOAT(126))", "column_types"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("expected %q in the error, got %v", want, err)
@@ -163,7 +163,7 @@ func TestInitialOracleSQLServerUnicodeCollation(t *testing.T) {
 			target := sqlTarget{kind: targetTSQL, dialect: d}
 			source := oracleColumns([]oracleschema.Column{{Name: "NATIONAL_VARIABLE", DataType: "VARCHAR2", CharLength: 40, DataLength: 160}}, "AL32UTF8", "AL16UTF16")
 			widths := oracleSQLServerTextWidths(target, "Oracle", rule, config, source)
-			err = prepareInitialPortable(t.Context(), target, db, rule, "Oracle", table, nil, initialddl.Attributes{}, true, widths)
+			err = prepareInitialPortable(nil, t.Context(), target, db, rule, "Oracle", table, nil, initialddl.Attributes{}, true, widths)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -262,7 +262,7 @@ func TestOracleSQLServerExistingTextWidthIsNotChanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	err = prepareInitialPortable(t.Context(), sqlTarget{kind: targetTSQL, dialect: d}, db, rule, "Oracle",
+	err = prepareInitialPortable(nil, t.Context(), sqlTarget{kind: targetTSQL, dialect: d}, db, rule, "Oracle",
 		table, nil, initialddl.Attributes{}, true, map[string]int{"text": 80})
 	if err != nil {
 		t.Fatal(err)
@@ -275,7 +275,7 @@ func TestOracleSQLServerExistingTextWidthIsNotChanged(t *testing.T) {
 	}
 }
 
-func TestInitialDDLPostgresOracleEmptyDefault(t *testing.T) {
+func TestInitialDDLOracleEmptyDefault(t *testing.T) {
 	r := externalsource.TableRule{Source: "public.shares", TargetSchema: "APP", TargetTable: "SHARES"}
 	router, err := externalsource.NewRouter(&externalsource.MappingConfig{Tables: []externalsource.TableRule{r}})
 	if err != nil {
@@ -290,6 +290,7 @@ func TestInitialDDLPostgresOracleEmptyDefault(t *testing.T) {
 		name, source, catalog, wantError string
 		nullable, keyDefault             bool
 	}{
+		{"default protection", "PostgreSQL", "", "无法保留空字符串默认值", true, false},
 		{"null", "PostgreSQL", "NULL", "", true, false},
 		{"empty literal", "PostgreSQL", "''", "", true, false},
 		{"space is a value", "PostgreSQL", "' '", "default differs", true, false},
@@ -297,9 +298,12 @@ func TestInitialDDLPostgresOracleEmptyDefault(t *testing.T) {
 		{"required target", "PostgreSQL", "", "rejects source NULL", false, false},
 		{"row key", "PostgreSQL", "", "row key ID", true, true},
 		{"strict Oracle", "PostgreSQL", "", "cannot preserve an empty non-NULL value", true, false},
-		{"other source", "MySQL", "", "Oracle treats an empty string default as NULL", true, false},
+		{"default protection", "MySQL", "", "无法保留空字符串默认值", true, false},
+		{"default protection", "SQL Server", "", "无法保留空字符串默认值", true, false},
+		{"converted", "MySQL", "NULL", "", true, false},
+		{"converted", "SQL Server", "NULL", "", true, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(tc.source+"/"+tc.name, func(t *testing.T) {
 			table := ir.Table{Schema: "APP", Name: "SHARES", Columns: []ir.Column{{Name: "ID", Type: typ}, {Name: "SUBJECT", Type: typ}}, HandleKey: []int{0}}
 			actual := &sqltarget.TargetTable{Schema: "APP", Name: "SHARES", Columns: []sqltarget.TargetColumn{{Name: "ID", Type: typ}, {Name: "SUBJECT", Type: typ, Nullable: tc.nullable}}, UniqueKeys: [][]int{{0}}}
 			d := oracle.New()
@@ -311,7 +315,7 @@ func TestInitialDDLPostgresOracleEmptyDefault(t *testing.T) {
 			if tc.keyDefault {
 				col = "id"
 			}
-			attrs := initialddl.Attributes{Columns: map[string]initialddl.ColumnAttributes{col: {Default: initialddl.PostgresDefault("''::character varying")}}}
+			attrs := initialddl.Attributes{AllowDefaultLoss: tc.name != "default protection", Columns: map[string]initialddl.ColumnAttributes{col: {Default: initialddl.Default{Kind: initialddl.TextDefault}}}}
 			db, m, err := sqlmock.New()
 			if err != nil {
 				t.Fatal(err)
@@ -320,7 +324,7 @@ func TestInitialDDLPostgresOracleEmptyDefault(t *testing.T) {
 			if tc.catalog != "" {
 				m.ExpectQuery("SELECT COLUMN_NAME,DATA_DEFAULT").WithArgs("APP", "SHARES").WillReturnRows(sqlmock.NewRows([]string{"column_name", "data_default"}).AddRow("SUBJECT", tc.catalog))
 			}
-			err = prepareInitialPortable(context.Background(), sink, db, rule, tc.source, table, nil, attrs, true, nil)
+			err = prepareInitialPortable(nil, context.Background(), sink, db, rule, tc.source, table, nil, attrs, true, nil)
 			if tc.wantError == "" && err != nil || tc.wantError != "" && (err == nil || !strings.Contains(err.Error(), tc.wantError)) {
 				t.Fatalf("got %v, want %q", err, tc.wantError)
 			}
@@ -356,7 +360,7 @@ func TestInitialPortableBindsAttributesToPhysicalNames(t *testing.T) {
 	defer db.Close()
 	m.ExpectQuery("SELECT a.attname,pg_get_expr").WithArgs("Archive", "OrderCopy").WillReturnRows(sqlmock.NewRows([]string{"name", "default"}).AddRow("orderID", "17"))
 	m.ExpectQuery("SELECT col_description").WithArgs("Archive", "OrderCopy", "orderID").WillReturnRows(sqlmock.NewRows([]string{"comment"}).AddRow("id"))
-	if err := prepareInitialPortable(context.Background(), sink, db, rule, "MySQL", table, nil, attrs, true, nil); err != nil {
+	if err := prepareInitialPortable(nil, context.Background(), sink, db, rule, "MySQL", table, nil, attrs, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.ExpectationsWereMet(); err != nil {

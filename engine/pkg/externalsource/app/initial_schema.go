@@ -36,6 +36,30 @@ func walkInitialStructures(ctx context.Context, tables []externalsource.TableRul
 	return err
 }
 
+// Each source plans every mapped definition before applying any target DDL.
+// A read-only preflight uses the identical plan and discards its actions.
+type initialDDLPlan []func() error
+
+func (p *initialDDLPlan) run(ctx context.Context, tables []externalsource.TableRule, checkOnly bool, plan func(int, externalsource.TableRule) error) error {
+	if err := walkInitialStructures(ctx, tables, "plan", plan); err != nil || checkOnly {
+		return err
+	}
+	if len(*p) != len(tables) {
+		return fmt.Errorf("incomplete target table plan: %d actions for %d tables", len(*p), len(tables))
+	}
+	return walkInitialStructures(ctx, tables, "prepare", func(i int, _ externalsource.TableRule) error {
+		return (*p)[i]()
+	})
+}
+
+func (p *initialDDLPlan) add(apply func() error) error {
+	if p == nil {
+		return apply()
+	}
+	*p = append(*p, apply)
+	return nil
+}
+
 // Resume-time source guards keep their original error classification. Only
 // initial admission accumulates a terminal structure report.
 func inspectStructures(ctx context.Context, rules []externalsource.TableRule, initial bool, operation string, inspect func(int, externalsource.TableRule) error) error {
@@ -163,11 +187,6 @@ func applyMySQLAttributes(env mysqlDefinitionEnvironment, attrs *initialddl.Attr
 	for name, col := range attrs.Columns {
 		if !include(name) {
 			continue
-		}
-		if col.Default.Kind == initialddl.UTCClock && attrs.MySQLDefaults != initialddl.MySQL8Defaults {
-			initialddl.Warn(attrs.Source, fmt.Sprintf("列 %s 的 UTC 默认值 %s 转为 CURRENT_TIMESTAMP；依赖该默认值的目标写入连接需使用 +00:00 时区", name, col.Default.Value))
-			col.Default = initialddl.Default{Kind: initialddl.CurrentTimestamp, Value: "CURRENT_TIMESTAMP"}
-			attrs.Columns[name] = col
 		}
 		if g := col.Generator; g != nil {
 			normalizeMySQLGenerator(attrs.Source, name, g)
@@ -517,7 +536,7 @@ func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *exter
 	return nil
 }
 
-func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule *externalsource.ResolvedRule, sourceDB string, table ir.Table, indexes []initialddl.Index, attrs initialddl.Attributes, allowCreate bool, textWidths map[string]int, partials ...pgPartialPlan) error {
+func prepareInitialPortable(plan *initialDDLPlan, ctx context.Context, ts targetSQL, db *sql.DB, rule *externalsource.ResolvedRule, sourceDB string, table ir.Table, indexes []initialddl.Index, attrs initialddl.Attributes, allowCreate bool, textWidths map[string]int, partials ...pgPartialPlan) error {
 	d := ts.(sqlTarget).dialect
 	name := rule.TargetSchema + "." + rule.TargetTable
 	actual, err := d.LoadTable(ctx, db, rule.TargetSchema, rule.TargetTable)
@@ -550,14 +569,19 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		}
 	}
 	generators := 0
+	var missingDefaults []string
 	for i, column := range table.Columns {
 		a := targetAttrs.Columns[column.Name]
 		typ := d.ColumnType(column.Type)
-		if sourceDB == "PostgreSQL" && d.Name() == "Oracle" && column.Type.Kind == ir.KindString && a.Default == (initialddl.Default{Kind: initialddl.TextDefault}) {
+		if d.Name() == "Oracle" && column.Type.Kind == ir.KindString && a.Default == (initialddl.Default{Kind: initialddl.TextDefault}) {
 			if slices.Contains(table.HandleKey, i) {
-				return fmt.Errorf("target %s row key %s cannot store the PostgreSQL empty string default as Oracle NULL", name, column.Name)
+				return fmt.Errorf("target %s row key %s cannot store the %s empty string default as Oracle NULL", name, column.Name, sourceDB)
 			}
 			if strings.HasPrefix(typ, "VARCHAR2(") {
+				if !attrs.AllowDefaultLoss || a.DefaultOnNull {
+					missingDefaults = append(missingDefaults, fmt.Sprintf("%s (%s) 无法保留空字符串默认值 ''，Oracle 会将其转换为 NULL", column.Name, typ))
+					continue
+				}
 				// Use the writer's check so an explicitly strict Oracle sink
 				// rejects the lossy conversion before the first snapshot row.
 				dst := sqltarget.TargetColumn{Name: column.Name, Type: column.Type, TypeName: typ, Nullable: true}
@@ -569,7 +593,7 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 				a.Default = initialddl.Default{Kind: initialddl.NullDefault}
 				targetAttrs.Columns[column.Name] = a
 				table.Columns[i].Nullable = true
-				initialddl.Warn(attrs.Source, fmt.Sprintf("目标列 %s (%s) 将 PostgreSQL 空字符串默认值映射为 NULL", column.Name, typ))
+				initialddl.Warn(attrs.Source, fmt.Sprintf("目标列 %s (%s) 将 %s 空字符串默认值映射为 NULL", column.Name, typ, sourceDB))
 			}
 		}
 		if a.Generator != nil {
@@ -583,7 +607,11 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		}
 		clause, err := initialddl.PortableColumnClause(d.Name(), typ, a)
 		if err != nil {
-			return fmt.Errorf("target %s column %s: %w", name, column.Name, err)
+			if a.Generator != nil || a.OnUpdate.Kind != initialddl.NoDefault {
+				return fmt.Errorf("target %s column %s: %w", name, column.Name, err)
+			}
+			missingDefaults = append(missingDefaults, fmt.Sprintf("%s (%s) 源默认值 %q（%v）", column.Name, typ, a.Default.Value, err))
+			continue
 		}
 		if unicodeCollation != "" && strings.HasPrefix(typ, "nvarchar(") {
 			clause = " COLLATE " + unicodeCollation + clause
@@ -591,6 +619,9 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		if clause != "" {
 			clauses[column.Name] = clause
 		}
+	}
+	if len(missingDefaults) > 0 {
+		return fmt.Errorf("目标表 %s 无法等价保留默认值：%s。请调整列映射或使用预置建表 SQL", name, strings.Join(missingDefaults, "、"))
 	}
 	var want initialShape
 	for _, c := range table.Columns {
@@ -646,115 +677,117 @@ func prepareInitialPortable(ctx context.Context, ts targetSQL, db *sql.DB, rule 
 		targetAttrs.IndexComments[x.Name] = attrs.IndexComments[idx.Name]
 		extra = append(extra, x)
 	}
-	if actual == nil {
-		if !allowCreate {
-			return fmt.Errorf("missing precreated target %s", name)
-		}
-		createTable, err := widenOracleSQLServerText(ctx, db, table, textWidths, d, extra)
-		if err != nil {
-			return err
-		}
-		if err := ts.createIRTable(ctx, db, rule, createTable, clauses); err != nil {
-			return err
-		}
-		actual, err = d.LoadTable(ctx, db, rule.TargetSchema, rule.TargetTable)
-		if err != nil {
-			return err
-		}
+	return plan.add(func() error {
 		if actual == nil {
-			return fmt.Errorf("target %s is missing after CREATE", name)
-		}
-		// Verify newly created columns against the width actually requested.
-		for i := range want.columns {
-			want.columns[i].Type = createTable.Columns[i].Type
-		}
-	}
-	var got initialShape
-	got.columns = actual.Columns
-	names := func(offsets []int) []string {
-		var result []string
-		for _, i := range offsets {
-			result = append(result, strings.ToLower(actual.Columns[i].Name))
-		}
-		return result
-	}
-	got.handles = make([][]string, 0, len(actual.UniqueKeys))
-	for _, u := range actual.UniqueKeys {
-		got.handles = append(got.handles, names(u))
-	}
-	for _, idx := range actual.Indexes {
-		if idx.Unique && !idx.Disabled {
-			if len(idx.Columns) == 0 && slices.ContainsFunc(partials, func(p pgPartialPlan) bool { return p.oracleVirtualIndex(idx.Name) }) {
-				continue
+			if !allowCreate {
+				return fmt.Errorf("missing precreated target %s", name)
 			}
-			got.unique = append(got.unique, names(idx.Columns))
-		}
-	}
-	for _, p := range partials {
-		p.validateUniqueShape(&want)
-	}
-	if err := validateInitialShape(want, got, false); err != nil {
-		return fmt.Errorf("target %s: %w", name, err)
-	}
-	if allowCreate {
-		// LoadTable can resolve an existing quoted identifier by an unambiguous
-		// case-insensitive match. Bind attributes and index members to the
-		// exact physical spelling used by the writer.
-		physical := make(map[string]string, len(actual.Columns))
-		for _, c := range actual.Columns {
-			physical[strings.ToLower(c.Name)] = c.Name
-		}
-		mapped := make(map[string]initialddl.ColumnAttributes, len(targetAttrs.Columns))
-		for name, col := range targetAttrs.Columns {
-			mapped[physical[strings.ToLower(name)]] = col
-		}
-		targetAttrs.Columns = mapped
-		for i, idx := range extra {
-			for j, col := range idx.Columns {
-				extra[i].Columns[j] = physical[strings.ToLower(col)]
+			createTable, err := widenOracleSQLServerText(ctx, db, table, textWidths, d, extra)
+			if err != nil {
+				return err
 			}
-			for j, col := range idx.NullableColumns {
-				extra[i].NullableColumns[j] = physical[strings.ToLower(col)]
+			if err := ts.createIRTable(ctx, db, rule, createTable, clauses); err != nil {
+				return err
+			}
+			actual, err = d.LoadTable(ctx, db, rule.TargetSchema, rule.TargetTable)
+			if err != nil {
+				return err
+			}
+			if actual == nil {
+				return fmt.Errorf("target %s is missing after CREATE", name)
+			}
+			// Verify newly created columns against the width actually requested.
+			for i := range want.columns {
+				want.columns[i].Type = createTable.Columns[i].Type
 			}
 		}
-		if err := sqltarget.PrepareInitialIndexes(ctx, d, db, actual, extra); err != nil {
-			return err
+		var got initialShape
+		got.columns = actual.Columns
+		names := func(offsets []int) []string {
+			var result []string
+			for _, i := range offsets {
+				result = append(result, strings.ToLower(actual.Columns[i].Name))
+			}
+			return result
 		}
-		if err := sqltarget.VerifyInitialDefaults(ctx, d, db, actual, targetAttrs); err != nil {
-			return err
+		got.handles = make([][]string, 0, len(actual.UniqueKeys))
+		for _, u := range actual.UniqueKeys {
+			got.handles = append(got.handles, names(u))
 		}
-		if err := sqltarget.PrepareInitialGenerators(ctx, d, db, actual, targetAttrs); err != nil {
-			return err
+		for _, idx := range actual.Indexes {
+			if idx.Unique && !idx.Disabled {
+				if len(idx.Columns) == 0 && slices.ContainsFunc(partials, func(p pgPartialPlan) bool { return p.oracleVirtualIndex(idx.Name) }) {
+					continue
+				}
+				got.unique = append(got.unique, names(idx.Columns))
+			}
 		}
-		if err := sqltarget.PrepareInitialComments(ctx, d, db, actual, extra, targetAttrs); err != nil {
-			return err
+		for _, p := range partials {
+			p.validateUniqueShape(&want)
 		}
-	}
-	for _, p := range partials {
-		p.schema, p.table = actual.Schema, actual.Name
-		if err := p.prepare(ctx, db, allowCreate); err != nil {
+		if err := validateInitialShape(want, got, false); err != nil {
 			return fmt.Errorf("target %s: %w", name, err)
 		}
 		if allowCreate {
-			if err := p.prepareComments(ctx, d, db, rule.Source); err != nil {
+			// LoadTable can resolve an existing quoted identifier by an unambiguous
+			// case-insensitive match. Bind attributes and index members to the
+			// exact physical spelling used by the writer.
+			physical := make(map[string]string, len(actual.Columns))
+			for _, c := range actual.Columns {
+				physical[strings.ToLower(c.Name)] = c.Name
+			}
+			mapped := make(map[string]initialddl.ColumnAttributes, len(targetAttrs.Columns))
+			for name, col := range targetAttrs.Columns {
+				mapped[physical[strings.ToLower(name)]] = col
+			}
+			targetAttrs.Columns = mapped
+			for i, idx := range extra {
+				for j, col := range idx.Columns {
+					extra[i].Columns[j] = physical[strings.ToLower(col)]
+				}
+				for j, col := range idx.NullableColumns {
+					extra[i].NullableColumns[j] = physical[strings.ToLower(col)]
+				}
+			}
+			if err := sqltarget.PrepareInitialIndexes(ctx, d, db, actual, extra); err != nil {
+				return err
+			}
+			if err := sqltarget.VerifyInitialDefaults(ctx, d, db, actual, targetAttrs); err != nil {
+				return err
+			}
+			if err := sqltarget.PrepareInitialGenerators(ctx, d, db, actual, targetAttrs); err != nil {
+				return err
+			}
+			if err := sqltarget.PrepareInitialComments(ctx, d, db, actual, extra, targetAttrs); err != nil {
 				return err
 			}
 		}
-	}
-	logInitialStructureReady(attrs.Source)
-	return nil
+		for _, p := range partials {
+			p.schema, p.table = actual.Schema, actual.Name
+			if err := p.prepare(ctx, db, allowCreate); err != nil {
+				return fmt.Errorf("target %s: %w", name, err)
+			}
+			if allowCreate {
+				if err := p.prepareComments(ctx, d, db, rule.Source); err != nil {
+					return err
+				}
+			}
+		}
+		logInitialStructureReady(attrs.Source)
+		return nil
+	})
 }
 
 func logInitialStructureReady(source string) {
 	log.Info("validated initial target structure", zap.String("source", source))
 }
 
-func preparePortableColumns(ctx context.Context, ts targetSQL, db *sql.DB, rule *externalsource.ResolvedRule, r externalsource.TableRule, database string, cols []sourceColumn, key []string, indexes []initialddl.Index, attrs initialddl.Attributes, allowCreate bool, partials ...pgPartialPlan) error {
+func preparePortableColumns(plan *initialDDLPlan, ctx context.Context, ts targetSQL, db *sql.DB, rule *externalsource.ResolvedRule, r externalsource.TableRule, database string, cols []sourceColumn, key []string, indexes []initialddl.Index, attrs initialddl.Attributes, allowCreate bool, partials ...pgPartialPlan) error {
 	table, err := targetIRTable(ts.(sqlTarget).dialect.FoldName, rule, r, database, cols, key)
 	if err != nil {
 		return err
 	}
 	attrs.Source = r.Source
 	widths := oracleSQLServerTextWidths(ts.(sqlTarget), database, rule, r, cols)
-	return prepareInitialPortable(ctx, ts, db, rule, database, table, indexes, attrs, allowCreate, widths, partials...)
+	return prepareInitialPortable(plan, ctx, ts, db, rule, database, table, indexes, attrs, allowCreate, widths, partials...)
 }

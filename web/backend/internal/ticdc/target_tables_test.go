@@ -129,6 +129,57 @@ func TestManagedTargetDDLRecovery(t *testing.T) {
 	}
 }
 
+func TestPostgresTextDefaultsBeforeResync(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "cdc")
+	const probe = `#!/bin/sh
+case " $* " in
+  *" --help "*) exit 0 ;;
+  *" --check-defaults-only "*) ;;
+  *) exit 2 ;;
+esac
+case " $* " in
+  *" --allow-default-loss "*) exit 0 ;;
+esac
+echo '[initial_structure_failed] [{"object":"app.public.messages","reason":"rendered_content (LONGTEXT) 源默认值 \"示例\""}]'
+exit 1
+`
+	if err := os.WriteFile(binary, []byte(probe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{CaptureModeLog, CaptureModeSnapshot} {
+		t.Run(mode, func(t *testing.T) {
+			store := newTestStore(t)
+			task := newTestTask("defaults")
+			task.Engine, task.Source.Database, task.CaptureMode = "postgres", "app", mode
+			task.Objects = []Object{{Kind: "table", Source: "app.public.messages", TargetSchema: "dst", TargetTable: "messages"}}
+			created, err := store.create(task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := newRunner(store, binary)
+			c := &Controller{runner: r, store: store}
+			err = c.checkResyncDDL(t.Context(), created)
+			if err == nil || !strings.Contains(err.Error(), "app.public.messages：rendered_content") {
+				t.Fatalf("missing default did not block reset with a column-specific error: %v", err)
+			}
+			updated, err := r.updateTargetTables(task.ID, TargetTableConfig{Mode: TargetTableModeAuto, AllowDefaultLoss: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !updated.AllowDefaultLoss || resyncFingerprint(updated) == resyncFingerprint(created) {
+				t.Fatal("acceptance must invalidate the old reset confirmation")
+			}
+			if err := c.checkResyncDDL(t.Context(), updated); err != nil {
+				t.Fatal(err)
+			}
+			existing, err := r.updateTargetTables(task.ID, TargetTableConfig{Mode: TargetTableModeExisting, AllowDefaultLoss: true})
+			if err != nil || existing.AllowDefaultLoss {
+				t.Fatalf("switching to existing targets should clear acceptance: %v", err)
+			}
+		})
+	}
+}
+
 func TestInferredTargetPreparationRequiresNoCheckpoint(t *testing.T) {
 	store := newTestStore(t)
 	const ddl = "CREATE TABLE db.t (id BIGINT PRIMARY KEY)"
@@ -341,5 +392,65 @@ func TestOracleToSQLServerManagedDDL(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestAutoDefaultPolicyRoutes(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "cdc-source")
+	const probe = `#!/bin/sh
+case " $* " in
+  *" --help "*) echo '-object-failure-policy -object-state-file -object-retry-file'; exit 0 ;;
+esac
+for flag in --create-target-tables --check-defaults-only; do
+  case " $* " in *" $flag "*) ;; *) exit 2 ;; esac
+done
+case " $* " in
+  *" --allow-default-loss "*) exit 0 ;;
+esac
+echo 'blocked incompatible default'
+exit 1
+`
+	if err := os.WriteFile(binary, []byte(probe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	sources := map[string]string{"oracle": "APP.ORDERS", "mysql": "app.orders", "tidb": "app.orders", "postgres": "app.public.orders", "mssql": "dbo.orders"}
+	for source, table := range sources {
+		for target := range sources {
+			for _, mode := range []string{CaptureModeSnapshot, CaptureModeLog} {
+				t.Run(source+"_to_"+target+"/"+mode, func(t *testing.T) {
+					task := newTestTask("defaults")
+					task.Engine, task.TargetEngine, task.CaptureMode = source, target, mode
+					task.Source.Database, task.Source.Service = "app", "FREEPDB1"
+					task.Target.Database, task.Target.Service = "replica", "FREEPDB1"
+					task.Objects = []Object{{Kind: "table", Source: table, TargetSchema: "archive", TargetTable: "orders"}}
+					task.TargetTableMode = TargetTableModeAuto
+					if source == "tidb" && mode == CaptureModeLog {
+						task.TiDBCDCAddress, task.TiDBTimeZone = "http://127.0.0.1:8300", "UTC"
+					}
+					store := newTestStore(t)
+					created, err := store.create(task)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if source == "tidb" && target == "tidb" && mode == CaptureModeLog {
+						if usesDefaultConversion(created) {
+							t.Fatal("native DDL should be copied directly")
+						}
+						return
+					}
+					if !usesDefaultConversion(created) {
+						t.Fatal("missing default check")
+					}
+					r := newRunner(store, binary)
+					if err := r.checkTableDefinitions(t.Context(), created, "--check-defaults-only"); err == nil || !strings.Contains(err.Error(), "blocked incompatible default") {
+						t.Fatalf("expected strict preflight: %v", err)
+					}
+					created.AllowDefaultLoss = true
+					if err := r.checkTableDefinitions(t.Context(), created, "--check-defaults-only"); err != nil {
+						t.Fatal(err)
+					}
+				})
+			}
+		}
 	}
 }

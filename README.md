@@ -2,7 +2,17 @@
 
 [简体中文](README.zh.md) · English
 
-TiBridge CE is the open-source edition of TiBridge DTS for migrating and replicating database tables across MySQL, Oracle, SQL Server, PostgreSQL, and TiDB. Use the web console to configure connections, select tables, and follow each task from schema preparation through ongoing replication.
+TiBridge CE is the open-source edition of TiBridge DTS. Use the web console to copy database tables once or keep them in sync with log-based change data capture (CDC). Compare source and target rows before cutover.
+
+[Docker Compose](#docker-compose) · [Linux installer](#linux-installer) · [Releases](https://github.com/motease/tibridge-ce/releases) · [Tested database pairs (Chinese)](engine/COMPATIBILITY.md)
+
+## Try a migration to TiDB
+
+**[MySQL → TiDB: replicate two orders](#replicate-orders-from-mysql-to-tidb).** Copy the first order, insert a second one on MySQL, then query TiDB to verify that CDC picked it up.
+
+For other sources, follow the step-by-step guides in Chinese: [PostgreSQL → TiDB](docs/migrate-postgresql-to-tidb.zh.md) · [SQL Server → TiDB](docs/migrate-sqlserver-to-tidb.zh.md) · [Oracle → TiDB](docs/migrate-oracle-to-tidb.zh.md).
+
+Migrating **from** TiDB? See the [TiDB source examples](engine/tests/ce/tidb-source/README.md). Supported types and setup requirements vary by database pair.
 
 ## Features
 
@@ -80,13 +90,13 @@ Use the Go toolchain specified in [engine/go.mod](engine/go.mod), GNU Make, Node
 ## Documentation
 
 - [Database compatibility and source requirements](engine/COMPATIBILITY.md)
-- [Oracle-to-TiDB migration walkthrough (Chinese)](docs/migrate-oracle-to-tidb.zh.md)
 - [Replication, comparison, and repair examples](engine/tests/ce/ordinary-tables/README.md)
-- [TiDB source replication examples](engine/tests/ce/tidb-source/README.md)
 
 ## Community and license
 
 TiBridge CE is maintained by TenSafe and its engine is based on PingCAP TiCDC. [Apache License 2.0](LICENSE) · [Trademark policy](TRADEMARK.md) · [Engine NOTICE](engine/NOTICE) · [Web NOTICE](web/NOTICE)
+
+[Report a security issue privately (Chinese)](SECURITY.md)
 
 TiBridge QQ group **163978436**
 

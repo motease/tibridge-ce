@@ -239,7 +239,7 @@ func prepareMSSQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 	}
 	// A table dropped under an existing checkpoint must not come back empty.
 	if initial {
-		if err := createMSSQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), db, target, objects, mapping, router, uniques); err != nil {
+		if err := createMSSQLTargetTables(ctx, o, db, target, objects, mapping, router, uniques); err != nil {
 			return fail(err)
 		}
 	}
@@ -592,17 +592,11 @@ func newMSSQLCapture(ctx context.Context, o *Options, target *sql.DB, mapping *e
 // are left as they are. Computed columns are not replicated and get no
 // target column. Every table is rendered before any is created, so that a
 // column without a TiDB type leaves no table behind.
-func createMSSQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL, source, target *sql.DB, tables []*mssqlcdc.Table,
+func createMSSQLTargetTables(ctx context.Context, o *Options, source, target *sql.DB, tables []*mssqlcdc.Table,
 	mapping *externalsource.MappingConfig, router *externalsource.Router, uniques map[*mssqlcdc.Table][]mssqlcdc.UniqueIndex,
 ) error {
-	type missing struct {
-		rule    *externalsource.ResolvedRule
-		ddl     string
-		table   *ir.Table
-		indexes []initialddl.Index
-		attrs   initialddl.Attributes
-	}
-	var create []missing
+	allowCreate := o.CreateTargetTables || !o.BaseTablesOnly
+	ts := o.target()
 	var targetEnv mysqlDefinitionEnvironment
 	if ts.mysql() {
 		var err error
@@ -611,7 +605,8 @@ func createMSSQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 			return err
 		}
 	}
-	if err := walkInitialStructures(ctx, mapping.Tables, "plan", func(i int, r externalsource.TableRule) error {
+	var plan initialDDLPlan
+	return plan.run(ctx, mapping.Tables, o.CheckDefaultsOnly, func(i int, r externalsource.TableRule) error {
 		rule, ok, err := router.Resolve(r.Source)
 		if err != nil || !ok {
 			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf("cannot resolve table %s", r.Source))
@@ -656,14 +651,10 @@ func createMSSQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 			}
 		}
 		attrs.Source = r.Source
+		attrs.AllowDefaultLoss = o.AllowDefaultLoss
 		attrs.SelectKey(key, r.Key)
 		if !ts.mysql() {
-			tbl, err := targetIRTable(ts.(sqlTarget).dialect.FoldName, rule, r, "SQL Server", mssqlColumns(t), key)
-			if err != nil {
-				return err
-			}
-			create = append(create, missing{rule: rule, table: &tbl, indexes: keys, attrs: attrs})
-			return nil
+			return preparePortableColumns(&plan, ctx, ts, target, rule, r, "SQL Server", mssqlColumns(t), key, keys, attrs, allowCreate)
 		}
 
 		if attrs.Columns != nil {
@@ -673,18 +664,10 @@ func createMSSQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 		if err != nil {
 			return err
 		}
-		create = append(create, missing{rule: rule, ddl: ddl, attrs: attrs})
-		return nil
-	}); err != nil {
-		return err
-	}
-	return walkInitialStructures(ctx, mapping.Tables, "prepare", func(i int, _ externalsource.TableRule) error {
-		m := create[i]
-		if m.table != nil {
-			return prepareInitialPortable(ctx, ts, target, m.rule, "SQL Server", *m.table, m.indexes, m.attrs, allowCreate, nil)
-		}
 		opts := mysqlInitialOptions{mssqlToTiDB: targetEnv.defaultSupport() == initialddl.TiDBDefaults}
-		return prepareInitialMySQL(ctx, ts, target, m.rule, m.ddl, allowCreate, m.attrs, opts)
+		return plan.add(func() error {
+			return prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, opts)
+		})
 	})
 }
 

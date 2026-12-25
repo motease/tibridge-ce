@@ -498,7 +498,8 @@ func createPostgresTargetTables(ctx context.Context, target *sql.DB, connCfg *pg
 			return err
 		}
 	}
-	return walkInitialStructures(ctx, mapping.Tables, "prepare", func(i int, r externalsource.TableRule) error {
+	var plan initialDDLPlan
+	return plan.run(ctx, mapping.Tables, options.CheckDefaultsOnly, func(i int, r externalsource.TableRule) error {
 		rule, ok, err := router.Resolve(r.Source)
 		if err != nil || !ok {
 			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf("cannot resolve table %s", r.Source))
@@ -557,6 +558,7 @@ func createPostgresTargetTables(ctx context.Context, target *sql.DB, connCfg *pg
 			}
 		}
 		attrs.Source = r.Source
+		attrs.AllowDefaultLoss = options.AllowDefaultLoss
 		attrs.SelectKey(key, r.Key)
 		hasPartial := slices.ContainsFunc(indexes, func(i initialddl.Index) bool { return i.Predicate != "" })
 		if ts.mysql() && (attrs.Columns != nil || hasPartial) {
@@ -576,7 +578,7 @@ func createPostgresTargetTables(ctx context.Context, target *sql.DB, connCfg *pg
 			}
 		}
 		if !ts.mysql() {
-			if err := preparePortableColumns(ctx, ts, target, rule, r, "PostgreSQL", postgresColumns(cols), key, indexes, attrs, allowCreate, partial); err != nil {
+			if err := preparePortableColumns(&plan, ctx, ts, target, rule, r, "PostgreSQL", postgresColumns(cols), key, indexes, attrs, allowCreate, partial); err != nil {
 				return err
 			}
 			return nil
@@ -585,10 +587,9 @@ func createPostgresTargetTables(ctx context.Context, target *sql.DB, connCfg *pg
 		if err != nil {
 			return err
 		}
-		if err := prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, mysqlInitialOptions{}, partial); err != nil {
-			return err
-		}
-		return nil
+		return plan.add(func() error {
+			return prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, mysqlInitialOptions{}, partial)
+		})
 	})
 }
 

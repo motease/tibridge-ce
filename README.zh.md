@@ -2,7 +2,17 @@
 
 简体中文 · [English](README.md)
 
-TiBridge CE 是 TiBridge DTS 的开源版，用于 MySQL、Oracle、SQL Server、PostgreSQL 和 TiDB 之间的普通表迁移与持续同步。通过 Web 控制台配置源库和目标库、选择要同步的表，并查看从表结构准备到增量同步的进度。
+TiBridge CE 是 TiBridge DTS 的开源版。通过 Web 控制台，你可以一次性复制普通表，也可以使用基于日志的变更数据捕获（CDC）持续同步。切换业务前，可按表或按行核对源库与目标库的数据。
+
+[Docker Compose](#docker-compose) · [Linux 安装包](#linux-安装包) · [下载版本](https://github.com/motease/tibridge-ce/releases) · [实测库对与前置条件](engine/COMPATIBILITY.md)
+
+## 迁移到 TiDB
+
+**[MySQL → TiDB：用两笔订单验证同步](#从-mysql-同步订单到-tidb)**。先全量复制第一笔订单，再在 MySQL 新增第二笔。到 TiDB 查询两笔订单，验证增量同步是否生效。
+
+其他源库实战：[PostgreSQL → TiDB](docs/migrate-postgresql-to-tidb.zh.md) · [SQL Server → TiDB](docs/migrate-sqlserver-to-tidb.zh.md) · [Oracle → TiDB](docs/migrate-oracle-to-tidb.zh.md)。
+
+如果 **TiDB 是源库**，请看 [TiDB 作为源库的实库示例](engine/tests/ce/tidb-source/README.md)。不同库对支持的字段类型和配置要求有所不同。
 
 ## 主要能力
 
@@ -80,13 +90,13 @@ INSERT INTO orders (id, note) VALUES (1, 'initial order');
 ## 更多文档
 
 - [数据库兼容性与源库要求](engine/COMPATIBILITY.md)
-- [Oracle 到 TiDB 迁移实战](docs/migrate-oracle-to-tidb.zh.md)
 - [数据同步、校验与修复示例](engine/tests/ce/ordinary-tables/README.md)
-- [TiDB 作为源库的实库示例](engine/tests/ce/tidb-source/README.md)
 
 ## 社区与许可证
 
 TiBridge CE 由 TenSafe 维护，引擎基于 PingCAP TiCDC。[Apache License 2.0](LICENSE) · [商标政策](TRADEMARK.md) · [Engine NOTICE](engine/NOTICE) · [Web NOTICE](web/NOTICE)
+
+[私下报告安全问题](SECURITY.md)
 
 TiBridge 数据同步 QQ 群 **163978436**
 

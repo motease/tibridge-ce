@@ -26,6 +26,7 @@ import { api, getAuthToken, setAuthToken } from './api/client';
 import AuthzPanel from './components/AuthzPanel.vue';
 import AuditTable from './components/AuditTable.vue';
 import GovernancePanel from './components/GovernancePanel.vue';
+import LanguageSwitch from './components/LanguageSwitch.vue';
 import LineChart from './components/LineChart.vue';
 import SyncPanel from './components/SyncPanel.vue';
 import StatCard from './components/StatCard.vue';
@@ -636,14 +637,17 @@ onUnmounted(() => {window.removeEventListener('popstate', handlePopState);window
 
   <div v-else-if="!currentUser" class="login-shell">
     <section class="login-card">
-      <div class="brand login-brand">
-        <div class="brand__mark">
-          <LockKeyhole :size="24" />
+      <div class="login-card__header">
+        <div class="brand login-brand">
+          <div class="brand__mark">
+            <LockKeyhole :size="24" />
+          </div>
+          <div>
+            <strong>TiBridge<sup class="brand__registered" aria-hidden="true">®</sup></strong>
+            <span>{{ productSubtitle }}</span>
+          </div>
         </div>
-        <div>
-          <strong>TiBridge<sup class="brand__registered" aria-hidden="true">®</sup></strong>
-          <span>{{ productSubtitle }}</span>
-        </div>
+        <LanguageSwitch />
       </div>
 
       <form class="login-form" @submit.prevent="login">
@@ -769,6 +773,7 @@ onUnmounted(() => {window.removeEventListener('popstate', handlePopState);window
               <span>{{ currentUser.username }}</span>
             </div>
             <div class="user-menu__tools">
+              <LanguageSwitch />
               <div class="theme-menu" :class="{ open: themeMenuOpen }">
                 <button
                   class="icon-button theme-trigger"

@@ -384,7 +384,7 @@ func prepareMySQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 				}
 			}
 		}
-		if err := createMySQLTargetTables(ctx, o.CreateTargetTables || !o.BaseTablesOnly, o.target(), db, target, objects, mapping, router); err != nil {
+		if err := createMySQLTargetTables(ctx, o, db, target, objects, mapping, router); err != nil {
 			return fail(err)
 		}
 	}
@@ -668,9 +668,11 @@ func parseStartPosition(ctx context.Context, position string, db *sql.DB) (strin
 
 // createMySQLTargetTables creates the missing target tables of the mapping
 // rules from the MySQL tables; existing tables are left as they are.
-func createMySQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL, source, target *sql.DB, tables []*mysqlbinlog.Table,
+func createMySQLTargetTables(ctx context.Context, o *Options, source, target *sql.DB, tables []*mysqlbinlog.Table,
 	mapping *externalsource.MappingConfig, router *externalsource.Router,
 ) error {
+	allowCreate := o.CreateTargetTables || !o.BaseTablesOnly
+	ts := o.target()
 	// Another target gets the TiDB definitions translated, where any
 	// utf8mb4 collation does.
 	collations := map[string]bool{}
@@ -693,7 +695,8 @@ func createMySQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 			native = canCopyMySQLDefinition(sourceEnv, targetEnv)
 		}
 	}
-	return walkInitialStructures(ctx, mapping.Tables, "prepare", func(i int, r externalsource.TableRule) error {
+	var plan initialDDLPlan
+	return plan.run(ctx, mapping.Tables, o.CheckDefaultsOnly, func(i int, r externalsource.TableRule) error {
 		rule, ok, err := router.Resolve(r.Source)
 		if err != nil || !ok {
 			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(fmt.Sprintf("cannot resolve table %s", r.Source))
@@ -743,10 +746,11 @@ func createMySQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 			initialddl.ReportCatalogOmissions(ctx, source, r.Source, initialddl.MySQLOmissions, t.Schema, t.Name, ddl != "", t.Schema, t.Name, t.Schema, t.Name, ddl != "")
 		}
 		attrs.Source = r.Source
+		attrs.AllowDefaultLoss = o.AllowDefaultLoss
 		attrs.SelectKey(primary, r.Key)
 		if !ts.mysql() {
 			cols, key := mysqlColumns(tables[i], primary)
-			if err := preparePortableColumns(ctx, ts, target, rule, r, "MySQL", cols, key, indexes, attrs, allowCreate); err != nil {
+			if err := preparePortableColumns(&plan, ctx, ts, target, rule, r, "MySQL", cols, key, indexes, attrs, allowCreate); err != nil {
 				return err
 			}
 			return nil
@@ -763,10 +767,9 @@ func createMySQLTargetTables(ctx context.Context, allowCreate bool, ts targetSQL
 		if err != nil {
 			return err
 		}
-		if err := prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, mysqlInitialOptions{}); err != nil {
-			return err
-		}
-		return nil
+		return plan.add(func() error {
+			return prepareInitialMySQL(ctx, ts, target, rule, ddl, allowCreate, attrs, mysqlInitialOptions{})
+		})
 	})
 }
 

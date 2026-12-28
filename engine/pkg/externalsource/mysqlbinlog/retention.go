@@ -57,7 +57,7 @@ func (w *binlogRetentionWarning) probe(ctx context.Context, cfg *Config, now tim
 	}
 	w.last = key
 	log.Warn("mysql binlog resume history at risk", zap.String("checkpointFile", p.file),
-		zap.Uint32("checkpointOffset", p.pos), zap.String("oldestAvailableFile", logs[0]["Log_name"]),
+		zap.Uint64("checkpointOffset", p.pos), zap.String("oldestAvailableFile", logs[0]["Log_name"]),
 		zap.String("reason", reason))
 }
 
@@ -69,7 +69,7 @@ func retentionRisk(p position, logs []map[string]string, ckpt externalsource.Che
 		if entry["Log_name"] != p.file {
 			continue
 		}
-		if size, err := strconv.ParseUint(entry["File_size"], 10, 64); err == nil && uint64(p.pos) > size {
+		if size, err := strconv.ParseUint(entry["File_size"], 10, 64); err == nil && p.pos > size {
 			return "saved offset exceeds retained file size"
 		}
 		if index == 0 && len(logs) > 1 {

@@ -46,7 +46,7 @@ func (r *readOnlyRotation) event(ctx context.Context, cfg *Config, asm *assemble
 	}
 	if rotate, ok := ev.Event.(*replication.RotateEvent); ok {
 		next := string(rotate.NextLogName)
-		if ev.Header.LogPos != 0 {
+		if !syntheticRotate(ev.Header) {
 			if r.awaitingPrevious {
 				return errPositionLost("Binlog rotated before establishing previous GTID coverage")
 			}
@@ -119,7 +119,7 @@ func advanceSyntheticRotation(ctx context.Context, cfg *Config, asm *assembler, 
 		return nil
 	}
 	rotate, ok := ev.Event.(*replication.RotateEvent)
-	if !ok || ev.Header.LogPos != 0 || string(rotate.NextLogName) == asm.file {
+	if !ok || !syntheticRotate(ev.Header) || string(rotate.NextLogName) == asm.file {
 		return nil
 	}
 	if asm.group != nil || !asm.prefix.format || asm.file != asm.prefix.file ||
@@ -139,7 +139,7 @@ func advanceSyntheticRotation(ctx context.Context, cfg *Config, asm *assembler, 
 	return nil
 }
 
-func verifySyntheticRotation(ctx context.Context, cfg *Config, file string, end uint32, next string) error {
+func verifySyntheticRotation(ctx context.Context, cfg *Config, file string, end uint64, next string) error {
 	order, err := comparePhysicalFiles(file, next)
 	if err != nil {
 		return err
@@ -184,7 +184,7 @@ func verifySyntheticRotation(ctx context.Context, cfg *Config, file string, end 
 		}
 		if name == file {
 			oldIndex = i
-			if size != uint64(end) {
+			if size != end {
 				return errPositionLost("synthetic Binlog rotation would leave unread source bytes")
 			}
 		}

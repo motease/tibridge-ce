@@ -57,7 +57,7 @@ func (c ReadOnlyCheckpoint) validate(server string) (position, error) {
 // Derive coverage from PREVIOUS_GTIDS and COMPLETE transactions in the same
 // bytes that are hashed. Never pair an independently sampled executed set with
 // a file position. Historical rows have no target side effects or schema needs.
-func readReadOnlyPrefix(ctx context.Context, stream BinlogEventReader, server, file string, end uint32) (*binlogPrefix, gomysql.GTIDSet, error) {
+func readReadOnlyPrefix(ctx context.Context, stream BinlogEventReader, server, file string, end uint64) (*binlogPrefix, gomysql.GTIDSet, error) {
 	prefix, err := newBinlogPrefix(server, file)
 	if err != nil {
 		return nil, nil, err
@@ -82,7 +82,7 @@ func readReadOnlyPrefix(ctx context.Context, stream BinlogEventReader, server, f
 		if prefix.offset > end {
 			return nil, nil, errPositionLost("read-only checkpoint is inside a Binlog event")
 		}
-		if ev.Header.LogPos == 0 {
+		if syntheticRotate(ev.Header) {
 			continue
 		} // synthetic introduction only
 		ev, err = parser.Parse(ev.RawData)
@@ -102,7 +102,7 @@ func readReadOnlyPrefix(ctx context.Context, stream BinlogEventReader, server, f
 		if ev.Header.EventType == replication.ROTATE_EVENT {
 			return nil, nil, errPositionLost("read-only checkpoint must precede file rotation")
 		}
-		txns, err := asm.event(ev)
+		txns, err := asm.eventAt(ev, prefix.offset)
 		if err != nil {
 			return nil, nil, err
 		}

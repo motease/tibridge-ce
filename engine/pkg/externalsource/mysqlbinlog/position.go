@@ -57,7 +57,7 @@ type position struct {
 	server     string
 	seal       string
 	file       string
-	pos        uint32
+	pos        uint64
 	// snapshot is set while the initial snapshot is in progress.
 	snapshot *snapshotProgress
 }
@@ -77,13 +77,13 @@ func IsSnapshot(p externalsource.Position) bool {
 
 // StreamPosition is the checkpoint position of streaming from file:pos of the
 // server.
-func StreamPosition(server, file string, pos uint32) externalsource.Position {
+func StreamPosition(server, file string, pos uint64) externalsource.Position {
 	return position{server: server, file: file, pos: pos}.encode()
 }
 
 // SnapshotPosition is the checkpoint position of a new initial snapshot that
 // streams from file:pos of the server afterwards.
-func SnapshotPosition(server, file string, pos uint32, tables []*Table) externalsource.Position {
+func SnapshotPosition(server, file string, pos uint64, tables []*Table) externalsource.Position {
 	return position{
 		server: server, file: file, pos: pos,
 		snapshot: &snapshotProgress{tables: Fingerprint(tables)},
@@ -120,7 +120,7 @@ func (p position) encode() externalsource.Position {
 			file = prefix
 		}
 	}
-	return externalsource.Position{File: file, Offset: uint64(p.pos)}
+	return externalsource.Position{File: file, Offset: p.pos}
 }
 
 func invalidPosition(p externalsource.Position) error {
@@ -129,9 +129,17 @@ func invalidPosition(p externalsource.Position) error {
 }
 
 func decodePosition(p externalsource.Position) (position, error) {
-	if p.Offset > math.MaxUint32 {
+	pos, err := decodeProofTarget(p)
+	// Unsealed checkpoints require a direct 32-bit COM_BINLOG_DUMP start.
+	if err == nil && pos.seal == "" && p.Offset > math.MaxUint32 {
 		return position{}, invalidPosition(p)
 	}
+	return pos, err
+}
+
+// A freshly sampled target may exceed 4 GiB before it has a seal. Proof
+// readers always start at byte 4 and verify every event up to that target.
+func decodeProofTarget(p externalsource.Position) (position, error) {
 	file, gtid := strings.CutPrefix(p.File, gtidStreamPrefix)
 	rest, inSnapshot := strings.CutPrefix(file, snapshotPrefix)
 	consistent := strings.HasPrefix(p.File, consistentSnapshotPrefix)
@@ -157,7 +165,7 @@ func decodePosition(p externalsource.Position) (position, error) {
 		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 			return position{}, invalidPosition(p)
 		}
-		return position{server: server, seal: seal, file: parts[1], pos: uint32(p.Offset), gtid: gtid}, nil
+		return position{server: server, seal: seal, file: parts[1], pos: p.Offset, gtid: gtid}, nil
 	}
 	if gtid {
 		return position{}, invalidPosition(p)
@@ -170,7 +178,7 @@ func decodePosition(p externalsource.Position) (position, error) {
 		return position{}, invalidPosition(p)
 	}
 	return position{
-		server: server, seal: seal, file: parts[1], pos: uint32(p.Offset), consistent: consistent,
+		server: server, seal: seal, file: parts[1], pos: p.Offset, consistent: consistent,
 		snapshot: &snapshotProgress{tables: parts[2], table: table, key: parts[4]},
 	}, nil
 }
@@ -248,7 +256,7 @@ func (p position) withSeal(seal string) (externalsource.Position, error) {
 
 // ParseStreamPosition exposes the physical position independently of its
 // versioned integrity evidence. Snapshot markers are not streaming positions.
-func ParseStreamPosition(p externalsource.Position) (server, file string, offset uint32, err error) {
+func ParseStreamPosition(p externalsource.Position) (server, file string, offset uint64, err error) {
 	decoded, err := decodePosition(p)
 	if err != nil {
 		return "", "", 0, err

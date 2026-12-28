@@ -64,7 +64,7 @@ func prepareSnapshotProof(ctx context.Context, cfg *Config) (PreparedBinlogSeal,
 	}
 	start := time.Now()
 	point := StreamPosition(cfg.ServerUUID, file, pos)
-	log.Info("verifying binlog prefix before locking snapshot tables", zap.String("file", file), zap.Uint32("position", pos))
+	log.Info("verifying binlog prefix before locking snapshot tables", zap.String("file", file), zap.Uint64("position", pos))
 	prepared, err := cfg.PrepareSnapshotSeal(ctx, point, cfg.ProofAnchor)
 	if err != nil {
 		return nil, errors.Annotatef(err, "verify binlog before snapshot lock at %s:%d", file, pos)
@@ -87,7 +87,7 @@ func prepareSnapshotProof(ctx context.Context, cfg *Config) (PreparedBinlogSeal,
 			return nil, errors.Annotate(err, "catch up binlog proof before snapshot lock")
 		}
 	}
-	log.Info("verified binlog prefix before locking snapshot tables", zap.String("file", file), zap.Uint32("position", pos), zap.Duration("elapsed", time.Since(start)))
+	log.Info("verified binlog prefix before locking snapshot tables", zap.String("file", file), zap.Uint64("position", pos), zap.Duration("elapsed", time.Since(start)))
 	return prepared, nil
 }
 
@@ -209,7 +209,7 @@ func openSnapshotReaders(ctx context.Context, cfg *Config, workers int, prepared
 			}
 		}
 		return nil
-	}, func(file string, offset uint32, executed string) error {
+	}, func(file string, offset uint64, executed string) error {
 		if len(cfg.FailoverServers) > 0 {
 			text, ok := strings.CutPrefix(executed, coveragePrefix)
 			if !ok {

@@ -105,3 +105,16 @@ test('CDC readiness takes precedence over generic startup and surfaces the Agent
   assert.equal(failure.title, '源端 CDC 作业报错');
   assert.equal(failure.detail, 'error 217');
 });
+
+test('binlog continuity errors retain positions and direct recovery to the source', () => {
+  const task = { state: 'failed', auto_resume: false };
+  for (const error of ['Binlog prefix has a gap, overlap or invalid event length', '增量日志 prefix has a gap, overlap or invalid event length', 'Binlog prefix gap or overlap at binlog.000016:4294967280 (event=XIDEvent size=31 log_pos=16)', 'Binlog prefix invalid event length at binlog.000016:4294967280']) {
+    const result = recoveryProgress({ ...task, error: 'table: [manual_recovery_required] ' + error + '；请修正任务配置或目标表后手动开启，已停止自动重试' });
+    assert.equal(result.active, false);
+    assert.equal(result.title, '源库增量日志校验失败');
+    assert.doesNotMatch(result.detail, /目标表/);
+    assert.match(result.next, /保留断点/);
+    if (error.includes(' at ')) assert.match(result.detail, /binlog\.000016:4294967280/);
+  }
+  assert.equal(recoveryProgress({ ...task, error: 'other failure' }).title, '恢复需要处理');
+});

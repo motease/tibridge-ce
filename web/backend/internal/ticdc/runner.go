@@ -1175,6 +1175,8 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 			r.failures[id] = "本地数据文件导入失败：" + offlineFailure
 		} else if strings.Contains(correctionFailure, structureFailureTitle) {
 			r.failures[id] = correctionFailure
+		} else if strings.Contains(correctionFailure, "Binlog prefix ") {
+			r.failures[id] = kind + ": " + correctionFailure + "；已停止自动重试，请保留断点并核对源库增量日志"
 		} else if correctionFailure != "" {
 			r.failures[id] = kind + ": " + correctionFailure + "；请修正任务配置或目标表后手动开启，已停止自动重试"
 		} else if err != nil {

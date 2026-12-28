@@ -18,6 +18,7 @@ test('diagnostic SQL and arguments survive log localization verbatim', () => {
 });
 
 test('MySQL preflight localizes prose and retains binlog variable names', () => {
+  assert.equal(publicMessage("Binlog prefix gap or overlap at binlog.000016:4294967280"), "增量日志 prefix gap or overlap at binlog.000016:4294967280");
   assert.equal(publicMessage('ROW binlog: binlog_format=ROW; @@binlog_row_image=FULL'), '增量日志: binlog_format=ROW; @@binlog_row_image=FULL');
   assert.equal(publicMessage('检查 --mysql-binlog-retention'), '检查 --mysql-binlog-retention');
 });

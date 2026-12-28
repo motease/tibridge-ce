@@ -33,7 +33,11 @@ func TestBinlogProofTimeoutTracksContent(t *testing.T) {
 
 		send := func(kind replication.EventType, pos uint32) {
 			t.Helper()
-			events <- &replication.BinlogEvent{Header: &replication.EventHeader{EventType: kind, LogPos: pos}}
+			h := &replication.EventHeader{EventType: kind, LogPos: pos}
+			if kind == replication.ROTATE_EVENT {
+				h.Flags = replication.LOG_EVENT_ARTIFICIAL_F
+			}
+			events <- &replication.BinlogEvent{Header: h}
 			if _, err := stream.GetEvent(ctx); err != nil {
 				t.Fatalf("event %s at %d: %v", kind, pos, err)
 			}
@@ -42,6 +46,8 @@ func TestBinlogProofTimeoutTracksContent(t *testing.T) {
 			time.Sleep(idle / 2)
 			send(replication.WRITE_ROWS_EVENTv2, i*1024)
 		}
+		time.Sleep(idle / 2)
+		send(replication.XID_EVENT, 0) // A physical end at exactly 4 GiB.
 		lastData := time.Now()
 		time.Sleep(10 * time.Second)
 		send(replication.HEARTBEAT_EVENT, 5120)

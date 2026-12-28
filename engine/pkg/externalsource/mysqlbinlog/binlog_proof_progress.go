@@ -33,7 +33,7 @@ func (r *proofProgressReader) GetEvent(ctx context.Context) (*replication.Binlog
 	if cause := context.Cause(ctx); cause != nil {
 		return nil, cause
 	}
-	if err == nil && event != nil && event.Header != nil && event.Header.LogPos != 0 {
+	if err == nil && event != nil && event.Header != nil && !syntheticRotate(event.Header) {
 		switch event.Header.EventType {
 		case replication.HEARTBEAT_EVENT, replication.HEARTBEAT_LOG_EVENT_V2:
 		default:

@@ -264,7 +264,7 @@ type binlogProofSession struct {
 func prepareBinlogSeal(ctx context.Context, server string, timeout time.Duration, point, anchor externalsource.Position,
 	open func(context.Context, string) (BinlogEventReader, func(), error),
 ) (PreparedBinlogSeal, error) {
-	target, err := decodePosition(point)
+	target, err := decodeProofTarget(point)
 	if err != nil {
 		return nil, err
 	}
@@ -345,7 +345,7 @@ func (s *binlogProofSession) extend(ctx context.Context, reader BinlogEventReade
 }
 
 func (s *binlogProofSession) Seal(ctx context.Context, point externalsource.Position) (externalsource.Position, error) {
-	target, err := decodePosition(point)
+	target, err := decodeProofTarget(point)
 	if err != nil {
 		return externalsource.Position{}, err
 	}
@@ -397,7 +397,7 @@ func comparePhysicalFiles(a, b string) (int, error) {
 	return 0, nil
 }
 
-func extendBinlogPrefix(ctx context.Context, stream BinlogEventReader, server string, prefix *binlogPrefix, file string, end uint32) (*binlogPrefix, error) {
+func extendBinlogPrefix(ctx context.Context, stream BinlogEventReader, server string, prefix *binlogPrefix, file string, end uint64) (*binlogPrefix, error) {
 	for {
 		cmp, err := comparePhysicalFiles(prefix.file, file)
 		if err != nil {
@@ -425,7 +425,7 @@ func extendBinlogPrefix(ctx context.Context, stream BinlogEventReader, server st
 		if err := prefix.add(ev); err != nil {
 			return nil, err
 		}
-		if rotate, ok := ev.Event.(*replication.RotateEvent); ok && ev.Header.LogPos != 0 {
+		if rotate, ok := ev.Event.(*replication.RotateEvent); ok && !syntheticRotate(ev.Header) {
 			order, err := comparePhysicalFiles(prefix.file, string(rotate.NextLogName))
 			if err != nil {
 				return nil, err

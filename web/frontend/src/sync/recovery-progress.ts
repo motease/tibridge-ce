@@ -69,6 +69,13 @@ export function recoveryProgress(task: RecoveryTask, telemetry?: RecoveryTelemet
     return { ...base, title: preflight?.status === 'running' ? '正在执行启动预检' : '正在启动采集进程', detail: checks.length ? `已完成 ${checks.length} 项检查；最近：${checks[checks.length - 1].name}` : '正在检查源库、目标库和任务配置', next: '预检通过后加载断点并继续采集', updated: preflight?.checked_at || base.updated };
   }
   if (['failed', 'interrupted'].includes(task.state)) {
+    const binlogError = task.error?.match(/(?:Binlog|增量日志) prefix (has a gap, overlap or invalid event length|gap or overlap|invalid event length)([^；\n]*)/i);
+    if (!task.auto_resume && binlogError) {
+      const reason = binlogError[1].toLowerCase();
+      const detail = reason === 'invalid event length' ? '日志事件长度异常' : reason === 'gap or overlap' ? '日志事件位点不连续' : '日志事件位点不连续或长度异常';
+      return { ...base, active: false, title: '源库增量日志校验失败', detail: detail + binlogError[2],
+        next: '保留断点和后续日志。核对源库身份、日志文件及断点，确认日志连续后再手动恢复。' };
+    }
     if (!task.auto_resume) return { ...base, active: false, title: '恢复需要处理', detail: task.error || '自动恢复已停止，请查看诊断', next: '处理当前错误后恢复任务' };
     const remaining = Math.ceil((Date.parse(task.next_restart_at || '') - now) / 1000);
     return { ...base, title: remaining > 0 ? '等待自动重试' : '等待恢复调度', detail: remaining > 0 ? `${remaining} 秒后尝试重新连接并加载断点` : '尚未确认工作进程启动，正在等待后台调度', estimate: remaining > 0 ? `预计 ${remaining} 秒后开始下一次尝试` : base.estimate, next: '启动预检 → 加载断点 → 继续采集' };

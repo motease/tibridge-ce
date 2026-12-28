@@ -73,7 +73,7 @@ func TestSpilledBinlogXAAndStrictConsumers(t *testing.T) {
 		require.ErrorContains(t, a.xaPrepared(50), "XA transactions are not supported")
 		_, err = file.Stat()
 		require.Error(t, err)
-		require.Equal(t, uint32(4), a.reportedEnd)
+		require.Equal(t, uint64(4), a.reportedEnd)
 	}
 }
 

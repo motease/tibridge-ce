@@ -158,7 +158,7 @@ func testConsistentSnapshotReadsBinlogBeforeLock(t *testing.T) {
 	marker, err := decodePosition(sink.marker)
 	require.NoError(t, err)
 	require.Equal(t, file, marker.file)
-	require.Equal(t, suffix.Header.LogPos, marker.pos)
+	require.Equal(t, uint64(suffix.Header.LogPos), marker.pos)
 	require.Equal(t, proofDigest(file, events...), marker.seal)
 	require.Equal(t, len(events), read)
 	require.False(t, locked)
@@ -172,7 +172,7 @@ func TestPreparedBinlogSealChecksHistoryAcrossRotation(t *testing.T) {
 	rotate := proofEvent(replication.ROTATE_EVENT, oldFormat.Header.LogPos, 64)
 	rotate.Event = &replication.RotateEvent{Position: 4, NextLogName: []byte(next)}
 	newFormat := proofEvent(replication.FORMAT_DESCRIPTION_EVENT, 4, 80)
-	nextPoint := StreamPosition("server", next, newFormat.Header.LogPos)
+	nextPoint := StreamPosition("server", next, uint64(newFormat.Header.LogPos))
 	for _, tc := range []struct {
 		name        string
 		anchorSeal  string
@@ -182,14 +182,14 @@ func TestPreparedBinlogSealChecksHistoryAcrossRotation(t *testing.T) {
 		{"changed durable anchor", strings.Repeat("0", 64), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			anchor, err := (position{server: "server", file: old, pos: oldFormat.Header.LogPos}).withSeal(tc.anchorSeal)
+			anchor, err := (position{server: "server", file: old, pos: uint64(oldFormat.Header.LogPos)}).withSeal(tc.anchorSeal)
 			require.NoError(t, err)
 			stream := replication.NewBinlogStreamer()
 			for _, e := range []*replication.BinlogEvent{oldFormat, rotate, newFormat} {
 				require.NoError(t, stream.AddEventToStreamer(e))
 			}
 			closed := 0
-			session, err := prepareBinlogSeal(t.Context(), "server", time.Second, StreamPosition("server", old, oldFormat.Header.LogPos), anchor, func(_ context.Context, file string) (BinlogEventReader, func(), error) {
+			session, err := prepareBinlogSeal(t.Context(), "server", time.Second, StreamPosition("server", old, uint64(oldFormat.Header.LogPos)), anchor, func(_ context.Context, file string) (BinlogEventReader, func(), error) {
 				require.Equal(t, old, file)
 				return stream, func() { closed++ }, nil
 			})
@@ -203,7 +203,7 @@ func TestPreparedBinlogSealChecksHistoryAcrossRotation(t *testing.T) {
 			defer session.Close()
 			got, err := session.Seal(t.Context(), nextPoint)
 			require.NoError(t, err)
-			expected, err := (position{server: "server", file: next, pos: newFormat.Header.LogPos}).withSeal(proofDigest(next, newFormat))
+			expected, err := (position{server: "server", file: next, pos: uint64(newFormat.Header.LogPos)}).withSeal(proofDigest(next, newFormat))
 			require.NoError(t, err)
 			require.Equal(t, expected, got)
 			_, err = session.Seal(t.Context(), anchor)
@@ -236,4 +236,95 @@ func TestPrepareBinlogSealClosesInterruptedDump(t *testing.T) {
 			require.Equal(t, 1, closed)
 		})
 	}
+}
+
+// Seed the byte counter just before the wrap so the tests need no multi-GiB fixture.
+func TestBinlogPrefixPhysicalPosition(t *testing.T) {
+	const file = "binlog.000016"
+	for _, boundary := range []uint64{1 << 32, 1<<32 + 12, 2<<32 + 12} {
+		t.Run(fmt.Sprint(boundary), func(t *testing.T) {
+			p, err := newBinlogPrefix("server", file)
+			require.NoError(t, err)
+			p.format, p.offset = true, boundary-32
+			a := newAssembler(&Config{ServerUUID: "server"}, file, p.offset, 10)
+			a.prefix = p
+			require.NoError(t, a.begin(p.offset, "", 0))
+			a.group.rows = []externalsource.RowChange{{SourceTable: "db.t"}}
+			xid := proofEvent(replication.XID_EVENT, uint32(p.offset), 32)
+			xid.Event = &replication.XIDEvent{}
+			txns, err := a.event(xid)
+			require.NoError(t, err)
+			require.Len(t, txns, 1)
+			require.Equal(t, boundary, p.offset)
+			require.Equal(t, boundary, a.tick().Position.Offset)
+			require.Equal(t, boundary, txns[0].Position.Offset)
+			decoded, err := decodePosition(txns[0].Position)
+			require.NoError(t, err)
+			require.Equal(t, boundary, decoded.pos)
+			require.Equal(t, proofDigest(file, xid), decoded.seal)
+			require.False(t, (gate{file: file, pos: 100}).covers(file, decoded.pos))
+
+			// A target can be sampled before sealing, but must never be
+			// truncated to a direct dump start when loaded as a checkpoint.
+			point := StreamPosition("server", file, boundary)
+			_, err = decodePosition(point)
+			require.Error(t, err)
+			session := &binlogProofSession{server: "server", prefix: p}
+			sealed, err := session.Seal(t.Context(), point)
+			require.NoError(t, err)
+			require.Equal(t, txns[0].Position, sealed)
+
+			stream := replication.NewBinlogStreamer()
+			rotate := proofEvent(replication.ROTATE_EVENT, uint32(boundary), 44)
+			rotate.Event = &replication.RotateEvent{Position: 4, NextLogName: []byte("binlog.000017")}
+			format := proofEvent(replication.FORMAT_DESCRIPTION_EVENT, 4, 80)
+			require.NoError(t, stream.AddEventToStreamer(rotate))
+			require.NoError(t, stream.AddEventToStreamer(format))
+			next, err := extendBinlogPrefix(t.Context(), stream, "server", p, "binlog.000017", 84)
+			require.NoError(t, err)
+			require.Equal(t, proofDigest("binlog.000017", format), next.sum())
+		})
+	}
+}
+
+func TestBinlogPrefixRejectsDiscontinuityAtWrap(t *testing.T) {
+	const start = 1<<32 - 20
+	p, err := newBinlogPrefix("server", "binlog.000016")
+	require.NoError(t, err)
+	p.format, p.offset = true, start
+	before := p.sum()
+	short := proofEvent(replication.XID_EVENT, start, 32)
+	short.RawData = short.RawData[:31]
+	for _, ev := range []*replication.BinlogEvent{
+		proofEvent(replication.XID_EVENT, start+1, 32),
+		proofEvent(replication.XID_EVENT, start-1, 32),
+		proofEvent(replication.XID_EVENT, 0, 32),
+		short,
+	} {
+		err := p.add(ev)
+		require.ErrorContains(t, err, "binlog.000016:4294967276")
+		require.Equal(t, externalsource.RepairRequired, externalsource.Classify(err))
+		require.Equal(t, uint64(start), p.offset)
+		require.Equal(t, before, p.sum())
+	}
+}
+
+func TestBinlogPhysicalRotateEndingAtZero(t *testing.T) {
+	const start = 1<<32 - 44
+	p, err := newBinlogPrefix("server", "binlog.000016")
+	require.NoError(t, err)
+	p.format, p.offset = true, start
+	a := newAssembler(&Config{ServerUUID: "server"}, p.file, start, 10)
+	a.prefix = p
+	rotate := proofEvent(replication.ROTATE_EVENT, start, 44)
+	rotate.Event = &replication.RotateEvent{Position: 4, NextLogName: []byte("binlog.000017")}
+	_, err = a.event(rotate)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1<<32), p.offset)
+	require.Equal(t, "binlog.000017", a.file)
+	require.Equal(t, uint64(4), a.prefix.offset)
+	rotate.Header.Flags = replication.LOG_EVENT_ARTIFICIAL_F
+	_, err = a.event(rotate)
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), a.prefix.offset)
 }

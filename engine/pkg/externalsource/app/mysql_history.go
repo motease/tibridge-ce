@@ -58,7 +58,7 @@ func (h *mysqlHistory) reset(ctx context.Context) error {
 	return errors.WrapError(errors.ErrMySQLQueryError, err)
 }
 
-func (h *mysqlHistory) Load(ctx context.Context, file string, pos uint32) ([]*mysqlbinlog.Table, error) {
+func (h *mysqlHistory) Load(ctx context.Context, file string, pos uint64) ([]*mysqlbinlog.Table, error) {
 	rows, err := h.db.QueryContext(ctx, h.t.rebind("SELECT table_name, binlog_file, binlog_pos, definition FROM "+h.table+
 		" WHERE applier_name = ?"), h.applier)
 	if err != nil {
@@ -67,7 +67,7 @@ func (h *mysqlHistory) Load(ctx context.Context, file string, pos uint32) ([]*my
 	defer rows.Close()
 	type recorded struct {
 		file string
-		pos  uint32
+		pos  uint64
 		def  string
 	}
 	last := make(map[string]recorded)
@@ -100,7 +100,7 @@ func (h *mysqlHistory) Load(ctx context.Context, file string, pos uint32) ([]*my
 	return tables, nil
 }
 
-func (h *mysqlHistory) Save(ctx context.Context, file string, pos uint32, tables []*mysqlbinlog.Table) error {
+func (h *mysqlHistory) Save(ctx context.Context, file string, pos uint64, tables []*mysqlbinlog.Table) error {
 	wrap := func(err error) error { return errors.WrapError(errors.ErrMySQLQueryError, err) }
 	tx, err := h.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -135,7 +135,7 @@ func (h *mysqlHistory) Save(ctx context.Context, file string, pos uint32, tables
 // binlogAtOrBefore reports whether the binlog position f1:p1 is at or before
 // f2:p2: files are ordered by their sequence numbers, such as 000153 of
 // binlog.000153.
-func binlogAtOrBefore(f1 string, p1 uint32, f2 string, p2 uint32) bool {
+func binlogAtOrBefore(f1 string, p1 uint64, f2 string, p2 uint64) bool {
 	if f1 == f2 {
 		return p1 <= p2
 	}

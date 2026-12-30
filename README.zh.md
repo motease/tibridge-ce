@@ -6,6 +6,8 @@ TiBridge CE 是 TiBridge DTS 的开源版。通过 Web 控制台，你可以一�
 
 [Docker Compose](#docker-compose) · [Linux 安装包](#linux-安装包) · [下载版本](https://github.com/motease/tibridge-ce/releases) · [实测库对与前置条件](engine/COMPATIBILITY.md)
 
+已有一致的目标数据时，参阅[仅增量同步、起点配置与业务回退](docs/incremental-rollback.zh.md)。
+
 ## 迁移到 TiDB
 
 **[MySQL → TiDB：用两笔订单验证同步](#从-mysql-同步订单到-tidb)**。先全量复制第一笔订单，再在 MySQL 新增第二笔。到 TiDB 查询两笔订单，验证增量同步是否生效。

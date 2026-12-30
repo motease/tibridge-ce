@@ -47,11 +47,12 @@ type nativeBootstrapRoute struct {
 }
 
 type nativeBootstrapHandoff struct {
-	ClusterID uint64                 `json:"source_cluster_id"`
-	Keyspace  string                 `json:"keyspace"`
-	StartTS   uint64                 `json:"start_ts"`
-	FeedID    string                 `json:"changefeed"`
-	Routes    []nativeBootstrapRoute `json:"routes"`
+	IncrementalOnly bool                   `json:"incremental_only,omitempty"`
+	ClusterID       uint64                 `json:"source_cluster_id"`
+	Keyspace        string                 `json:"keyspace"`
+	StartTS         uint64                 `json:"start_ts"`
+	FeedID          string                 `json:"changefeed"`
+	Routes          []nativeBootstrapRoute `json:"routes"`
 }
 
 var nativeBootstrapIdentifier = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -154,7 +155,7 @@ func nativeDispatchersMatch(f nativeFeed, t Task) bool {
 }
 
 func (h nativeBootstrapHandoff) matches(s nativeState, t Task) bool {
-	return h.ClusterID == s.ClusterID && h.Keyspace == "default" && h.StartTS == s.StartTS &&
+	return h.IncrementalOnly == (t.Incremental != nil) && h.ClusterID == s.ClusterID && h.Keyspace == "default" && h.StartTS == s.StartTS &&
 		h.FeedID == s.FeedID && slices.EqualFunc(h.Routes, nativeBootstrapRoutes(t), func(a, b nativeBootstrapRoute) bool {
 		return a.Source == b.Source && a.TargetSchema == b.TargetSchema && a.TargetTable == b.TargetTable && slices.Equal(a.IgnoreTargetColumns, b.IgnoreTargetColumns)
 	})
@@ -209,12 +210,16 @@ func bootstrapCreateAttempted(dir string, s *nativeState, t Task) (bool, error) 
 }
 
 func nativeBootstrapStateMatches(dir string, s nativeState, t Task) bool {
-	return s.FeedID == t.TiDBChangefeedID && s.FeedID == nativeFeedID(filepath.Join(dir, "task.json")) &&
-		s.Fingerprint == nativeFingerprint(t) && s.StartTS > 1 && s.StartTS == s.SnapshotTS
+	startMatches := s.StartTS == s.SnapshotTS && !s.IncrementalBound
+	if i := t.Incremental; i != nil {
+		startMatches = s.SnapshotTS == 0 && !s.Complete && i.Resolved == strconv.FormatUint(s.StartTS, 10) && i.Identity == fmt.Sprintf("tidb:%d", s.ClusterID)
+	}
+	return startMatches && s.FeedID == t.TiDBChangefeedID && s.FeedID == nativeFeedID(filepath.Join(dir, "task.json")) &&
+		s.Fingerprint == nativeFingerprint(t) && s.StartTS > 1
 }
 
 func nativeBootstrapCanRetryDDL(dir string, s nativeState, t Task) (bool, error) {
-	if s.Complete || s.Generation != nil || s.FeedCreationPending || s.SinkIdentity != "" {
+	if nativeBound(s) || s.Generation != nil || s.FeedCreationPending || s.SinkIdentity != "" {
 		return false, nil
 	}
 	if !nativeBootstrapStateMatches(dir, s, t) {
@@ -292,12 +297,18 @@ func nativeBootstrapSinkURL(t Task, password string) *url.URL {
 		return nil
 	}
 	sink.User = url.UserPassword(sink.User.Username(), password)
-	if targetEngine(t) == "mysql" {
+	if targetEngine(t) == "mysql" || targetEngine(t) == "tidb" {
 		// The bootstrap validates a strict list of MySQL connection options.
 		// External-source applier tuning does not configure its snapshot loader.
 		q := sink.Query()
 		q.Del("worker-count")
 		q.Del("max-txn-row")
+		sink.RawQuery = q.Encode()
+	} else {
+		// The engine pins the manual DDL policy before POST. A pause can
+		// arrive after POST but before the worker records the returned URI.
+		q := sink.Query()
+		q.Set("ddl-policy", "manual")
 		sink.RawQuery = q.Encode()
 	}
 	return sink
@@ -350,6 +361,14 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 		return err
 	}
 	cluster := binding.Info.SourceClusterID
+	if t.Incremental != nil {
+		if err := validateIncremental(t); err != nil {
+			return err
+		}
+		if t.Incremental.Identity != fmt.Sprintf("tidb:%d", cluster) {
+			return errors.New("增量起点不属于当前 TiDB 源集群")
+		}
+	}
 	if t.TiDBChangefeedID != nativeFeedID(filepath.Join(dir, "task.json")) {
 		return errors.New("TiDB 跨库引导的任务与 changefeed 身份不符")
 	}
@@ -364,7 +383,7 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 		}
 		s = nativeState{
 			FeedID: t.TiDBChangefeedID, Fingerprint: nativeFingerprint(t), ClusterID: cluster,
-			BootstrapSinkSpeed: &t.SnapshotSpeed,
+			BootstrapSinkSpeed: &t.SnapshotSpeed, BootstrapRetry: nativeCreateRetry(t),
 		}
 		prepare = true
 	} else if err != nil {
@@ -375,23 +394,48 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 			return err
 		}
 	}
+	if t.Incremental != nil && targetEngine(t) == "tidb" {
+		out, openErr := openTaskTarget(ctx, t, targetPassword)
+		if openErr != nil {
+			return openErr
+		}
+		targetID, err := sqlClusterID(ctx, out)
+		out.Close()
+		if err != nil {
+			return err
+		}
+		if targetID == 0 || targetID == cluster || !prepare && s.TargetClusterID != targetID {
+			return errors.New("TiDB 源和目标为同一集群或目标集群已变化")
+		}
+		s.TargetClusterID = targetID
+	}
 	if prepare {
 		if err := requireNativeBootstrapFeedMissing(ctx, c, t.TiDBChangefeedID); err != nil {
 			return err
 		}
-		if err := prepareNativeCrossTarget(ctx, t, dir, binary, targetPassword); err != nil {
-			return err
-		}
-		// Empty Engine state and an absent feed allow a fresh TSO. A failed
-		// admission may have left the previous TSO past the GC safepoint.
-		if err := persistNativeBootstrapStartTS(ctx, db, stateFile, &s); err != nil {
-			return err
+		if t.Incremental != nil {
+			s.StartTS, err = parseTSO(t.Incremental.Resolved)
+			if err != nil {
+				return err
+			}
+			if err := writeNativeState(stateFile, s); err != nil {
+				return err
+			}
+		} else {
+			if err := prepareNativeCrossTarget(ctx, t, dir, binary, targetPassword); err != nil {
+				return err
+			}
+			// Empty Engine state and an absent feed allow a fresh TSO. A failed
+			// admission may have left the previous TSO past the GC safepoint.
+			if err := persistNativeBootstrapStartTS(ctx, db, stateFile, &s); err != nil {
+				return err
+			}
 		}
 	}
-	if s.FeedID != t.TiDBChangefeedID || s.Fingerprint != nativeFingerprint(t) || s.ClusterID != cluster || s.StartTS <= 1 {
+	if !nativeBootstrapStateMatches(dir, s, t) || s.ClusterID != cluster {
 		return errors.New("任务端点、对象或源 PD 集群已变化；不能复用原有跨库引导起点")
 	}
-	if s.BootstrapSinkSpeed == nil && !s.Complete {
+	if s.BootstrapSinkSpeed == nil && !nativeBound(s) {
 		s.BootstrapSinkSpeed = &t.SnapshotSpeed
 		if err := writeNativeState(stateFile, s); err != nil {
 			return err
@@ -408,9 +452,9 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 		}
 	}()
 	nativeLog("tidb native applier started", "[resumePosition=native]")
-	if s.Complete || s.Generation != nil {
+	if nativeBound(s) || s.Generation != nil {
 		// A pause can bind the generation before the Engine finishes transferring history.
-		if !s.Complete {
+		if !nativeBound(s) {
 			attempted, err := bootstrapCreateAttempted(dir, &s, t)
 			if err != nil {
 				return err
@@ -423,8 +467,12 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 			return err
 		}
 	}
-	if !s.Complete {
-		nativeLog("tidb native bootstrap started", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
+	if !nativeBound(s) {
+		if t.Incremental != nil {
+			nativeLog("tidb native incremental admission", fmt.Sprintf("[startTS=%d]", s.StartTS))
+		} else {
+			nativeLog("tidb native bootstrap started", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
+		}
 		if err := executeNativeBootstrap(ctx, t, dir, binary, binding.EffectivePD[0], source.Password, targetPassword, s); err != nil {
 			return err
 		}
@@ -436,11 +484,14 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 			return errors.New("引导结束后原生 changefeed 身份与目标路由不符，拒绝接管")
 		}
 		u, _ := url.Parse(f.SinkURI)
-		s.Complete, s.Generation, s.SinkIdentity = true, &f.Generation, nativeSinkIdentity(u)
+		s.Complete, s.IncrementalBound = t.Incremental == nil, t.Incremental != nil
+		s.Generation, s.SinkIdentity = &f.Generation, nativeSinkIdentity(u)
 		if err := writeNativeState(stateFile, s); err != nil {
 			return err
 		}
-		nativeLog("tidb native snapshot completed", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
+		if s.Complete {
+			nativeLog("tidb native snapshot completed", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
+		}
 	}
 	nativeLog("tidb cdc streaming started", "[changefeed="+s.FeedID+"] [incrementalCounters=unavailable]")
 	return watchNativeFeed(ctx, c, t, s)
@@ -515,8 +566,17 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 		"--source-password-file", filepath.Join(dir, "source.pwd"), "--target-uri-file", secretPath,
 		"--mapping", mappingPath, "--state-file", filepath.Join(dir, nativeBootstrapFile),
 		"--changefeed-id", state.FeedID, "--start-ts", strconv.FormatUint(state.StartTS, 10))
-	cmd.Args = append(cmd.Args, "--snapshot-speed-file", filepath.Join(dir, "task.json"))
-	cmd.Args = append(cmd.Args, snapshotConcurrencyArgs(t, "snapshot-concurrency")...)
+	// Preserve the original request across retries, including pre-upgrade
+	// handoffs which used the Engine default and have no stored duration.
+	if state.BootstrapRetry != 0 {
+		cmd.Args = append(cmd.Args, "--changefeed-error-stuck-duration", state.BootstrapRetry.String())
+	}
+	if t.Incremental != nil {
+		cmd.Args = append(cmd.Args, "--incremental-only")
+	} else {
+		cmd.Args = append(cmd.Args, "--snapshot-speed-file", filepath.Join(dir, "task.json"))
+		cmd.Args = append(cmd.Args, snapshotConcurrencyArgs(t, "snapshot-concurrency")...)
+	}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 8 * time.Second
 	// Stream the Engine's structure events to the worker log while leaving

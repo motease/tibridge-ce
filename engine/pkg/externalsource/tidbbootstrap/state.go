@@ -40,6 +40,7 @@ func targetColumns(routes []Route) map[string][]string {
 // Load returns it only after all tables have a durable committed snapshot.
 // It contains no connection credentials.
 type Handoff struct {
+	IncrementalOnly bool    `json:"incremental_only,omitempty"`
 	SourceClusterID uint64  `json:"source_cluster_id"`
 	Keyspace        string  `json:"keyspace"`
 	StartTS         uint64  `json:"start_ts"`
@@ -104,7 +105,14 @@ func loadState(db *bbolt.DB, binding Handoff) (*state, error) {
 	if err != nil {
 		return nil, stateError(err, "encode saved binding")
 	}
-	if s.Version != 1 || !bytes.Equal(have, want) || s.Shape == "" || len(s.Progress) != len(binding.Routes) {
+	expected := len(binding.Routes)
+	if binding.IncrementalOnly {
+		if !s.Ready {
+			return nil, errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("incremental admission was not confirmed")
+		}
+		expected = 0
+	}
+	if s.Version != 1 || !bytes.Equal(have, want) || s.Shape == "" || len(s.Progress) != expected {
 		return nil, errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("TiDB bootstrap state is inconsistent with the requested boundary or binding")
 	}
 	if s.Ready && !s.allTablesDone() {

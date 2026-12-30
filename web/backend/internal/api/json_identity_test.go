@@ -109,7 +109,7 @@ func TestExistingTaskIdentityRoundTripWithCredentialCollision(t *testing.T) {
 			const targetCredential = "encoded%40@credential"
 			task := ticdc.Task{ID: id, Name: "existing task", Engine: "mysql", Objects: []ticdc.Object{obj},
 				Source: ticdc.Endpoint{Address: "127.0.0.1:1", User: "test", Password: secret},
-				Target: ticdc.Endpoint{Address: "127.0.0.1:1", User: "test", Password: targetCredential}}
+				Target: ticdc.Endpoint{Address: checkpointTestTarget(t), User: "test", Password: targetCredential}}
 			for _, phase := range []string{"created", "reloaded"} {
 				t.Run(phase, func(t *testing.T) {
 					ctx, cancel := context.WithCancel(context.Background())

@@ -284,8 +284,13 @@ func (c nativeHTTP) pauseFeed(ctx context.Context, f nativeFeed) (nativeFeed, er
 	}
 }
 
+func nativeUsesBootstrap(t Task) bool { return targetEngine(t) != "tidb" || t.Incremental != nil }
+func nativeBound(s nativeState) bool  { return s.Complete || s.IncrementalBound }
+
 type nativeState struct {
+	IncrementalBound    bool                              `json:"incremental_bound,omitempty"`
 	BootstrapSinkSpeed  *string                           `json:"bootstrap_sink_speed,omitempty"`
+	BootstrapRetry      time.Duration                     `json:"bootstrap_retry_ns,omitempty"`
 	FeedID              string                            `json:"feed_id"`
 	Fingerprint         string                            `json:"fingerprint"`
 	ClusterID           uint64                            `json:"cluster_id"`
@@ -360,9 +365,10 @@ func nativeFingerprint(t Task) string {
 		Source, Target Endpoint
 		PD, CDC        string
 		Objects        []Object
-		TimeZone       string `json:",omitempty"`
-		TargetEngine   string `json:",omitempty"`
-	}{t.Source, t.Target, t.TiDBPDAddress, t.TiDBCDCAddress, t.Objects, nativeFingerprintZone(t), engine})
+		TimeZone       string            `json:",omitempty"`
+		TargetEngine   string            `json:",omitempty"`
+		Start          *IncrementalStart `json:",omitempty"`
+	}{t.Source, t.Target, t.TiDBPDAddress, t.TiDBCDCAddress, t.Objects, nativeFingerprintZone(t), engine, t.Incremental})
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
 }
@@ -379,8 +385,8 @@ func nativeRules(t Task) []string {
 	return r
 }
 func nativeFeedMatches(f nativeFeed, s nativeState, t Task) bool {
-	if targetEngine(t) != "tidb" {
-		return s.Complete && s.Generation != nil &&
+	if nativeUsesBootstrap(t) {
+		return nativeBound(s) && (t.Incremental != nil) == s.IncrementalBound && s.Generation != nil &&
 			s.Fingerprint == nativeFingerprint(t) && nativeBootstrapFeedMatches(f, s, t)
 	}
 	a, b := append([]string(nil), f.Config.Filter.Rules...), nativeRules(t)
@@ -690,10 +696,25 @@ func tiDBNativePreflight(ctx context.Context, t Task, source Endpoint) (Check, *
 	c.Detail = fmt.Sprintf("TiCDC %s；架构 %s；绑定上游 %s；服务 PD %s；源库 %s；源 PD %s（%s）；源库登记 TiCDC %s；同步时区 %s", binding.Info.TiCDCVersion, binding.Info.Architecture, upstream, strings.Join(binding.Info.PDEndpoints, ", "), binding.Info.SourceVersion, strings.Join(binding.EffectivePD, ", "), binding.Info.PDDiscoverySource, formatRegisteredTiCDC(binding.Info.RegisteredTiCDC), taskTimeZone(t))
 	return c, &info
 }
+
+// pauseBoundFeed never writes the bootstrap state or acquires its handoff
+// lock. A failed early request is retried by pauseTiDBTask after local exit.
+func pauseBoundFeed(ctx context.Context, t Task, path string) {
+	s, err := readNativeState(path)
+	if err != nil || !nativeBound(s) || s.Generation == nil || s.FeedID != t.TiDBChangefeedID || s.Fingerprint != nativeFingerprint(t) {
+		return
+	}
+	c := newNativeHTTP(t.TiDBCDCAddress)
+	f, err := c.feed(ctx, s.FeedID)
+	if err == nil && f.State != "stopped" && nativeFeedMatches(f, s, t) {
+		_, _ = c.pauseFeed(ctx, f)
+	}
+}
+
 func pauseTiDBTask(ctx context.Context, t Task, path string) error {
 	s, err := readNativeState(path)
 	if os.IsNotExist(err) {
-		if targetEngine(t) != "tidb" {
+		if nativeUsesBootstrap(t) {
 			if _, statErr := os.Stat(filepath.Join(filepath.Dir(path), nativeBootstrapFile)); !os.IsNotExist(statErr) {
 				return errors.New("缺少 Web 引导身份，不能确认原生 changefeed 已暂停")
 			}
@@ -703,7 +724,7 @@ func pauseTiDBTask(ctx context.Context, t Task, path string) error {
 	if err != nil {
 		return errors.New("原生恢复状态无法读取，不能确认暂停")
 	}
-	pending := targetEngine(t) != "tidb" && !s.Complete
+	pending := nativeUsesBootstrap(t) && !nativeBound(s)
 	var attempted bool
 	if pending {
 		attempted, err = bootstrapCreateAttempted(filepath.Dir(path), &s, t)
@@ -788,13 +809,13 @@ func deleteTiDBFeed(ctx context.Context, t Task, path string) error {
 }
 func tiDBCheckpoints(ctx context.Context, t Task, ownership ...string) ([]Checkpoint, error) {
 	var s nativeState
-	if targetEngine(t) != "tidb" {
+	if nativeUsesBootstrap(t) {
 		if len(ownership) == 0 {
 			return nil, errors.New("缺少 TiDB 跨库任务的原生状态路径")
 		}
 		var err error
 		s, err = readNativeState(ownership[0])
-		if errors.Is(err, os.ErrNotExist) || err == nil && !s.Complete {
+		if errors.Is(err, os.ErrNotExist) || err == nil && !nativeBound(s) {
 			return nil, nil
 		}
 		if err != nil {
@@ -803,7 +824,7 @@ func tiDBCheckpoints(ctx context.Context, t Task, ownership ...string) ([]Checkp
 	}
 	f, err := newNativeHTTP(t.TiDBCDCAddress).feed(ctx, t.TiDBChangefeedID)
 	if errors.Is(err, errNativeMissing) {
-		if s.Complete {
+		if nativeBound(s) {
 			return nil, errors.New("TiDB 跨库任务的原生 changefeed 已被移除")
 		}
 		return nil, nil
@@ -811,7 +832,7 @@ func tiDBCheckpoints(ctx context.Context, t Task, ownership ...string) ([]Checkp
 	if err != nil {
 		return nil, err
 	}
-	if s.Complete && !nativeFeedMatches(f, s, t) {
+	if nativeBound(s) && !nativeFeedMatches(f, s, t) {
 		return nil, errors.New("TiDB 跨库任务的原生 changefeed 身份不符")
 	}
 	if f.CheckpointTS == 0 {
@@ -872,6 +893,7 @@ func RunTiDBWorker(args []string) (retErr error) {
 	}()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	watchWorkerStop(ctx, cancel)
 	source, target := t.Source, t.Target
 	source.Password, target.Password = string(src), string(dst)
 	db, err := openNativeTaskDB(ctx, source, taskTimeZone(t), 30*time.Minute)
@@ -879,7 +901,7 @@ func RunTiDBWorker(args []string) (retErr error) {
 		return err
 	}
 	defer db.Close()
-	if targetEngine(t) != "tidb" {
+	if nativeUsesBootstrap(t) {
 		return runNativeBootstrap(ctx, t, dir, *cdcBinary, db, source, string(dst))
 	}
 	out, err := openNativeTaskDB(ctx, target, taskTimeZone(t), 10*time.Second)
@@ -973,7 +995,11 @@ func RunTiDBWorker(args []string) (retErr error) {
 		q := u.Query()
 		q.Set("safe-mode", "true")
 		u.RawQuery = q.Encode()
-		payload := map[string]any{"changefeed_id": s.FeedID, "start_ts": s.StartTS, "pd_addrs": binding.EffectivePD, "sink_uri": u.String(), "replica_config": map[string]any{"filter": map[string]any{"rules": nativeRules(t)}, "case_sensitive": true, "sink": nativeSinkConfig(t)}}
+		payload := map[string]any{"changefeed_id": s.FeedID, "start_ts": s.StartTS, "pd_addrs": binding.EffectivePD, "sink_uri": u.String(),
+			"replica_config": map[string]any{
+				"filter": map[string]any{"rules": nativeRules(t)}, "case_sensitive": true, "sink": nativeSinkConfig(t),
+				"changefeed_error_stuck_duration": nativeCreateRetry(t),
+			}}
 		if err := c.request(ctx, "POST", "/api/v2/changefeeds", payload, nil); err != nil {
 			// An explicit validation rejection is not an accepted creation. Allow
 			// correcting the configuration without discarding copied targets.
@@ -1051,6 +1077,15 @@ func RunTiDBWorker(args []string) (retErr error) {
 
 // Older upstream servers reject a zero backoff duration.
 const legacyNativeRetryHorizon = 100 * 365 * 24 * time.Hour
+
+// Configure retries before the first write. Updating a running feed requires
+// pause/resume, which can replay transactions ahead of its durable checkpoint.
+func nativeCreateRetry(t Task) time.Duration {
+	if t.ErrorStuckMinutes == 0 {
+		return legacyNativeRetryHorizon
+	}
+	return time.Duration(t.ErrorStuckMinutes) * time.Minute
+}
 
 // Only update the replica configuration after durable handoff. Changing the
 // create request during an unfinished bootstrap would invalidate its digest.

@@ -6,6 +6,8 @@ TiBridge CE is the open-source edition of TiBridge DTS. Use the web console to c
 
 [Docker Compose](#docker-compose) · [Linux installer](#linux-installer) · [Releases](https://github.com/motease/tibridge-ce/releases) · [Tested database pairs (Chinese)](engine/COMPATIBILITY.md)
 
+For an existing baseline, see [incremental-only replication, start positions and rollback (Chinese)](docs/incremental-rollback.zh.md).
+
 ## Try a migration to TiDB
 
 **[MySQL → TiDB: replicate two orders](#replicate-orders-from-mysql-to-tidb).** Copy the first order, insert a second one on MySQL, then query TiDB to verify that CDC picked it up.

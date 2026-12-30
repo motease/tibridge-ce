@@ -30,6 +30,7 @@ const bootstrapTiDBCommand = "bootstrap-tidb"
 
 func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	cfg := tidbbootstrap.Config{Keyspace: common.DefaultKeyspaceName}
+	var errorStuckDuration time.Duration
 	var speedFile string
 	var pdURL, sourcePasswordFile, sourceTLS, sourceCA, targetURIFile, mappingFile string
 	cmd := &cobra.Command{
@@ -38,6 +39,7 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 		SilenceUsage: true,
 		Short:        "Load an ordinary-table TiDB snapshot into PostgreSQL, SQL Server, Oracle, MySQL or a separate TiDB cluster and create its native changefeed",
 		Long: "Load a fixed-TSO TiDB snapshot into precreated empty PostgreSQL, SQL Server, Oracle, MySQL or TiDB tables, then create its native changefeed. " +
+			"With --incremental-only, keep the existing target rows and start native capture at the verified baseline TSO. " +
 			"Use a UTC native CDC server. Keep source and target table DDL and competing target writes frozen during bootstrap. " +
 			"Use the same state file, tables, and TSO when restarting. Oracle requires oracle-strict=true and an explicit service for a writable primary PDB or 11g non-CDB. " +
 			"MySQL and TiDB use explicit TCP ports and their native DDL rules. For an independent TiDB target, use tidb:// or tidb+ssl:// with an endpoint bound to one cluster. " +
@@ -46,6 +48,9 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cfg.SnapshotConcurrency < 1 || cfg.SnapshotConcurrency > 8 {
 				return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--snapshot-concurrency must be between 1 and 8")
+			}
+			if cmd.Flags().Changed("changefeed-error-stuck-duration") {
+				cfg.ChangefeedErrorStuckDuration = &errorStuckDuration
 			}
 			if speedFile != "" {
 				cfg.SnapshotPacing = bootstrapSnapshotPacing(speedFile)
@@ -110,6 +115,7 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	flags.StringVar(&sourcePasswordFile, "source-password-file", "", "file containing the TiDB SQL password")
 	flags.StringVar(&sourceTLS, "source-tls", "", "TiDB SQL TLS mode: verify or unset for local non-TLS")
 	flags.StringVar(&sourceCA, "source-tls-ca", "", "PEM CA file for TiDB SQL TLS verification")
+	flags.BoolVar(&cfg.IncrementalOnly, "incremental-only", false, "use an existing consistent target baseline at --start-ts; verify schema and skip all snapshot writes")
 	flags.StringVar(&speedFile, "snapshot-speed-file", "", "Web task JSON with a live snapshot_speed (low, medium, high)")
 	flags.IntVar(&cfg.SnapshotConcurrency, "snapshot-concurrency", 1, "maximum number of tables to copy concurrently at the fixed start TSO (1-8)")
 	flags.DurationVar(&cfg.ReadTimeout, "source-read-timeout", time.Minute, "timeout for each source SQL read")
@@ -117,6 +123,7 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	flags.StringVar(&mappingFile, "mapping", "", "JSON file with a tables array of source, target_schema and target_table")
 	flags.StringVar(&cfg.StateFile, "state-file", "", "absolute path of the exclusive bootstrap state file")
 	flags.StringVar(&cfg.Changefeed, "changefeed-id", "", "native changefeed ID to create")
+	flags.DurationVar(&errorStuckDuration, "changefeed-error-stuck-duration", 0, "set the retry duration in the initial native changefeed request (e.g. 1h, minimum 30m or 0 for unlimited retries). Omit to preserve the default. Reuse the same setting on restart")
 	flags.Uint64Var(&cfg.StartTS, "start-ts", 0, "fixed TiDB snapshot and native start TSO")
 	for _, name := range []string{"source-pd", "source-address", "source-user", "source-password-file", "target-uri-file", "mapping", "state-file", "changefeed-id", "start-ts"} {
 		_ = cmd.MarkFlagRequired(name)

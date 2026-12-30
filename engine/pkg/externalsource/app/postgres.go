@@ -27,6 +27,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pglogrepl"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/pingcap/log"
 	"github.com/pingcap/ticdc/pkg/errors"
@@ -54,6 +55,7 @@ type PostgresOptions struct {
 	PasswordFile           string
 	SSLMode                string
 	Slot                   string
+	StartLSN               string
 	Publication            string
 	StatusInterval         time.Duration
 	ReceiveTimeout         time.Duration
@@ -79,6 +81,8 @@ func (o *PostgresOptions) registerFlags(fs *flag.FlagSet) {
 			"Drop it when the applier is removed, or it keeps WAL")
 	fs.StringVar(&o.Publication, "pg-publication", "",
 		"publication FOR TABLE of the mapped tables, which a new capture creates or completes; the slot name by default")
+	fs.StringVar(&o.StartLSN, "pg-start-lsn", "",
+		"with --snapshot=none and an existing dedicated --pg-slot: begin after this WAL LSN (X/Y), without recreating the slot")
 	fs.DurationVar(&o.StatusInterval, "pg-status-interval", 10*time.Second,
 		"how often the applied position is confirmed to the server, which then drops older WAL")
 	fs.DurationVar(&o.ReceiveTimeout, "pg-receive-timeout", 5*time.Minute,
@@ -123,6 +127,14 @@ func (o *PostgresOptions) complete(applierName string) error {
 	}
 	if _, _, err := net.SplitHostPort(o.Address); err != nil {
 		return invalid("--pg-address must be host:port")
+	}
+	if o.StartLSN != "" {
+		if o.Slot == "" || o.ConsistentSnapshot {
+			return invalid("--pg-start-lsn needs an explicit dedicated --pg-slot without --pg-consistent-snapshot")
+		}
+		if _, err := postgreslogical.ParseStartLSN(o.StartLSN); err != nil {
+			return err
+		}
 	}
 	if o.Slot == "" {
 		o.Slot = defaultSlotName(applierName)
@@ -209,6 +221,14 @@ func preparePostgres(ctx context.Context, o *Options, db *sql.DB, mapping *exter
 		return postgreslogical.Config{}, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs(
 			"the PostgreSQL source needs explicit table rules; auto_map is not supported")
 	}
+	var initialLSN pglogrepl.LSN
+	if !found && o.Postgres.StartLSN != "" {
+		lsn, err := postgreslogical.ExistingSlotStart(ctx, connCfg, o.Postgres.Slot, o.Postgres.StartLSN)
+		if err != nil {
+			return postgreslogical.Config{}, err
+		}
+		initialLSN = lsn
+	}
 	setup := postgreslogical.Setup
 	if o.BaseTablesOnly {
 		setup = postgreslogical.SetupBaseTables
@@ -246,9 +266,14 @@ func preparePostgres(ctx context.Context, o *Options, db *sql.DB, mapping *exter
 				return postgreslogical.Config{}, err
 			}
 		}
-		lsn, err := postgreslogical.PrepareSlot(ctx, connCfg, o.Postgres.Slot)
-		if err != nil {
-			return postgreslogical.Config{}, err
+		// An explicit start is a handoff from an existing slot. PrepareSlot
+		// deliberately replaces an old slot and would discard retained WAL.
+		lsn := initialLSN
+		if o.Postgres.StartLSN == "" {
+			lsn, err = postgreslogical.PrepareSlot(ctx, connCfg, o.Postgres.Slot)
+			if err != nil {
+				return postgreslogical.Config{}, err
+			}
 		}
 		ckpt := externalsource.Checkpoint{Position: postgreslogical.SnapshotPosition(lsn)}
 		if o.SnapshotMode == SnapshotNone {

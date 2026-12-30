@@ -103,6 +103,8 @@ type Applier struct {
 	// counters of Stats, also read by the checkpoint loop
 	applied, skipped, events, rows, written atomic.Uint64
 	snapshotRows, snapshotWritten           atomic.Uint64
+	// Latency of the latest confirmed sink batch, including its queue wait.
+	lastSinkLatencyNS atomic.Int64
 	// objects counts the rows the sink wrote per target table, for the
 	// progress line the management page splits by object.
 	objects *objectWritten
@@ -269,8 +271,12 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 	}
 	var events []*commonEvent.DMLEvent
 	if a.cfg.AtomicApply != nil {
+		started := time.Now()
 		if err := a.cfg.AtomicApply(ctx, &copyTxn); err != nil {
 			return 0, err
+		}
+		if len(copyTxn.Rows) != 0 {
+			a.lastSinkLatencyNS.Store(int64(time.Since(started)))
 		}
 	} else {
 		var err error
@@ -340,7 +346,9 @@ func (a *Applier) apply(ctx context.Context, txn *Txn) (uint64, error) {
 		if a.cfg.CounterSchema != "" {
 			ev.CommitCounter = &commonEvent.CommitCounter{Schema: a.cfg.CounterSchema, Applier: a.cfg.Name, Snapshot: snapshot}
 		}
+		submitted := time.Now()
 		ev.AddPostFlushFunc(func() {
+			a.lastSinkLatencyNS.Store(int64(time.Since(submitted)))
 			if snapshot {
 				a.snapshotWritten.Add(n)
 			}
@@ -585,6 +593,8 @@ func (a *Applier) progressReporter() func() {
 			zap.Uint64("writtenSnapshotRows", snapshotWritten), zap.Uint64("writtenChangeRows", written-snapshotWritten),
 			zap.Uint64("totalSnapshotRowsWritten", now.SnapshotWritten),
 			zap.Uint64("totalChangeRowsWritten", now.Written-now.SnapshotWritten),
+			zap.Uint64("backlogRows", a.Backlog()),
+			zap.Duration("lastSinkLatency", time.Duration(a.lastSinkLatencyNS.Load())),
 			zap.Uint64("events", now.Events-last.Events), zap.Uint64("skippedTxns", now.Skipped-last.Skipped),
 			zap.Int("inflightTxns", inflight), zap.Stringer("checkpointPosition", ckpt.Position),
 			zap.String("checkpointCommitID", ckpt.SourceCommitID), zap.String("checkpointCommitTime", ckpt.CommitTime),

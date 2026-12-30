@@ -152,10 +152,13 @@ func Protect(ctx context.Context, tx *sql.Tx, kind string, tables []string) erro
 			if err := tx.QueryRowContext(ctx, mysqlLayout, p[0], p[1], p[0], p[1], p[0], p[1], p[0], p[1], p[0], p[1]).Scan(&engine, &typ, &triggers, &foreignKeys, &allocated); err != nil {
 				return errors.WrapError(errors.ErrSQLTargetQuery, err, "inspect protected replay table")
 			}
+			if triggers != 0 {
+				return &Violation{Table: name, cause: errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("unsafe runtime replay layout; MySQL triggers may repeat side effects; use a trigger-free target and reconcile before resuming: " + name)}
+			}
 			if allocated != 0 {
 				return &Violation{Table: name, cause: errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("unsafe runtime replay layout; auto-increment allocation is not coordinated; stop and reconcile before resuming: " + name)}
 			}
-			unsafe = engine != "InnoDB" || typ != "BASE TABLE" || triggers != 0 || foreignKeys != 0
+			unsafe = engine != "InnoDB" || typ != "BASE TABLE" || foreignKeys != 0
 		} else {
 			var typ, persistence string
 			var special bool

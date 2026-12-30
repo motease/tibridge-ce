@@ -76,6 +76,37 @@ func TestNativeBootstrapMatchesServerRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNativeBootstrapRetryDuration(t *testing.T) {
+	uri, err := url.Parse("mysql://app:secret@127.0.0.1:3306/")
+	require.NoError(t, err)
+	uri, err = normalizeTargetURI(uri)
+	require.NoError(t, err)
+	cfg := Config{StartTS: 5000, Changefeed: "bootstrap-1", Keyspace: common.DefaultKeyspaceName,
+		Routes: []Route{{Source: "src.orders", TargetSchema: "dst", TargetTable: "orders"}}}
+	original, err := nativeChangefeedRequest(cfg, uri)
+	require.NoError(t, err)
+	defaultDuration := *config.GetDefaultReplicaConfig().ChangefeedErrorStuckDuration
+	require.Equal(t, defaultDuration, *original.ReplicaConfig.ToInternalReplicaConfig().ChangefeedErrorStuckDuration)
+	legacyDigest, err := nativeRequestDigest(original, 12)
+	require.NoError(t, err)
+	for _, duration := range []time.Duration{defaultDuration, 0, time.Hour, 100 * 365 * 24 * time.Hour} {
+		cfg.ChangefeedErrorStuckDuration = &duration
+		req, err := nativeChangefeedRequest(cfg, uri)
+		require.NoError(t, err)
+		body, err := json.Marshal(req)
+		require.NoError(t, err)
+		var got apiv2.ChangefeedConfig
+		require.NoError(t, json.Unmarshal(body, &got))
+		require.Equal(t, duration, *got.ReplicaConfig.ToInternalReplicaConfig().ChangefeedErrorStuckDuration)
+		digest, err := nativeRequestDigest(req, 12)
+		require.NoError(t, err)
+		require.Equal(t, duration == defaultDuration, digest == legacyDigest)
+	}
+	cfg.ChangefeedErrorStuckDuration = util.AddressOf(29 * time.Minute)
+	_, err = nativeChangefeedRequest(cfg, uri)
+	require.Error(t, err)
+}
+
 func TestNativeBootstrapRejectsUnsupportedTargetConfiguration(t *testing.T) {
 	for _, test := range []struct {
 		name, uri, reason string

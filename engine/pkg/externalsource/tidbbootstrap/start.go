@@ -239,6 +239,11 @@ func nativeChangefeedRequest(cfg Config, uri *url.URL) (*apiv2.ChangefeedConfig,
 	routes := slices.Clone(cfg.Routes)
 	slices.SortFunc(routes, func(a, b Route) int { return strings.Compare(a.Source, b.Source) })
 	replica := config.GetDefaultReplicaConfig()
+	if cfg.ChangefeedErrorStuckDuration != nil {
+		// Bind retries before creation. Updating a running feed would require a
+		// pause and resume while its first commits may still await checkpointing.
+		replica.ChangefeedErrorStuckDuration = cfg.ChangefeedErrorStuckDuration
+	}
 	caseSensitive := true
 	replica.CaseSensitive = &caseSensitive
 	replica.Sink.IgnoreTargetColumns = targetColumns(routes)

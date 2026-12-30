@@ -1,0 +1,225 @@
+<script setup lang="ts">
+// Copyright 2026 TenSafe, Inc.
+import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { reverseMappings, startRequest, type CutoverObject, type IncrementalStart } from '../sync/incremental';
+import { publicMessage } from '../sync/usability';
+import SyncIncrementalStart from './SyncIncrementalStart.vue';
+
+interface Endpoint { address: string; user: string; database?: string; service?: string; pdb_service?: string }
+interface Task {
+  id: string; name: string; engine: string; target_engine?: string; state: string; auto_resume?: boolean;
+  reverse_of?: string; source: Endpoint; target: Endpoint; objects: CutoverObject[];
+  source_data_source_id?: string; target_data_source_id?: string; last_compared_at?: string;
+  compare?: string; last_started_at?: string;
+}
+interface Binding { table: string; column: string; sequence: string; shared?: boolean; reserved_through?: string }
+interface Report {
+  ready: boolean; checked_at: string; checkpoint_ts?: string; start_ts: string;
+  stop_ts: string; fence_at?: string; feed_state?: string;
+  bindings?: Binding[]; checks: {name: string; status: 'passed' | 'confirmed' | 'pending' | 'blocked'; detail?: string; sql?: string}[];
+}
+const props = defineProps<{ task: Task; canManage: boolean; api: <T>(path: string, method: string, data?: unknown) => Promise<T> }>();
+const emit = defineEmits<{ open: [id: string]; compare: [] }>();
+const running = ref(false);
+const error = ref('');
+const initial = ref<IncrementalStart>({ mode: 'position', baseline_confirmed: false });
+const resolved = ref<IncrementalStart | null>(null);
+const forwardStopped = computed(() => !!props.task.last_started_at && ['paused', 'stopped', 'completed'].includes(props.task.state) && !props.task.auto_resume);
+const creation = reactive({
+  name: props.task.name + ' · ' + '反向增量', id: 'return_' + Date.now(),
+  sourceUser: props.task.target.user, targetUser: props.task.source.user,
+  sourcePassword: '', targetPassword: '', cdc: '', pd: '',
+});
+const mappings = computed(() => {
+  try { return { objects: reverseMappings(props.task.objects) }; }
+  catch (e) { return { error: (e as Error).message }; }
+});
+const report = ref<Report>();
+const request = reactive({
+  bindings: [] as Binding[], stop_ts: '', writes_isolated: false, external_verified: false,
+  allocators_reviewed: false, no_sequences: false,
+});
+const fence = ref<Report>();
+const caughtUp = computed(() => {
+  const point = fence.value;
+  return point?.feed_state === 'normal' && point.stop_ts === request.stop_ts && /^\d+$/.test(point.stop_ts) &&
+    !!point.checkpoint_ts && /^\d+$/.test(point.checkpoint_ts) && BigInt(point.checkpoint_ts) >= BigInt(point.stop_ts);
+});
+watch(() => props.task.last_started_at, () => {
+  fence.value = undefined;
+  request.stop_ts = '';
+});
+const labels = { passed: '通过', confirmed: '已人工确认', pending: '待人工确认', blocked: '未通过' };
+const tables = computed(() => props.task.objects.map(o => o.target_schema + '.' + o.target_table));
+const scope = computed(() => [props.task.state, props.task.last_compared_at, props.task.compare, props.task.last_started_at, props.task.auto_resume, props.task.objects].map(v => JSON.stringify(v)).join('/'));
+watch([creation, initial, scope], () => { resolved.value = null; }, { deep: true, flush: 'sync' });
+watch([request, scope], () => { report.value = undefined; }, { deep: true, flush: 'sync' });
+watch(scope, () => {
+  request.writes_isolated = request.external_verified = request.allocators_reviewed = request.no_sequences = false;
+});
+function addBinding() {
+  request.bindings.push({ table: tables.value.find(t => !request.bindings.some(b => b.table === t)) || '', column: '', sequence: '' });
+}
+async function execute(action: () => Promise<void>) {
+  if (running.value || !props.canManage) return;
+  running.value = true;
+  error.value = '';
+  try { await action(); }
+  catch (e) { error.value = publicMessage((e as Error).message); }
+  finally { running.value = false; }
+}
+async function reverse(resolve: boolean) {
+  await execute(async () => {
+    if (!forwardStopped.value || !mappings.value.objects || (!resolve && !resolved.value?.baseline_confirmed)) return;
+    const t = props.task;
+    const before = scope.value;
+    const payload = {
+      id: creation.id, name: creation.name.trim(), reverse_of: t.id, engine: 'tidb', target_engine: t.engine, capture_mode: 'log',
+      target_table_mode: 'existing', schema_recovery: 'off', snapshot_speed: 'medium', snapshot_concurrency: 1,
+      source_data_source_id: t.target_data_source_id, target_data_source_id: t.source_data_source_id,
+      source: { ...t.target, user: creation.sourceUser.trim(), password: creation.sourcePassword },
+      target: { ...t.source, service: t.source.pdb_service || t.source.service, user: creation.targetUser.trim(), password: creation.targetPassword },
+      objects: mappings.value.objects, tidb_cdc_address: creation.cdc.trim(), tidb_pd_address: creation.pd.trim(), tidb_time_zone: 'UTC',
+      incremental: resolve ? startRequest('tidb', initial.value) : resolved.value,
+    };
+    if (resolve) {
+      resolved.value = null;
+      const point = await props.api<IncrementalStart>('/incremental/resolve', 'POST', payload);
+      if (before === scope.value) resolved.value = { ...point, baseline_confirmed: false };
+    } else {
+      const created = await props.api<Task>('/tasks', 'POST', payload);
+      creation.sourcePassword = creation.targetPassword = '';
+      emit('open', created.id);
+    }
+  });
+}
+async function inspect(action: 'load' | 'capture' | 'refresh' | 'check' = 'check') {
+  await execute(async () => {
+    report.value = undefined;
+    const before = scope.value;
+    const body = action === 'check' ? request : action === 'capture'
+      ? { capture_fence: true, writes_isolated: request.writes_isolated } : { load: true };
+    const result = await props.api<Report>('/tasks/' + encodeURIComponent(props.task.id) + '/rollback-check', 'POST', body);
+    if (before !== scope.value) { error.value = '任务状态已变更，请重新检查。'; return; }
+    if (action === 'check') report.value = result;
+    else {
+      if (action === 'load') request.bindings = result.bindings || [];
+      if (result.fence_at && result.stop_ts) {
+        request.stop_ts = result.stop_ts;
+        fence.value = result;
+      }
+    }
+  });
+}
+onMounted(() => { if (props.task.reverse_of && props.canManage) void inspect('load'); });
+function download() {
+  if (!report.value) return;
+  const url = URL.createObjectURL(new Blob([JSON.stringify(report.value, null, 2)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = props.task.id + '-rollback.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+</script>
+<template>
+  <section class="rollback">
+    <p v-if="!canManage">需要任务管理权限。</p>
+    <fieldset v-else-if="!task.reverse_of" :disabled="running">
+      <h3>创建反向增量任务</h3>
+      <p>先隔离业务写入，核对两端数据并暂停正向。反向任务保留原表，从 TiDB 切换位点开始回写。正反向不能同时运行。</p>
+      <p v-if="!forwardStopped" class="blocked">请先运行正向任务，追平后暂停或停止，并关闭自动重启。</p>
+      <p v-else-if="mappings.error" class="blocked">{{ mappings.error }}</p>
+      <template v-else>
+        <p>{{ task.target.address }} → {{ task.source.address }}</p>
+        <details><summary>核对反向表映射</summary>
+          <div v-for="o in mappings.objects" :key="o.source">{{ o.source }} → {{ o.target_schema }}.{{ o.target_table }}</div>
+        </details>
+        <div class="fields">
+          <label>任务名称<input v-model="creation.name" /></label>
+          <label>TiCDC API<input v-model="creation.cdc" placeholder="http://host:8300" /></label>
+          <label>PD<input v-model="creation.pd" placeholder="http://host:2379" /></label>
+          <label>TiDB 读取账号<input v-model="creation.sourceUser" /></label>
+          <label>源库密码<input v-model="creation.sourcePassword" type="password" autocomplete="new-password" /></label>
+          <label>回写账号<input v-model="creation.targetUser" /></label>
+          <label>目标库密码<input v-model="creation.targetPassword" type="password" autocomplete="new-password" /></label>
+        </div>
+        <small>保存的连接可沿用数据源密码。临时连接需要重新输入密码。TiCDC 服务须使用 UTC。</small>
+        <SyncIncrementalStart v-model="initial" v-model:resolved="resolved" engine="tidb" reverse :disabled="running" @resolve="reverse(true)" />
+        <button type="button" class="sync-button primary" :disabled="running || !resolved?.baseline_confirmed" @click="reverse(false)">创建反向增量任务</button>
+      </template>
+    </fieldset>
+    <fieldset v-else :disabled="running">
+      <h3>回退检查</h3>
+      <p><span>正向任务</span> <button class="sync-link" type="button" @click="emit('open', task.reverse_of)">{{ task.reverse_of }}</button></p>
+      <p>停写后记录 TiDB 位点，等待反向追平并暂停，再对全部对象执行无过滤校验。此检查不会切换应用或修改数据库。</p>
+      <label class="check"><input v-model="request.writes_isolated" type="checkbox" />应用与后台写入已隔离</label>
+      <div class="fields">
+        <label>停写 TSO<input v-model.trim="request.stop_ts" inputmode="numeric" placeholder="471468410330939403" /></label>
+        <button v-if="task.state === 'running'" type="button" class="sync-button"
+          :disabled="!request.writes_isolated" @click="inspect('capture')">读取停写 TSO</button>
+        <button v-if="task.state === 'running' && fence" type="button" class="sync-button" @click="inspect('refresh')">刷新检查点</button>
+        <button v-if="task.state !== 'running'" type="button" class="sync-button" @click="emit('compare')">前往数据校验</button>
+      </div>
+      <div v-if="fence" class="binding" role="status">
+        <div><span>已记录停写 TSO</span> <code>{{ fence.stop_ts }}</code> · {{ fence.fence_at }}</div>
+        <template v-if="task.state === 'running'">
+          <div><span>反向检查点</span> <code>{{ fence.checkpoint_ts || '—' }}</code></div>
+          <span v-if="caughtUp" class="passed">已追平。请暂停反向任务，再执行全表校验和回退检查。</span>
+          <span v-else>等待反向追平。请保持停写，刷新检查点后再暂停。</span>
+        </template>
+        <p v-if="fence.stop_ts !== request.stop_ts" class="blocked">手工填写的位点不得早于已记录的停写 TSO。</p>
+      </div>
+      <template v-if="task.target_engine === 'oracle'">
+        <h4>Oracle 取号安全</h4>
+        <p>登记所有原业务序列。检查会保存关联和最新报告。共享、缓存、触发器和复杂取号规则需要 DBA 单独处理。</p>
+        <div v-for="(b, i) in request.bindings" :key="i" class="fields binding">
+          <label>目标表<select v-model="b.table"><option v-for="t in tables" :key="t">{{ t }}</option></select></label>
+          <label>主键字段<input v-model.trim="b.column" placeholder="ID" /></label>
+          <label>业务序列<input v-model.trim="b.sequence" placeholder="APP.ORDER_SEQ" /></label>
+          <label>应用预留号段上界<input v-model.trim="b.reserved_through" placeholder="可选" /></label>
+          <label class="check"><input v-model="b.shared" type="checkbox" />共享序列</label>
+          <button type="button" class="sync-link" @click="request.bindings.splice(i, 1)">移除</button>
+        </div>
+        <button type="button" class="sync-button" :disabled="request.no_sequences || request.bindings.length >= tables.length" @click="addBinding">登记序列</button>
+        <label v-if="!request.bindings.length" class="check"><input v-model="request.no_sequences" type="checkbox" />已确认业务不使用 Oracle 序列</label>
+      </template>
+      <h4>人工确认</h4>
+      <label class="check"><input v-model="request.external_verified" type="checkbox" />外部支付与结算已核对</label>
+      <label class="check"><input v-model="request.allocators_reviewed" type="checkbox" />取号方式、缓存与预留号段已核实</label>
+      <button type="button" class="sync-button primary" @click="inspect()">执行回退检查</button>
+    </fieldset>
+    <p v-if="running" role="status">正在核实…</p>
+    <p v-if="error" class="blocked" role="alert">{{ error }}</p>
+    <section v-if="report" aria-live="polite">
+      <h3 :class="report.ready ? 'passed' : 'blocked'">{{ report.ready ? '本次检查通过，可安排受控试单' : '暂不允许放行' }}</h3>
+      <p>{{ report.checked_at }}</p>
+      <article v-for="(item, i) in report.checks" :key="i">
+        <div><strong :class="item.status">{{ labels[item.status] }}</strong> {{ item.name }}</div>
+        <small v-if="item.detail">{{ item.detail }}</small>
+        <details v-if="item.sql"><summary>查看修复 SQL，仅供 DBA 审核</summary>
+          <p>请先确认独享序列、隔离写入并复核预留号段。取号操作不可回滚，执行后须重新检查。</p>
+          <pre>{{ item.sql }}</pre>
+        </details>
+      </article>
+      <button type="button" class="sync-button" @click="download">下载回退报告</button>
+    </section>
+  </section>
+</template>
+<style scoped>
+.rollback { padding:16px 20px; font-size:14px; line-height:1.6; color:var(--text); overflow-wrap:anywhere }
+fieldset { border:0; padding:0; margin:0; min-width:0 }
+h3,h4 { margin:12px 0 8px }
+p,small { margin:8px 0; color:var(--muted) }
+.fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr)); gap:12px; align-items:end; margin:16px 0 }
+.fields label { display:grid; min-width:0; gap:6px }
+input:not([type=checkbox]),select { border:1px solid var(--line); background:var(--panel); color:var(--text); padding:9px; min-width:0; border-radius:6px }
+.binding,article { background:var(--panel-2); padding:12px; margin-bottom:8px; border-radius:8px; border:1px solid var(--line) }
+strong { display:inline-block; min-width:92px }
+label.check { display:flex; gap:8px; align-items:center; margin:9px 0 }
+.blocked { color:var(--red) }
+.passed,.confirmed { color:var(--green) }
+.pending { color:var(--muted) }
+summary { cursor:pointer; color:var(--accent) }
+pre { overflow:auto; padding:12px; white-space:pre-wrap; font-size:13px }
+</style>

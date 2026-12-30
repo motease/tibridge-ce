@@ -123,6 +123,7 @@ func bootstrapTestChild(dir string, args []string) error {
 		return args[i+1]
 	}
 	if strings.Contains(strings.Join(args, " "), "test-secret") || flagValue("--snapshot-concurrency") != "4" ||
+		flagValue("--changefeed-error-stuck-duration") != os.Getenv("TIBRIDGE_TEST_BOOTSTRAP_RETRY") ||
 		flagValue("--start-ts") != "412" || flagValue("--snapshot-speed-file") != filepath.Join(dir, "task.json") ||
 		flagValue("--state-file") != filepath.Join(dir, nativeBootstrapFile) {
 		return errors.New("unexpected bootstrap arguments")
@@ -159,6 +160,7 @@ func TestNativeBootstrapChildHandoffAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("TIBRIDGE_TEST_BOOTSTRAP_DIR", dir)
+	t.Setenv("TIBRIDGE_TEST_BOOTSTRAP_RETRY", "")
 	if err := os.WriteFile(filepath.Join(dir, "source.pwd"), []byte("source-test-secret"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -175,6 +177,17 @@ func TestNativeBootstrapChildHandoffAndRedaction(t *testing.T) {
 	}
 	if _, err := os.Stat(string(uriPath)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("temporary sink credentials left on disk: %v", err)
+	}
+	task.ErrorStuckMinutes = 0
+	if nativeCreateRetry(task) != legacyNativeRetryHorizon {
+		t.Fatal("unlimited retries must use the compatible create duration")
+	}
+	task.ErrorStuckMinutes = 45
+	state.BootstrapRetry = nativeCreateRetry(task)
+	task.ErrorStuckMinutes = 60
+	t.Setenv("TIBRIDGE_TEST_BOOTSTRAP_RETRY", "45m0s")
+	if err := run(); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "fail"), nil, 0600); err != nil {
 		t.Fatal(err)

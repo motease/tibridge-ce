@@ -22,13 +22,46 @@ test('ordinary task state stays primary outside background validation', () => {
   assert.equal(lifecycle.lifecycleSecondaryLabel(task, '运行中'), '');
 });
 
-test('a pause that takes over 45 seconds says the process exits slowly', () => {
-  const at = Date.parse('2026-10-13T07:00:00Z');
-  const task = { state: 'pausing', stop_requested_at: '2026-10-13T07:00:00Z' };
-  assert.equal(lifecycle.slowStopLabel(task, at + 30_000), '');
-  assert.equal(lifecycle.slowStopLabel(task, at + 46_000), '同步进程退出较慢，正在等待；超时将强制结束（断点已保存）');
-  assert.equal(lifecycle.slowStopLabel({ ...task, state: 'paused' }, at + 600_000), '');
-  assert.equal(lifecycle.slowStopLabel({ state: 'stopping' }, at + 600_000), '');
+test('pause and stop show a write warning immediately, even with no request timestamp', () => {
+  for (const state of ['pausing','stopping']) {
+    const task = { state, engine: 'tidb', compare: 'running' };
+    assert.match(lifecycle.stopNotice(task), /本地进程退出.*远端变更流仍可能写入/);
+    assert.match(lifecycle.lifecycleSecondaryLabel(task, '暂停中'), /TiCDC 仍可能写入/);
+    const external = lifecycle.stopNotice({ state, engine: 'oracle' });
+    assert.match(external, /等待同步进程退出/);
+    assert.doesNotMatch(external, /TiCDC|已暂停|已保存/);
+  }
+  for (const state of ['running','paused','stopped','failed']) {
+    assert.equal(lifecycle.stopNotice({state, engine:'tidb'}), '');
+  }
+});
+
+test('all unverified forced exits block restart, including legacy or unknown reasons', () => {
+  const result = {operation:'pause', method:'forced', checkpoint_status:'pending', reason:'read_failed'};
+  for (const [reason, label] of [['read_failed', /读取失败/], ['missing', /未找到断点/], ['invalid', /校验失败/],
+    ['incomplete', /信息不完整/], ['legacy', /禁止续传/], ['unknown', /禁止续传/], [undefined, /禁止续传/]]) {
+    for (const state of ['paused', 'stopped']) {
+      const task = {state, stop_result:{...result, reason}};
+      assert.equal(lifecycle.stopBlocksStart(task), true);
+      assert.match(lifecycle.lifecycleSecondaryLabel(task, state), label);
+    }
+  }
+  for (const change of [{method:'graceful'}, {method:'graceful', reason:'missing'}, {checkpoint_status:'confirmed'}]) {
+    assert.equal(lifecycle.stopBlocksStart({stop_result:{...result,...change}}), false);
+  }
+  assert.equal(lifecycle.stopBlocksStart(), false);
+});
+
+test('unverified process exits keep their restart block through failed rechecks', () => {
+  const legacy = { method: 'abnormal', reason: 'exit_unverified', checkpoint_status: 'pending' };
+  for (const stop_result of [legacy, { ...legacy, method:'forced' }, { ...legacy, reason:'invalid', require_verification:true }]) {
+    const task = { state:'failed', stop_result };
+    assert.equal(lifecycle.stopBlocksStart(task), true);
+    assert.match(lifecycle.lifecycleSecondaryLabel(task, '失败'), /点击“停止”复查/);
+    assert.doesNotMatch(lifecycle.lifecycleSecondaryLabel({ ...task, state:'stopped' }, '已停止'), /点击“停止”/);
+    assert.equal(lifecycle.stopBlocksStart({ stop_result: { ...stop_result, checkpoint_status:'confirmed' } }), false);
+  }
+  assert.equal(lifecycle.stopBlocksStart({ stop_result:{ ...legacy, reason:'unobserved' } }), false);
 });
 
 test('completed full tasks show the scheduler state without losing the initial-full proof', () => {

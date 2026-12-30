@@ -204,6 +204,14 @@ func (c *Controller) Create(t Task) (Task, error) {
 		}
 	}
 	t.SourceOverrideFields, t.TargetOverrideFields = nil, nil
+	t.ReverseGeneration = ""
+	if t.Incremental != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := c.prepareIncremental(ctx, &t); err != nil {
+			return Task{}, err
+		}
+	}
 	return c.store.create(t)
 }
 func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Task, error) {
@@ -550,9 +558,13 @@ func (c *Controller) Progress(ctx context.Context, id string) (map[string]interf
 	phases := make(map[string]SyncProgress)
 	watches := make(map[string]SnapshotWatch)
 	var handoff *HandoffStatus
+	var logMiner *LogMinerProgress
 	for _, kind := range kinds(t) {
 		text, _ := tail(c.store.path(id, kind+".log"), 50000)
 		lines := normalizedSyncLogLines(text)
+		if t.Engine == "oracle" && kind == "table" && !taskSnapshotOnly(t) && t.ObjectFailurePolicy != "isolate" {
+			logMiner = latestLogMinerProgress(lines, ck, t.State == "running", time.Now())
+		}
 		if phase, ok := latestSyncProgress(lines); ok {
 			phases[kind] = phase
 		}
@@ -586,7 +598,7 @@ func (c *Controller) Progress(ctx context.Context, id string) (map[string]interf
 		}
 		stages.Results[source] = result
 	}
-	return map[string]interface{}{"stages": stages, "state": t.State, "checkpoints": ck, "last_progress": last, "phases": phases, "snapshot_watch": watches, "checkpoint_error": message, "object_status": objectRuntimeReport(c.store, t), "handoff": handoff}, nil
+	return map[string]interface{}{"stages": stages, "state": t.State, "checkpoints": ck, "last_progress": last, "phases": phases, "snapshot_watch": watches, "checkpoint_error": message, "object_status": objectRuntimeReport(c.store, t), "handoff": handoff, "logminer": logMiner}, nil
 }
 
 func (c *Controller) Logs(id string) (string, error) {

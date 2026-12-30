@@ -41,6 +41,24 @@ func HandoffCheckpoint(ctx context.Context, db *sql.DB, lookback time.Duration) 
 	return handoffCheckpoint(restartPosition(restart), scn)
 }
 
+// InitializeIncremental records a user-confirmed, already loaded baseline.
+// Mining rewinds to the log boundary as on resume. AfterSCN also checks START
+// for every subsequent commit and recovers earlier redo when required.
+func InitializeIncremental(ctx context.Context, db *sql.DB, store externalsource.TargetCheckpointStore, scn uint64) error {
+	ckpt, err := ExportCheckpoint(scn, scn)
+	if err != nil {
+		return err
+	}
+	var current uint64
+	if err := db.QueryRowContext(ctx, "SELECT MIN(CURRENT_SCN) FROM GV$DATABASE").Scan(&current); err != nil {
+		return err
+	}
+	if scn >= current {
+		return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("the Oracle baseline SCN must precede the current SCN")
+	}
+	return store.Save(ctx, ckpt)
+}
+
 // ExportCheckpoint is the checkpoint after targets were filled from an
 // export of the rows committed up to scn (oradul_view_export.sql): mining
 // restarts at restart, before every transaction open at scn, and the commits

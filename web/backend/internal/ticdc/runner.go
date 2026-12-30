@@ -55,6 +55,9 @@ type runner struct {
 	reconcileEvery  time.Duration
 	// stopTermAfter and stopKillAfter bound a pause or stop (escalateStop).
 	stopTermAfter, stopKillAfter time.Duration
+	stopMethods                  map[string]string
+	earlyPause                   map[string]<-chan struct{}
+	stopCheckpoints              func(context.Context, Task) ([]Checkpoint, error)
 	restartBase                  time.Duration
 	restartMax                   time.Duration
 	stableAfter                  time.Duration
@@ -75,6 +78,9 @@ func newRunner(s *store, cdc string) *runner {
 	r := &runner{store: s, cdc: cdc, processes: make(map[string]map[string]*exec.Cmd), stopping: make(map[string]bool), pausing: make(map[string]bool), shuttingDown: make(map[string]bool), comparing: make(map[string]bool), preflight: make(map[string]bool), restarting: make(map[string]bool), resyncing: make(map[string]bool), failures: make(map[string]string), reconcileEvery: 5 * time.Second, restartBase: 5 * time.Second, restartMax: time.Minute, stableAfter: time.Minute, compareHeartbeat: 10 * time.Second,
 		stopTermAfter: 100 * time.Second, stopKillAfter: 10 * time.Second}
 	r.scnSlots = make(chan struct{}, 2)
+	r.stopMethods = make(map[string]string)
+	r.earlyPause = make(map[string]<-chan struct{})
+	r.stopCheckpoints = r.readStoppedCheckpoints
 	r.resyncClaims = make(map[string][]resyncRelation)
 	r.scnChecking = make(map[string]bool)
 	r.baselineChecked = make(map[string]time.Time)
@@ -430,7 +436,7 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 				return nil, err
 			}
 			args := []string{"tidb-worker", "--task-file", r.store.path(t.ID, "task.json"), "--mapping", r.store.path(t.ID, "tables.json"), "--applier-name", t.ID + "_table", "--source-id", "tidb:" + t.ID + ":table"}
-			if targetEngine(t) != "tidb" {
+			if nativeUsesBootstrap(t) {
 				args = append(args, "--cdc-binary", r.cdc)
 			}
 			return exec.Command(exe, args...), nil
@@ -472,7 +478,15 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 	}
 	args = append(args, "--mapping", r.store.path(t.ID, kind+"s.json"))
 	if operation == "sync" {
-		args = append(args, datafileSnapshotArgs(t, kind)...)
+		if t.Incremental != nil {
+			startArgs, err := externalStartArgs(t)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, startArgs...)
+		} else {
+			args = append(args, datafileSnapshotArgs(t, kind)...)
+		}
 		if t.ObjectFailurePolicy == "isolate" {
 			if err := sourceCommandHelp(context.Background(), r.cdc, t.Engine, args[2], "object-failure-policy", "object-state-file", "object-retry-file"); err != nil {
 				return nil, fmt.Errorf("当前 TiCDC 不支持逐对象隔离，请升级引擎: %w", err)
@@ -491,8 +505,10 @@ func (r *runner) command(t Task, kind, operation string) (*exec.Cmd, error) {
 			args = append(args, "--checkpoint-schema", targetCheckpointSchema(t))
 		}
 		args = append(args, snapshotSpeedArgs(t)...)
-		args = append(args, snapshotConcurrencyArgs(t, snapshotWorkerFlag(t.Engine, "sync"))...)
-		if CommunityEdition && kind == "table" {
+		if t.Incremental == nil {
+			args = append(args, snapshotConcurrencyArgs(t, snapshotWorkerFlag(t.Engine, "sync"))...)
+		}
+		if t.Incremental == nil && CommunityEdition && kind == "table" {
 			// The core appliers own the snapshot and its matching log start.
 			// Use that path for CE ordinary-table initialization by default.
 			switch t.Engine {
@@ -779,7 +795,7 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		r.mu.Lock()
 		delete(r.preflight, id)
 		r.mu.Unlock()
-		if retErr != nil {
+		if retErr != nil && !errors.Is(retErr, errForcedCheckpoint) && !errors.Is(retErr, errUnverifiedExit) {
 			clean := RedactPublicText(retErr.Error(), taskSecrets(r.store, id)...)
 			_ = r.store.update(id, func(current *Task) error {
 				if len(current.PIDs) == 0 {
@@ -796,6 +812,9 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	}()
 	ctx, cancel := context.WithTimeout(r.lifecycleContext, TaskStartBudget(t))
 	defer cancel()
+	if err := r.recheckForcedStop(t); err != nil {
+		return err
+	}
 	if err := r.recordPreflight(t.ID, Preflight{Status: "running", Checks: []Check{}}); err != nil {
 		return err
 	}
@@ -808,6 +827,9 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	prepareCtx, prepareCancel := context.WithTimeout(ctx, taskPreflightBudget(t))
 	defer prepareCancel()
 	// Check before target setup, which can execute user-provided DDL.
+	if err := r.checkIncrementalStart(prepareCtx, t); err != nil {
+		return fmt.Errorf("[manual_recovery_required] %w", err)
+	}
 	if t.PGOrderedCommit {
 		if err := checkPGOrderedCommitEngine(prepareCtx, r.cdc); err != nil {
 			return err
@@ -845,6 +867,9 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	}
 	preflightRecorded = true
 	if result.FallbackMode == CaptureModeSnapshot {
+		if t.Incremental != nil {
+			return errors.New("仅增量任务禁止降级全量")
+		}
 		t.FullSyncOnly = true
 		t.FullSyncReason = result.FallbackReason
 	}
@@ -868,6 +893,11 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		return err
 	}
 	sharedCancel()
+	// Preflight may take minutes. Do not launch on a checkpoint removed or
+	// changed during that time. Keep database reads outside the runner lock.
+	if err := r.recheckForcedStop(t); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closing {
@@ -902,7 +932,7 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		clean := RedactPublicText(retErr.Error(), taskSecrets(r.store, id)...)
 		_ = r.store.update(id, func(t *Task) error { t.State = "failed"; t.Error = clean; t.PID = 0; t.PIDs = nil; return nil })
 	}()
-	startedAt := time.Now().UTC().Format(time.RFC3339)
+	startedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	if err := r.store.update(id, func(current *Task) error {
 		if current.FirstStartedAt == "" && current.LastStartedAt == "" {
 			current.FirstStartedAt = startedAt
@@ -947,6 +977,7 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 			return err
 		}
 		cmd.Stdout, cmd.Stderr = writer, writer
+		attachWorkerStop(cmd, r.store.path(id, ""))
 		if err := cmd.Start(); err != nil {
 			writer.Close()
 			return err
@@ -966,6 +997,10 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	if err := r.store.update(id, func(t *Task) error {
 		now := time.Now().UTC().Format(time.RFC3339)
 		t.State, t.Error = "running", ""
+		if t.StopResult != nil {
+			t.LastExitReason = ""
+		}
+		t.StopRequestedAt, t.StopResult = "", nil
 		t.KeepAlive, t.AutoResume = true, true
 		if t.FullSyncOnly {
 			t.AutoResume = false
@@ -1015,6 +1050,9 @@ func (r *runner) reserveStart(id string) (Task, error) {
 	}
 	if r.preflight[id] {
 		return Task{}, errTaskStartInProgress
+	}
+	if sr := t.StopResult; sr.requiresCheck() && sr.CheckpointStatus != "confirmed" {
+		return Task{}, sr.blockedError()
 	}
 	if len(r.processes[id]) > 0 {
 		return Task{}, errTaskAlreadyRunning
@@ -1090,6 +1128,7 @@ func rollbackStarted(started map[string]*exec.Cmd) {
 
 func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 	err := cmd.Wait()
+	defer clearWorkerStop(cmd)
 	if closer, ok := cmd.Stdout.(*redactingLog); ok {
 		_ = closer.Close()
 	}
@@ -1123,16 +1162,42 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 	// Cross-target bootstrap owns the Engine state lock until its child exits.
 	// Confirm the remote pause here even if the worker was forcibly killed.
 	var pauseErr error
-	if task, ok := r.store.get(id); ok && nativeTiDBTask(task) && targetEngine(task) != "tidb" &&
+	if task, ok := r.store.get(id); ok && nativeTiDBTask(task) && nativeUsesBootstrap(task) &&
 		(r.stopping[id] || r.pausing[id] || r.shuttingDown[id]) {
+		early := r.earlyPause[id]
+		delete(r.earlyPause, id)
 		r.mu.Unlock()
+		// An earlier stop request must not outlive this run and pause a
+		// subsequent resume. Always recheck the feed after worker exit.
+		if early != nil {
+			<-early
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		pauseErr = pauseTiDBTask(ctx, task, r.store.path(id, "tidb-native.json"))
 		cancel()
 		r.mu.Lock()
 	}
-	delete(r.processes[id], kind)
 	stopped := r.stopping[id] || r.pausing[id] || r.shuttingDown[id]
+	var stopResult *StopResult
+	if r.stopping[id] || r.pausing[id] {
+		if stopTimedOut && r.stopMethods[id] != "forced" {
+			r.stopMethods[id] = "timeout"
+		} else if err != nil && r.stopMethods[id] == "" {
+			r.stopMethods[id] = "abnormal"
+		}
+		// Hold the start reservation until the final worker exits and we
+		// have read the durable checkpoint. Never block unrelated tasks on SQL.
+		if len(r.processes[id]) == 1 && pauseErr == nil {
+			task, ok := r.store.get(id)
+			if ok {
+				method, pause := r.stopMethods[id], r.pausing[id]
+				r.mu.Unlock()
+				stopResult = r.confirmStop(task, method, pause)
+				r.mu.Lock()
+			}
+		}
+	}
+	delete(r.processes[id], kind)
 	if !stopped && r.failures[id] == "" {
 		if offlineFailure != "" {
 			r.failures[id] = "本地数据文件导入失败：" + offlineFailure
@@ -1147,11 +1212,6 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 		}
 	}
 	_ = r.store.update(id, func(t *Task) error {
-		// A paused or stopped process may exit 1 (forced out of a stuck
-		// read); only an exit of its own degrades the task.
-		if stopped && stopTimedOut {
-			t.LastExitReason = kind + " 同步进程停止超时，已自行退出并把堆栈写入日志；断点已保存，恢复后从断点续传"
-		}
 		delete(t.PIDs, kind)
 		t.PID = 0
 		for _, pid := range t.PIDs {
@@ -1172,6 +1232,8 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 		return
 	}
 	delete(r.processes, id)
+	method := r.stopMethods[id]
+	delete(r.stopMethods, id)
 	stop, pause, shutdown, failure := r.stopping[id], r.pausing[id], r.shuttingDown[id], r.failures[id]
 	delete(r.stopping, id)
 	delete(r.pausing, id)
@@ -1181,6 +1243,11 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 	remaining, inspectErr := r.residualTaskPIDs(current)
 	_ = r.store.update(id, func(t *Task) error {
 		t.PID, t.PIDs = 0, nil
+		if (pause || stop) && (inspectErr != nil || len(remaining) > 0 || pauseErr != nil || failure != "") {
+			// Neither a successful local kill nor a checkpoint read proves
+			// that all local and remote writers are gone.
+			t.StopResult = unverifiedExit(stopResult, method, pause)
+		}
 		if inspectErr != nil || len(remaining) > 0 {
 			operation := "停止"
 			if pause {
@@ -1190,6 +1257,7 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 			t.State, t.Error = "failed", residualErr
 			t.PIDs = residualPIDMap(remaining)
 			if pause || stop || needsTaskCorrection(failure) {
+				t.LastExitReason = residualErr
 				if needsTaskCorrection(failure) {
 					t.Error = failure + "\n" + residualErr
 					t.LastExitReason = failure
@@ -1211,12 +1279,17 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 		} else if pauseErr != nil {
 			t.State, t.Error, t.AutoResume, t.NextRestartAt = "failed", pauseErr.Error(), false, ""
 			t.LastExitReason = t.Error
+		} else if (pause || stop) && failure != "" {
+			t.State, t.Error, t.AutoResume, t.NextRestartAt = "failed", failure, false, ""
+			t.LastExitReason = failure
 		} else if shutdown {
 			t.State, t.Error, t.AutoResume = "interrupted", "", true
 		} else if pause && failure == "" {
 			t.State, t.Error, t.AutoResume, t.NextRestartAt = "paused", "", false, ""
+			t.StopResult, t.LastExitReason = stopResult, stopResult.summary()
 		} else if stop && failure == "" {
 			t.State, t.Error, t.AutoResume, t.NextRestartAt = "stopped", "", false, ""
+			t.StopResult, t.LastExitReason = stopResult, stopResult.summary()
 		} else if failure == "" && taskSnapshotOnly(*t) {
 			t.State, t.Error, t.KeepAlive, t.AutoResume, t.NextRestartAt = "completed", "", false, false, ""
 			t.LastExitReason = "全量同步完成"
@@ -1259,7 +1332,7 @@ func (r *runner) stopAs(id string, pause bool) error {
 	if !ok {
 		return os.ErrNotExist
 	}
-	if nativeTiDBTask(task) && (targetEngine(task) == "tidb" || len(r.processes[id]) == 0) {
+	if nativeTiDBTask(task) && (!nativeUsesBootstrap(task) || len(r.processes[id]) == 0) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		if err := pauseTiDBTask(ctx, task, r.store.path(id, "tidb-native.json")); err != nil {
@@ -1292,12 +1365,33 @@ func (r *runner) stopAs(id string, pause bool) error {
 	if len(ps) == 0 {
 		// A failed process can still have an automatic restart pending.
 		// Stopping it must cancel that intent even when no PID remains.
-		if (!pause || nativeTiDBTask(task) && targetEngine(task) != "tidb") && (task.State == "failed" || task.State == "interrupted") {
+		if (!pause || nativeTiDBTask(task) && nativeUsesBootstrap(task)) && (task.State == "failed" || task.State == "interrupted") {
 			if r.preflight[id] || r.restarting[id] {
 				return errors.New("任务正在恢复，请稍后再停止")
 			}
 			return r.store.update(id, func(t *Task) error {
 				t.State, t.AutoResume, t.NextRestartAt = "stopped", false, ""
+				if t.LastStartedAt != "" && t.StopResult == nil {
+					t.StopRequestedAt = time.Now().UTC().Format(time.RFC3339Nano)
+					t.StopResult = &StopResult{Operation: "stop", Method: "abnormal", CheckpointStatus: "pending", Reason: "unobserved"}
+					if pause {
+						t.StopResult.Operation = "pause"
+					}
+				}
+				if t.StopResult != nil && t.StopResult.Reason == "interrupted" {
+					t.Error = ""
+					t.LastExitReason = t.StopResult.summary()
+				}
+				if t.StopResult.requiresCheck() {
+					// Repeating stop only verifies process exit. It must not
+					// replace the original kill or unlock a missing checkpoint.
+					result := *t.StopResult
+					result.Operation = "stop"
+					if pause {
+						result.Operation = "pause"
+					}
+					t.StopResult, t.Error, t.LastExitReason = &result, "", result.summary()
+				}
 				if pause {
 					t.State, t.Error = "paused", ""
 				}
@@ -1312,7 +1406,8 @@ func (r *runner) stopAs(id string, pause bool) error {
 		} else {
 			t.State = "stopping"
 		}
-		t.StopRequestedAt = time.Now().UTC().Format(time.RFC3339)
+		t.StopRequestedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		t.StopResult, t.LastExitReason = nil, ""
 		t.AutoResume, t.NextRestartAt = false, ""
 		for kind, pid := range residualPIDMap(remaining) {
 			if t.PIDs == nil {
@@ -1329,12 +1424,26 @@ func (r *runner) stopAs(id string, pause bool) error {
 	} else {
 		r.stopping[id] = true
 	}
+	if nativeTiDBTask(task) && nativeUsesBootstrap(task) {
+		// A wedged local bootstrap worker does not stop the remote writer.
+		// Only touch a fully bound generation here. The exit path owns
+		// any unfinished handoff and the authoritative stop result.
+		done := make(chan struct{})
+		r.earlyPause[id] = done
+		go func() {
+			defer close(done)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			pauseBoundFeed(ctx, task, r.store.path(id, "tidb-native.json"))
+		}()
+	}
 	var first error
 	for kind, p := range ps {
-		if err := p.Process.Signal(os.Interrupt); err != nil && first == nil {
+		if err := interruptWorker(p); err != nil && !errors.Is(err, os.ErrProcessDone) && first == nil {
 			first = err
 		}
-		go r.escalateStop(id, kind, p, pause, r.stopTermAfter, r.stopKillAfter)
+		term, kill := workerStopTimeouts(r.stopTermAfter, r.stopKillAfter)
+		go r.escalateStop(id, kind, p, term, kill)
 	}
 	return first
 }
@@ -1343,36 +1452,43 @@ const stopTimeoutMarker = "did not stop in time after it was asked to"
 
 // escalateStop gives a paused or stopped sync process that has not exited
 // termAfter after its interrupt SIGTERM, then SIGKILL killAfter later.
-// cdc-source exits by itself 45s after an interrupt, logging its stacks
-// (ts-ticdc #114); this covers older engines and a source read the driver
-// cannot cancel. The checkpoint is durable in the target, so the task resumes
-// from it. It signals only the exec.Cmd this runner started, and only while
-// that is still the kind's process of a pausing or stopping task.
-func (r *runner) escalateStop(id, kind string, cmd *exec.Cmd, pause bool, termAfter, killAfter time.Duration) {
+// Signal only this run. wait owns the final result, after actual exit.
+func (r *runner) escalateStop(id, kind string, cmd *exec.Cmd, termAfter, killAfter time.Duration) {
 	stillStopping := func() bool {
-		r.mu.Lock()
-		defer r.mu.Unlock()
 		return r.processes[id][kind] == cmd && (r.pausing[id] || r.stopping[id])
 	}
 	time.Sleep(termAfter)
+	r.mu.Lock()
 	if !stillStopping() {
+		r.mu.Unlock()
 		return
 	}
 	_ = cmd.Process.Signal(syscall.SIGTERM)
+	r.mu.Unlock()
 	time.Sleep(killAfter)
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if !stillStopping() {
 		return
 	}
-	_ = cmd.Process.Kill()
-	operation := "停止"
-	if pause {
-		operation = "暂停"
+	if err := cmd.Process.Kill(); err == nil {
+		r.stopMethods[id] = "forced"
+		// Persist the kill before wait reads the checkpoint or inventories
+		// the remaining workers. Neither step may complete before a restart.
+		_ = r.store.update(id, func(t *Task) error {
+			op := "stop"
+			if r.pausing[id] {
+				op = "pause"
+			}
+			t.StopResult = &StopResult{Operation: op, Method: "forced", CheckpointStatus:"pending", Reason:"unobserved"}
+			return nil
+		})
+	} else if !errors.Is(err, os.ErrProcessDone) {
+		_ = r.store.update(id, func(t *Task) error {
+			t.Error = "强制结束进程失败，等待确认退出，请检查工作进程"
+			return nil
+		})
 	}
-	reason := fmt.Sprintf("%s时%s同步进程 %d 秒内未退出，已强制结束；断点已保存，恢复后从断点续传", operation, kind, int((termAfter + killAfter).Seconds()))
-	_ = r.store.update(id, func(t *Task) error {
-		t.LastExitReason = reason
-		return nil
-	})
 }
 
 func (r *runner) delete(id string) error {
@@ -1394,6 +1510,11 @@ func (r *runner) deleteWithCleanup(id string, cleanup func(Task) error) error {
 	}
 	if err := r.requireNoResidualProcesses(task); err != nil {
 		return err
+	}
+	for _, peer := range r.store.list() {
+		if peer.ReverseOf == id {
+			return fmt.Errorf("请先删除关联反向任务 %s", peer.ID)
+		}
 	}
 	if cleanup != nil {
 		if err := cleanup(task); err != nil {
@@ -1417,6 +1538,9 @@ func (r *runner) updateRecovery(id string, config RecoveryConfig) (Task, error) 
 		return Task{}, errors.New("请先暂停或停止任务，再修改自动恢复设置")
 	}
 	err := r.store.update(id, func(current *Task) error {
+		if current.Incremental != nil && (config.SchemaRecovery == "follow" || config.MSSQLAddedColumns == "follow" || config.SelfHealMode != nil && *config.SelfHealMode == "auto") {
+			return errors.New("仅增量任务不可启用自动重建或自愈")
+		}
 		current.ErrorStuckMinutes = config.ErrorStuckMinutes
 		if nativeTiDBTask(*current) {
 			if config.SchemaRecovery == "follow" {
@@ -1547,6 +1671,10 @@ func (r *runner) updateObjects(ctx context.Context, id string, config TaskObject
 	if !ok {
 		r.mu.Unlock()
 		return Task{}, os.ErrNotExist
+	}
+	if task.Incremental != nil {
+		r.mu.Unlock()
+		return Task{}, errors.New("仅增量任务不能更换已确认的表映射")
 	}
 	removing := config.RemoveSource != ""
 	if removing && (config.Objects != nil || !canReduceFailedScope(task)) {
@@ -2526,13 +2654,16 @@ func (r *runner) shutdownAll() {
 	r.closing = true
 	r.lifecycleCancel()
 	for id, processes := range r.processes {
-		r.shuttingDown[id] = true
-		_ = r.store.update(id, func(task *Task) error {
-			task.State, task.Error, task.AutoResume = "interrupted", "", true
-			return nil
-		})
+		// A concurrent manual stop must survive a service restart.
+		if !r.pausing[id] && !r.stopping[id] {
+			r.shuttingDown[id] = true
+			_ = r.store.update(id, func(task *Task) error {
+				task.State, task.Error, task.AutoResume = "interrupted", "", true
+				return nil
+			})
+		}
 		for _, process := range processes {
-			_ = process.Process.Signal(os.Interrupt)
+			_ = interruptWorker(process)
 		}
 	}
 	r.mu.Unlock()
@@ -2547,9 +2678,11 @@ func (r *runner) shutdownAll() {
 		time.Sleep(50 * time.Millisecond)
 	}
 	r.mu.Lock()
-	for _, processes := range r.processes {
+	for id, processes := range r.processes {
 		for _, process := range processes {
-			_ = process.Process.Kill()
+			if err := process.Process.Kill(); err == nil && (r.stopping[id] || r.pausing[id]) {
+				r.stopMethods[id] = "forced"
+			}
 		}
 	}
 	r.mu.Unlock()

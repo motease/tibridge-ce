@@ -20,6 +20,9 @@ func (r *runner) requireTargetAvailable(task Task) error {
 }
 
 func (r *runner) requireTargetRelationsAvailable(task Task, targets []resyncRelation, resolvePostgresAlias func(Task) (bool, error)) error {
+	if err := r.requireDirectionAvailable(task); err != nil {
+		return err
+	}
 	for _, other := range r.store.list() {
 		if other.ID == task.ID {
 			continue

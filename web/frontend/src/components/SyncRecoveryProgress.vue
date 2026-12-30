@@ -21,6 +21,7 @@ const status = computed(() => {
 });
 const snapshotPercent = computed(() => status.value?.snapshot ? status.value.progress : undefined);
 const objectStages = computed(() => {
+  if (props.task.incremental) return [];
   const stages = props.stages;
   const total = stages && stages.objects > 0 ? stages.objects : undefined;
   return [
@@ -42,6 +43,7 @@ function localTime(value?: string) { return value ? new Date(value).toLocaleStri
 </script>
 <template>
   <section class="stage-grid" aria-label="同步阶段进度">
+    <article v-if="task.incremental"><h3>已有数据基线</h3><strong>已跳过全量复制</strong><span>{{ task.incremental.resolved }}</span></article>
     <article v-for="stage in objectStages" :key="stage.kind" :class="stage.kind + '-stage'">
       <h3>{{ stage.title }}</h3>
       <strong>{{ stage.summary }}</strong>

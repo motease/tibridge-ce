@@ -134,6 +134,24 @@ func (s *Server) handleTiCDC(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 	switch path {
+	case "/incremental/resolve":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+			return
+		}
+		var task ticdc.Task
+		if !decodeTiCDC(w, r, &task) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		start, err := s.ticdc.ResolveIncremental(ctx, task)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, start)
 	case "/tasks/from-baseline":
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
@@ -234,6 +252,9 @@ func (s *Server) handleTiCDC(w http.ResponseWriter, r *http.Request, path string
 			if err := s.store.CheckLicense(pipelines); err != nil {
 				writeLicenseError(w, err)
 				return
+			}
+			if task.Incremental != nil {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
 			}
 			created, err := s.ticdc.Create(task)
 			if err != nil {
@@ -758,6 +779,23 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 			writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 			return
 		}
+		if action == "rollback-check" {
+			var request ticdc.RollbackRequest
+			if !decodeTiCDC(w, r, &request) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+			defer cancel()
+			report, err := s.ticdc.RollbackCheck(ctx, id, request)
+			if err != nil {
+				s.auditTiCDC(r, "task.rollback-check", id, "failed")
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			s.auditTiCDC(r, "task.rollback-check", id, "accepted")
+			writeJSON(w, http.StatusOK, report)
+			return
+		}
 		if action == "resync-plan" {
 			plan, err := s.ticdc.PrepareResync(id)
 			if err != nil {
@@ -793,6 +831,16 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 			err = s.ticdc.Pause(id)
 		case "stop":
 			err = s.ticdc.Stop(id)
+		case "verify-stop":
+			result, verifyErr := s.ticdc.VerifyStop(id)
+			if verifyErr != nil {
+				s.auditTiCDC(r, "task.verify-stop", id, "failed")
+				writeError(w, http.StatusConflict, verifyErr)
+				return
+			}
+			s.auditTiCDC(r, "task.verify-stop", id, result.CheckpointStatus)
+			writeJSON(w, http.StatusOK, result)
+			return
 		case "compare":
 			if r.ContentLength == 0 {
 				err = s.ticdc.Compare(id)
@@ -1032,7 +1080,7 @@ func taskResponseBudget(method, action string) time.Duration {
 	}
 	if method == http.MethodPost {
 		switch action {
-		case "start", "resume", "resync", "objects", "prepare-target-tables", "repair-target-structure":
+		case "start", "resume", "resync", "rollback-check", "objects", "prepare-target-tables", "repair-target-structure":
 			return 2 * time.Minute
 		}
 	}

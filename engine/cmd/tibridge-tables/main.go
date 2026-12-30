@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/pingcap/ticdc/pkg/externalsource/app"
 	"github.com/pingcap/ticdc/pkg/externalsource/mssqldiff"
@@ -40,9 +41,9 @@ object-failure-policy object-state-file object-retry-file pprof-addr
 schema-recovery schema-recovery-target schema-recovery-fallback
 sink-uri target-dsn target-uri target-password-file log-file log-level time-zone
 source oracle-address oracle-service oracle-pdb oracle-pdb-service oracle-user oracle-password-file
-oracle-read-timeout oracle-snapshot-read-timeout oracle-flashback start-scn logminer-txn-state-dir
+oracle-read-timeout oracle-snapshot-read-timeout oracle-flashback start-scn oracle-after-scn logminer-txn-state-dir
 logminer-dictionary logminer-duty logminer-max-delay logminer-lag logminer-continuous oracle-managed-dictionary
-pg-address pg-database pg-user pg-password-file pg-sslmode pg-slot pg-publication
+pg-address pg-database pg-user pg-password-file pg-sslmode pg-slot pg-publication pg-start-lsn
 pg-ordered-commit pg-consistent-snapshot pg-snapshot-workers pg-snapshot-slices pg-snapshot-start-timeout
 pg-table-repair-timeout pg-table-repair-lock-timeout pg-table-repair-max-bytes
 mysql-address mysql-user mysql-password-file mysql-server-id mysql-tls mysql-tls-ca
@@ -121,6 +122,10 @@ wm-address wm-user wm-password-file wm-database wm-read-timeout wm-tls wm-tls-ca
 	}
 	selected := flag.NewFlagSet(strings.Join(args[:2], " "), flag.ContinueOnError)
 	selected.SetOutput(diagnostics)
+	var mysqlStart string
+	if args[0] == "mysql" && args[1] == "sync" {
+		selected.StringVar(&mysqlStart, "mysql-resolve-start", "", "inspect current, file:pos or RFC3339 time and exit without opening a target")
+	}
 	if args[1] != "sync-cmp" {
 		selected.BoolVar(&syncCmd.Options.CheckDefaultsOnly, "check-defaults-only", false, "check mapped column defaults without creating target tables or starting capture")
 		selected.BoolVar(&syncCmd.Options.AllowDefaultLoss, "allow-default-loss", false, "allow documented lossy default conversions when creating tables")
@@ -184,6 +189,15 @@ wm-address wm-user wm-password-file wm-database wm-read-timeout wm-tls wm-tls-ca
 	if args[1] == "sync-cmp" {
 		return cmp.Execute(ctx, out, diagnostics)
 	}
+	if mysqlStart != "" {
+		uuid, position, err := app.ResolveMySQLStart(ctx, &syncCmd.Options, mysqlStart)
+		if err != nil {
+			fmt.Fprintln(diagnostics, err)
+			return 1
+		}
+		fmt.Fprintf(out, "%s\t%s\n", uuid, position)
+		return 0
+	}
 	if args[0] == "oracle" && args[1] == "sync" {
 		o := &syncCmd.Options
 		if o.Source != app.SourceLogMiner {
@@ -209,6 +223,25 @@ wm-address wm-user wm-password-file wm-database wm-read-timeout wm-tls wm-tls-ca
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// The Windows runner cannot send SIGINT. It passes a unique path for
+	// this launch only, including when cdc relays the command to cdc-source.
+	if path := os.Getenv("TIBRIDGE_WORKER_STOP_FILE"); path != "" {
+		go func() {
+			tick := time.NewTicker(250 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+					if _, err := os.Stat(path); err == nil {
+						cancel()
+						return
+					}
+				}
+			}
+		}()
+	}
 	code := run(ctx, os.Args[1:], os.Stdout, os.Stderr)
 	cancel()
 	os.Exit(code)

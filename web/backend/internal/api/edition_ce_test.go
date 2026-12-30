@@ -67,8 +67,9 @@ func TestCommunityOrdinaryTasksWithoutLicense(t *testing.T) {
 	if out := request(http.MethodGet, "/sync/tasks", "", ""); out.Code != http.StatusOK || out.Body.String() != index {
 		t.Errorf("SPA navigation: got %d %s, want the index", out.Code, out.Body.String())
 	}
-	const body = `{"id":"%s","name":"CE task","engine":"mysql","source":{"address":"127.0.0.1:3306","user":"root","password":"sample-source-pass"},"target":{"address":"127.0.0.1:4000","user":"root","password":"sample-target-pass"},"objects":[{"source":"db.orders","kind":"%s","target_schema":"db","target_table":"%s"}]}`
-	const oracle = `{"id":"%s","name":"CE Oracle","engine":"oracle","source":{"address":"127.0.0.1:1521","user":"reader","password":"sample-source-pass","service":"ORCLCDB"},"target":{"address":"127.0.0.1:4000","user":"root"},"objects":[{"source":"APP.ORDERS","kind":"table","target_schema":"db","target_table":"oracle_orders"}]%s}`
+	target := checkpointTestTarget(t)
+	body := `{"id":"%s","name":"CE task","engine":"mysql","source":{"address":"127.0.0.1:3306","user":"root","password":"sample-source-pass"},"target":{"address":"` + target + `","user":"root","password":"sample-target-pass"},"objects":[{"source":"db.orders","kind":"%s","target_schema":"db","target_table":"%s"}]}`
+	oracle := `{"id":"%s","name":"CE Oracle","engine":"oracle","source":{"address":"127.0.0.1:1521","user":"reader","password":"sample-source-pass","service":"ORCLCDB"},"target":{"address":"` + target + `","user":"root"},"objects":[{"source":"APP.ORDERS","kind":"table","target_schema":"db","target_table":"oracle_orders"}]%s}`
 	const datafile = `,"datafile":{"dir":"/not-an-export"}`
 	for _, test := range []struct {
 		method, path, token, body string

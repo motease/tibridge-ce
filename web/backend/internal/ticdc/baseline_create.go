@@ -44,6 +44,9 @@ type baselineImportManifest struct {
 }
 
 func (c *Controller) CreateBaselineTask(ctx context.Context, request BaselineCreateRequest) (Task, error) {
+	if request.Task.Incremental != nil || request.Task.ReverseOf != "" {
+		return Task{}, errors.New("仅增量任务不能导入其他任务的检查点")
+	}
 	proposed, err := c.resolveBaselineTask(request.Task)
 	if err != nil {
 		return Task{}, err

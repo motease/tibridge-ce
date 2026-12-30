@@ -275,27 +275,9 @@ func prepareMySQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 				"MySQL GTID failover requires a configured source instance with GTID mode ON and a standalone base-table task")))
 		}
 	}
-	host, portText, _ := net.SplitHostPort(o.MySQL.Address)
-	port, err := strconv.ParseUint(portText, 10, 16)
+	syncer, err := mysqlSyncerConfig(o, password, tlsCfg)
 	if err != nil {
-		return fail(errors.WrapError(errors.ErrExternalSourceInvalidConfig, err, "--mysql-address must be host:port"))
-	}
-	serverID := uint32(o.MySQL.ServerID)
-	if serverID == 0 {
-		serverID = defaultServerID(o.ApplierName)
-	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	syncer := replication.BinlogSyncerConfig{
-		ServerID:        serverID,
-		Flavor:          "mysql",
-		Host:            host,
-		Port:            uint16(port),
-		User:            o.MySQL.User,
-		Password:        password,
-		TLSConfig:       tlsCfg,
-		HeartbeatPeriod: o.MySQL.Heartbeat,
-		ReadTimeout:     3 * o.MySQL.Heartbeat,
-		Dialer:          dialer.DialContext,
+		return fail(err)
 	}
 	var sealer mysqlbinlog.BinlogSealer
 	var prepareSeal mysqlbinlog.BinlogProofPreparer
@@ -927,6 +909,58 @@ func mysqlColumns(t *mysqlbinlog.Table, primary []string) ([]sourceColumn, []str
 		}
 	}
 	return src, key
+}
+
+func mysqlSyncerConfig(o *Options, password string, tlsCfg *tls.Config) (replication.BinlogSyncerConfig, error) {
+	host, portText, _ := net.SplitHostPort(o.MySQL.Address)
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil {
+		return replication.BinlogSyncerConfig{}, errors.WrapError(errors.ErrExternalSourceInvalidConfig, err, "--mysql-address must be host:port")
+	}
+	serverID := uint32(o.MySQL.ServerID)
+	if serverID == 0 {
+		serverID = defaultServerID(o.ApplierName)
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return replication.BinlogSyncerConfig{
+		ServerID:        serverID,
+		Flavor:          "mysql",
+		Host:            host,
+		Port:            uint16(port),
+		User:            o.MySQL.User,
+		Password:        password,
+		TLSConfig:       tlsCfg,
+		HeartbeatPeriod: o.MySQL.Heartbeat,
+		ReadTimeout:     3 * o.MySQL.Heartbeat,
+		Dialer:          dialer.DialContext,
+	}, nil
+}
+
+// ResolveMySQLStart validates a source boundary without opening a target,
+// initializing a checkpoint, or committing a transaction on the source.
+func ResolveMySQLStart(ctx context.Context, o *Options, request string) (string, string, error) {
+	var at time.Time
+	var file string
+	var pos uint32
+	var err error
+	if request != "current" {
+		if at, err = time.Parse(time.RFC3339Nano, request); err != nil {
+			at = time.Time{}
+			if file, pos, err = parseBinlogPosition(request); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	db, password, tlsCfg, err := openMySQLSource(o)
+	if err != nil {
+		return "", "", err
+	}
+	defer db.Close()
+	sc, err := mysqlSyncerConfig(o, password, tlsCfg)
+	if err != nil {
+		return "", "", err
+	}
+	return mysqlbinlog.ResolveIncrementalStart(ctx, db, sc, file, pos, at)
 }
 
 // openMySQLSource uses the same connection settings for inspection and capture.

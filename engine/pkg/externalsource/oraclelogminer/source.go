@@ -81,6 +81,8 @@ type Config struct {
 	// StartSCN is where capture starts without a checkpoint; 0 means the
 	// current SCN.
 	StartSCN uint64
+	// AfterSCN requires complete transactions across an externally loaded baseline.
+	AfterSCN bool
 	// ReplaySCN is the primary-proven rewind for a shared ADG baseline StartSCN.
 	// Ordinary captures leave it zero; the shared adapter validates/persists it.
 	ReplaySCN uint64
@@ -546,6 +548,7 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 	if resnap != nil && (inSnapshot || ResnapshotDone(start.CommitSeq, resnap.SCN)) {
 		resnap = nil
 	}
+	requireStart := cfg.Fusion || cfg.AfterSCN
 	newAsm := func(covered uint64) *assembler {
 		a := newAssembler(cfg.Tables, cfg.Views, catalog, cfg.MaxTxnRows)
 		a.rowLocators = cfg.RowLocators
@@ -571,16 +574,12 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 				return true, nil
 			}
 		}
-		if len(lobs) != 0 || cfg.Fusion {
+		if len(lobs) != 0 || requireStart {
 			a.trackStarts(cfg.LOBLookback)
 		} else if recoverLive {
 			a.trackRecoveryStarts()
 		}
-		if cfg.Fusion {
-			a.completeTransactions = true
-			a.completeTransaction = func(r minedRow) error { return m.completeTransaction(ctx, a, r) }
-		}
-		if cfg.Fusion {
+		if requireStart {
 			a.completeTransactions = true
 			a.completeTransaction = func(r minedRow) error { return m.completeTransaction(ctx, a, r) }
 		}
@@ -683,13 +682,13 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 	if reader != nil {
 		reader.catalog = catalog
 	}
-	if len(lobs) != 0 || cfg.Fusion || recoverLive {
+	if len(lobs) != 0 || requireStart || recoverLive {
 		if m.query, m.args, err = contentsQuery(cfg.PDB, cfg.Tables, cfg.Views, true, "", m.objects()); err != nil {
 			return err
 		}
 		m.queryStarts = true
 	}
-	if cfg.Fusion {
+	if requireStart {
 		m.query = fusionQuery(m.query)
 	}
 	clock := &scnClock{lag: cfg.Lag}
@@ -816,6 +815,7 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 	}()
 	// lastWindow is when the last window started (Config.TailInterval).
 	var lastWindow time.Time
+	var safeWait time.Time
 	log.Info("oracle logminer capture started", zap.Uint64("startSCN", lo), zap.Uint64("restartSCN", restartSCN), zap.String("pdb", cfg.PDB),
 		zap.Strings("tables", cfg.Tables), zap.Duration("lag", cfg.Lag), zap.Int("redoThreads", m.threads))
 	if m.standby {
@@ -868,10 +868,18 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 		safe := min(clock.safe(now), cur-1)
 		m.reportWatermarks(ctx, sink, safe)
 		if safe < lo {
+			if windows == 0 && safeWait.IsZero() {
+				safeWait = now
+				log.Info("oracle logminer waiting for first safe SCN", zap.Uint64("nextSCN", lo), zap.Uint64("safeSCN", safe))
+			}
 			if err := sleep(ctx, cfg.PollInterval); err != nil {
 				return nil
 			}
 			continue
+		}
+		if !safeWait.IsZero() {
+			log.Info("oracle logminer first safe SCN available", zap.Uint64("safeSCN", safe), zap.Duration("waitForSafeSCN", now.Sub(safeWait)))
+			safeWait = time.Time{}
 		}
 		hi, err := windowsState.end(lo, safe, m.durableAck()>>ordinalBits)
 		if err != nil {
@@ -938,7 +946,7 @@ func run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 		if err == nil {
 			stats.stage = "complete"
 		}
-		stats.log(lo, hi, err)
+		stats.log(lo, hi, err, zap.Uint64("safeSCN", safe), zap.Int("openTransactions", len(asm.open)))
 		if cfg.RuntimePolicies.DebugEnabled("logminer") {
 			details := map[string]any{"startSCN": lo, "endSCN": hi, "safeSCN": safe, "currentSCN": cur, "stage": stats.stage, "miningMS": mined.Milliseconds(), "applyMS": applied.Milliseconds(), "emittedTransactions": emitted, "nextPauseMS": cfg.pause(mined).Milliseconds()}
 			if err != nil {
@@ -1903,7 +1911,7 @@ func (s *miningStats) failedRead(ctx context.Context, err error) error {
 	return err
 }
 
-func (s *miningStats) log(lo, hi uint64, err error) {
+func (s *miningStats) log(lo, hi uint64, err error, more ...zap.Field) {
 	fields := []zap.Field{
 		zap.Uint64("startSCN", lo), zap.Uint64("endSCN", hi), zap.Uint64("windowSCNs", hi-lo+1),
 		zap.String("phase", s.stage), zap.Int("logFiles", len(s.files)), zap.Strings("files", s.files[:min(8, len(s.files))]),
@@ -1912,6 +1920,7 @@ func (s *miningStats) log(lo, hi uint64, err error) {
 		zap.Duration("setupTime", s.setup), zap.Duration("queryTime", s.query), zap.Duration("firstRowTime", s.firstRow),
 		zap.Duration("readTime", s.elapsed-s.consume), zap.Duration("consumeTime", s.consume),
 	}
+	fields = append(fields, more...)
 	if err != nil {
 		log.Warn("oracle capture window failed", append(fields, zap.Error(err))...)
 	} else {

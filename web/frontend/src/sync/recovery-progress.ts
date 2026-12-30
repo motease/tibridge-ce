@@ -3,6 +3,7 @@ export interface ResyncProgress {
   stage: string; detail: string; completed: number; total: number; started_at: string; updated_at: string;
 }
 export interface RecoveryTask {
+  incremental?: { resolved?: string };
   state: string; full_sync_only?: boolean; auto_resume?: boolean; resync_pending?: boolean; resync_progress?: ResyncProgress;
   error?: string; next_restart_at?: string; last_restart_at?: string; last_started_at?: string;
 }

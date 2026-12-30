@@ -26,6 +26,87 @@ type resumedXMLTableSource struct {
 	target *externalsource.TargetTable
 }
 
+func TestInitialDDLOracleNumberRangeMessage(t *testing.T) {
+	r := externalsource.TableRule{Source: "APP.ORDERS", TargetSchema: "dst", TargetTable: "orders",
+		Columns: map[string]string{"ID": "OrderID"}, ColumnTypes: map[string]string{"OTHER": "BIGINT"}}
+	router, err := externalsource.NewRouter(&externalsource.MappingConfig{Tables: []externalsource.TableRule{r}})
+	require.NoError(t, err)
+	rule, _, err := router.Resolve(r.Source)
+	require.NoError(t, err)
+	want, err := mysqlInitialShape("CREATE TABLE orders(OrderID BIGINT NOT NULL PRIMARY KEY)", 0, false)
+	require.NoError(t, err)
+	want.oracleIntegerDigits = oracleIntegerDigits(rule, r, []oracleschema.Column{
+		{Name: "ID", DataType: "NUMBER", Precision: 10, Scale: 0},
+		{Name: "OTHER", DataType: "NUMBER", Precision: 10, Scale: 0},
+	})
+	require.Equal(t, map[string]int{"orderid": 10}, want.oracleIntegerDigits)
+	got, err := mysqlInitialShape("CREATE TABLE orders(OrderID INT NOT NULL PRIMARY KEY)", 0, false)
+	require.NoError(t, err)
+	err = validateInitialShape(want, got, false)
+	require.ErrorContains(t, err, "Oracle NUMBER(10,0) allows -9999999999..9999999999")
+	require.ErrorContains(t, err, "signed BIGINT")
+	require.NotContains(t, err.Error(), "9223372036854775807")
+	require.NoError(t, validateInitialShape(want, want, false))
+}
+
+func TestInitialDDLOracleExactDecimalToTiDB(t *testing.T) {
+	r := externalsource.TableRule{Source: "APP.ORDERS", TargetSchema: "dst", TargetTable: "orders"}
+	router, err := externalsource.NewRouter(&externalsource.MappingConfig{Tables: []externalsource.TableRule{r}})
+	require.NoError(t, err)
+	rule, _, err := router.Resolve(r.Source)
+	require.NoError(t, err)
+	ddl := func(typ string) string { return "CREATE TABLE orders(id " + typ + " NOT NULL PRIMARY KEY)" }
+	for _, tc := range []struct {
+		precision int64
+		target    string
+		tidb, ok  bool
+	}{
+		{9, "DECIMAL(9,0)", true, true},
+		{10, "DECIMAL(10,0)", true, true},
+		{18, "DECIMAL(18,0)", true, true},
+		{10, "DECIMAL(10,0) UNSIGNED", true, false},
+		{10, "DECIMAL(9,0)", true, false},
+		{10, "DECIMAL(10,1)", true, false},
+		{10, "DECIMAL(10,0)", false, false},
+		{10, "INT", true, false},
+		{10, "BIGINT", true, true},
+	} {
+		col := oracleschema.Column{Name: "ID", DataType: "NUMBER", Precision: tc.precision}
+		mapped, supported := oracleschema.TiDBType(col)
+		require.True(t, supported)
+		opts := mysqlInitialOptions{oracleIntegerDigits: oracleIntegerDigits(rule, r, []oracleschema.Column{col}), oracleToTiDB: tc.tidb}
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		mock.ExpectQuery("SELECT COUNT").WithArgs("dst", "orders").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+		mock.ExpectQuery("SHOW CREATE TABLE").WillReturnRows(sqlmock.NewRows([]string{"name", "ddl"}).AddRow("orders", ddl(tc.target)))
+		err = prepareInitialMySQL(t.Context(), mysqlTarget{}, db, rule, ddl(mapped), false, initialddl.Attributes{}, opts)
+		require.NoError(t, mock.ExpectationsWereMet())
+		_ = db.Close()
+		if !tc.ok {
+			require.ErrorContains(t, err, "incompatible column id", tc.target)
+			continue
+		}
+		require.NoError(t, err, tc.target)
+		if tc.target == "BIGINT" {
+			continue
+		}
+		info, err := externalsource.TableInfoFromCreateSQL(ddl(tc.target), 1)
+		require.NoError(t, err)
+		converter := externalsource.NewConverter(externalsource.BinaryHex)
+		converter.ExactNumbers = true
+		maximum := strings.Repeat("9", int(tc.precision))
+		for _, value := range []string{"-" + maximum, "0", maximum} {
+			d, err := converter.Datum(info.Columns[0], externalsource.Column{Value: value})
+			require.NoError(t, err)
+			require.Equal(t, value, d.GetMysqlDecimal().String())
+		}
+		for _, value := range []string{"1" + maximum, "-" + maximum + "0", "1.5"} {
+			_, err := converter.Datum(info.Columns[0], externalsource.Column{Value: value})
+			require.Error(t, err, value)
+		}
+	}
+}
+
 func (s resumedXMLTableSource) Get(context.Context, string, string) (*externalsource.TargetTable, error) {
 	return s.target, nil
 }

@@ -16,6 +16,51 @@ import (
 	"github.com/lib/pq"
 )
 
+func TestNativeMySQLTriggerPreflight(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		count        int
+		catalogErr   bool
+		want         string
+	}{
+		{"trigger", "tidb", 2, false, "dst.orders（2 个）"},
+		{"safe", "tidb", 0, false, ""},
+		{"catalog failure", "tidb", 0, true, "无法检查 MySQL 目标表 dst.orders 的触发器"},
+		{"external source", "oracle", 2, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			task := Task{Engine: tc.source, TargetEngine: "mysql", TargetTableMode: TargetTableModeExisting,
+				Incremental: &IncrementalStart{Mode: "position"},
+				Objects:     []Object{{Source: "src.sales", Kind: "table", TargetSchema: "dst", TargetTable: "orders"}}}
+			mock.ExpectQuery("FROM information_schema.TABLES").WithArgs("dst", "orders").
+				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+			if tc.source == "tidb" {
+				query := mock.ExpectQuery("FROM INFORMATION_SCHEMA.TRIGGERS").WithArgs("dst", "orders")
+				if tc.catalogErr {
+					query.WillReturnError(errors.New("cannot query catalog secret_value"))
+				} else {
+					query.WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(tc.count))
+				}
+			}
+			got := mappedTargetTablesCheck(t.Context(), db, task, "secret_value")
+			if got.OK != (tc.want == "") || !strings.Contains(got.Detail, tc.want) || strings.Contains(got.Detail, "secret_value") {
+				t.Fatalf("unexpected preflight: %+v", got)
+			}
+			if tc.name == "trigger" && (!strings.Contains(got.Detail, "重放") || !strings.Contains(got.Detail, "无触发器")) {
+				t.Fatalf("missing replay and remediation guidance: %s", got.Detail)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestOracleSQLServerNumericPreflight(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	if err != nil {

@@ -544,6 +544,46 @@ func publicationMembers(ctx context.Context, conn *pgconn.PgConn, publication st
 	return members, nil
 }
 
+var startLSNPattern = regexp.MustCompile("^[0-9A-Fa-f]{1,8}/[0-9A-Fa-f]{1,8}$")
+
+func ParseStartLSN(value string) (pglogrepl.LSN, error) {
+	if startLSNPattern.MatchString(value) {
+		if lsn, err := pglogrepl.ParseLSN(value); err == nil && lsn != 0 {
+			return lsn, nil
+		}
+	}
+	return 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--pg-start-lsn must be a positive PostgreSQL LSN such as 0/16B6C50")
+}
+
+// ExistingSlotStart never creates, advances or drops a slot. Repeat the
+// retained-WAL checks in stream() just before START_REPLICATION.
+func ExistingSlotStart(ctx context.Context, cfg *pgconn.Config, slot, value string) (pglogrepl.LSN, error) {
+	lsn, err := ParseStartLSN(value)
+	if err != nil {
+		return 0, err
+	}
+	conn, err := pgconn.ConnectConfig(ctx, cfg.Copy())
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
+	if err := checkSlot(ctx, conn, slot, lsn); err != nil {
+		return 0, err
+	}
+	rows, err := query(ctx, conn, `SELECT 1 FROM pg_replication_slots s
+ WHERE slot_name=$1 AND database=current_database() AND plugin='pgoutput'
+ AND NOT active AND NOT temporary AND restart_lsn IS NOT NULL
+ AND COALESCE(to_jsonb(s)->>'wal_status','') NOT IN ('lost','unreserved')
+ AND $2::pg_lsn BETWEEN confirmed_flush_lsn AND pg_current_wal_flush_lsn()`, slot, value)
+	if err != nil {
+		return 0, err
+	}
+	if len(rows) != 1 {
+		return 0, errPositionLost("PostgreSQL start LSN requires an idle retained pgoutput slot covering that position")
+	}
+	return lsn, nil
+}
+
 // PrepareSlot creates the slot of a new capture and returns its consistent
 // point, which the capture streams from. A slot left by an earlier capture of
 // the applier, whose checkpoint was deleted or not saved yet, is dropped

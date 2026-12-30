@@ -299,6 +299,28 @@ func mappedTargetTablesCheck(ctx context.Context, db targetQuerier, task Task, p
 		check.Detail = missingMappedTargetTablesDetail(missing)
 		return check
 	}
+	if nativeTiDBTask(task) && targetEngine(task) == "mysql" {
+		// Report visible triggers before starting the worker. The Engine still
+		// verifies catalog visibility and locks the table during admission.
+		const query = "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TRIGGERS WHERE EVENT_OBJECT_SCHEMA=? AND EVENT_OBJECT_TABLE=?"
+		var blocked []string
+		for _, object := range task.Objects {
+			var count int
+			name := object.TargetSchema + "." + object.TargetTable
+			if err := db.QueryRowContext(ctx, query, object.TargetSchema, object.TargetTable).Scan(&count); err != nil {
+				check.Detail = fmt.Sprintf("无法检查 MySQL 目标表 %s 的触发器，请核实目录读取权限。%s", name, redactDBError(err, password))
+				return check
+			}
+			if count > 0 {
+				blocked = append(blocked, fmt.Sprintf("%s（%d 个）", name, count))
+			}
+		}
+		if len(blocked) > 0 {
+			check.Detail = "MySQL 目标表存在触发器：" + strings.Join(blocked, "、") +
+				"。TiDB 原生同步在重放时可能重复执行触发器逻辑。请使用无触发器的目标表，由 DBA 核实数据基线后再启动。"
+			return check
+		}
+	}
 	check.OK, check.Detail = true, fmt.Sprintf("%d 个映射目标表均已存在", len(task.Objects))
 	return check
 }

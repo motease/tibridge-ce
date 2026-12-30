@@ -24,6 +24,8 @@ systemctl status tibridge-ce.service --no-pager
 
 默认监听 127.0.0.1:8080，SQLite 和同步任务状态保存在 /opt/tibridge-ce/data。首次在本机使用配置的管理员用户名和密码登录。若已有反向代理或 systemd socket 转发，对外端口在转发层配置。可通过 /api/health 和 /api/ready 检查服务。服务使用独立系统账号 tibridge-ce。
 
+首次初始化元数据库及服务就绪检查最多等待约 120 秒。安装器按服务账号设置运行文件的读取和执行权限，支持使用 `umask 077` 安装。安装目录及上级目录仍需允许服务账号进入。数据目录权限为 0700，安装后配置文件权限为 0640。
+
 ## 配置
 
 | 配置项 | 作用 |

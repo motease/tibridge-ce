@@ -193,6 +193,9 @@ func prepareMSSQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 		return fail(errors.ErrExternalSourceCheckpoint.GenWithStackByArgs("SQL Server shared capture checkpoints require the original shared capture mode"))
 	}
 	if !server.CDCEnabled {
+		if o.MSSQL.StartLSN != "" {
+			return fail(errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--mssql-start-lsn requires existing CDC history"))
+		}
 		if found {
 			return fail(errors.ErrExternalSourceFeed.GenWithStackByArgs(
 				"Change Data Capture was disabled on database " + server.Database +
@@ -288,7 +291,7 @@ func prepareMSSQL(ctx context.Context, o *Options, target *sql.DB, mapping *exte
 	// (an instance created beside one that does not capture the current
 	// columns, as GoldenGate's enabled before an ALTER TABLE, is named for
 	// this applier)
-	if _, err := mssqlcdc.EnsureCaptureNamed(ctx, db, tables, !found, instanceOwner, o.ApplierName, retireOwnedCDC,
+	if _, err := mssqlcdc.EnsureCaptureNamed(ctx, db, tables, !found && o.MSSQL.StartLSN == "", instanceOwner, o.ApplierName, retireOwnedCDC,
 		found && (followAdded || ignoreAdded)); err != nil {
 		return fail(err)
 	}
@@ -567,6 +570,9 @@ func newMSSQLCapture(ctx context.Context, o *Options, target *sql.DB, mapping *e
 		var err error
 		if o.MSSQL.StartLSN != "" {
 			if lsn, err = mssqlcdc.ParseLSN(o.MSSQL.StartLSN); err != nil {
+				return externalsource.Checkpoint{}, err
+			}
+			if err := mssqlcdc.ValidateIncrementalStart(ctx, db, tables, lsn); err != nil {
 				return externalsource.Checkpoint{}, err
 			}
 		} else if lsn, err = mssqlcdc.SnapshotStart(ctx, db, tables, enabled, o.MSSQL.SnapshotWait); err != nil {

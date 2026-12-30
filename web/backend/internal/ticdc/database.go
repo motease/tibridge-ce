@@ -335,7 +335,7 @@ func sourcePreflight(ctx context.Context, task Task, e Endpoint) Preflight {
 		c := tidbTargetCheck(ctx, e)
 		c.Name = "TiDB 源库版本"
 		p.Checks = append(p.Checks, c)
-		p.Advice = append(p.Advice, "使用原生 TiCDC 服务，平台从 information_schema.CLUSTER_INFO 自动发现源库 PD；全量与增量使用同一组普通表映射，首次装载要求目标表为空", "GC 保留窗口必须覆盖全量与停机时间；不要删除平台创建的 changefeed")
+		p.Advice = append(p.Advice, "平台从源库 CLUSTER_INFO 自动发现 PD。", "首次全量装载要求目标表为空。仅增量同步保留已有数据，请核实目标基线与起点一致。", "请确保 GC 保留窗口覆盖所需的历史数据和停机时间。请勿删除平台创建的 changefeed。")
 	case "mysql":
 		version, versionCheck := mysqlServerVersionCheck(ctx, db)
 		p.Checks = append(p.Checks, versionCheck)
@@ -574,6 +574,10 @@ func mssqlCaptureChecks(ctx context.Context, db *sql.DB, user string) []Check {
 	} else {
 		ok, detail := mssqlCDCEditionResult(version, edition, engineEdition)
 		checks = append(checks, Check{Name: "SQL Server 版本与版本类型", OK: ok, Detail: detail})
+		if ok && mssqlCDCBefore2017CU4(version) {
+			checks = append(checks, Check{Name: "SQL Server 2017 捕获作业补丁", OK: true, Level: CheckWarning,
+				Detail: "此版本的捕获作业可能报错 217。请 DBA 核对 KB4073684 并评估安装包含 CU4 修复的累积更新。"})
+		}
 	}
 	var cdcEnabled, sysadmin, dbOwner int
 	if err := db.QueryRowContext(ctx, `SELECT CONVERT(int,is_cdc_enabled),ISNULL(IS_SRVROLEMEMBER('sysadmin'),0),ISNULL(IS_ROLEMEMBER('db_owner'),0) FROM sys.databases WHERE database_id=DB_ID()`).Scan(&cdcEnabled, &sysadmin, &dbOwner); err != nil {
@@ -634,6 +638,18 @@ func mssqlCaptureChecks(ctx context.Context, db *sql.DB, user string) []Check {
 		})
 	}
 	return checks
+}
+
+// KB4073684 is specific to the SQL Server 2017 capture job. CU4 is
+// 14.0.3022.28. Do not infer the cause of other nesting-limit errors.
+func mssqlCDCBefore2017CU4(version string) bool {
+	parts := strings.Split(strings.TrimSpace(version), ".")
+	if len(parts) != 4 || parts[0] != "14" || parts[1] != "0" {
+		return false
+	}
+	build, err := strconv.ParseUint(parts[2], 10, 32)
+	revision, revErr := strconv.ParseUint(parts[3], 10, 32)
+	return err == nil && revErr == nil && build >= 1000 && (build < 3022 || (build == 3022 && revision < 28))
 }
 
 func mssqlCDCEditionResult(version, edition string, engineEdition int) (bool, string) {
@@ -817,6 +833,10 @@ func checkpoints(ctx context.Context, t Task, password string, nativeState ...st
 	if nativeTiDBTask(t) {
 		return tiDBCheckpoints(ctx, t, nativeState...)
 	}
+	return externalCheckpoints(ctx, t, password, false)
+}
+
+func externalCheckpoints(ctx context.Context, t Task, password string, verifySource bool) ([]Checkpoint, error) {
 	db, err := openCheckpointTarget(ctx, t, password)
 	if err != nil {
 		return nil, err
@@ -852,12 +872,21 @@ func checkpoints(ctx context.Context, t Task, password string, nativeState ...st
 		var c Checkpoint
 		var positionFile, sourceCommitTime sql.NullString
 		var updated time.Time
-		err := db.QueryRowContext(ctx, checkpointRowSQL(t, true), t.ID+"_"+kind).Scan(&positionFile, &c.PositionOffset, &c.CommitSeq, &sourceCommitTime, &updated)
+		query := func(withCommit bool) *sql.Row {
+			statement := checkpointRowSQL(t, withCommit)
+			args := []any{t.ID + "_" + kind}
+			if verifySource {
+				statement += " AND source_id=" + targetParameter(t, 2)
+				args = append(args, t.Engine+":"+t.ID+":"+kind)
+			}
+			return db.QueryRowContext(ctx, statement, args...)
+		}
+		err := query(true).Scan(&positionFile, &c.PositionOffset, &c.CommitSeq, &sourceCommitTime, &updated)
 		if mysqlErr, ok := err.(*mysql.MySQLError); ok && mysqlErr.Number == 1054 {
 			// Checkpoints written by an older TiCDC do not include source commit
 			// time. Keep process/checkpoint monitoring available during rolling
 			// upgrades and report transaction lag as unavailable.
-			err = db.QueryRowContext(ctx, checkpointRowSQL(t, false), t.ID+"_"+kind).Scan(&positionFile, &c.PositionOffset, &c.CommitSeq, &updated)
+			err = query(false).Scan(&positionFile, &c.PositionOffset, &c.CommitSeq, &updated)
 		}
 		if err == sql.ErrNoRows {
 			continue

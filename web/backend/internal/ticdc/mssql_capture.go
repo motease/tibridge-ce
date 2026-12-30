@@ -41,6 +41,7 @@ type MSSQLCaptureReport struct {
 	SourceAddress  string              `json:"source_address"`
 	SourceDatabase string              `json:"source_database"`
 	Tables         []MSSQLCaptureTable `json:"tables"`
+	Pending        []string            `json:"pending,omitempty"`
 	CollectedAt    string              `json:"collected_at"`
 }
 
@@ -89,6 +90,31 @@ func mssqlApplierIdentity(task Task, kind string) (string, string) {
 }
 
 func (c *Controller) mssqlCaptureRows(ctx context.Context, tasks []Task) ([]MSSQLCaptureUsage, error) {
+	// A partial report must never authorize retiring a capture instance.
+	return c.readMSSQLCaptureRows(ctx, tasks, nil)
+}
+
+// The first worker publishes its usage after the Web start has returned.
+// Permit that initial gap only for the read-only report. A missing row on
+// resume, after startup, or for a stopped task still needs investigation.
+func pendingCaptureRegistration(task Task, name string, queryErr error, pending *[]string, now time.Time) bool {
+	if pending == nil || (task.State != "starting" && task.State != "running") ||
+		(task.LastStartedAt != "" && task.FirstStartedAt != task.LastStartedAt) {
+		return false
+	}
+	// ORA-00942 can also mean missing read privileges.
+	if queryErr != nil && (targetEngine(task) == "oracle" || !targetTableMissing(task, queryErr)) {
+		return false
+	}
+	start, err := time.Parse(time.RFC3339Nano, task.FirstStartedAt)
+	if err != nil || now.Before(start) || now.Sub(start) >= time.Minute {
+		return false
+	}
+	*pending = append(*pending, name)
+	return true
+}
+
+func (c *Controller) readMSSQLCaptureRows(ctx context.Context, tasks []Task, pending *[]string) ([]MSSQLCaptureUsage, error) {
 	var out []MSSQLCaptureUsage
 	for _, task := range tasks {
 		secret, err := os.ReadFile(c.store.path(task.ID, "target.pwd"))
@@ -106,7 +132,8 @@ func (c *Controller) mssqlCaptureRows(ctx context.Context, tasks []Task) ([]MSSQ
 			rows, queryErr := db.QueryContext(ctx, `SELECT applier_name,source_id,source_table,capture_instance,state,start_lsn,detail,updated_at FROM `+
 				table+" WHERE applier_name="+targetParameter(task, 1)+" AND source_id="+targetParameter(task, 2), name, sourceID)
 			if queryErr != nil {
-				if task.LastStartedAt == "" && targetTableMissing(task, queryErr) {
+				if pendingCaptureRegistration(task, name, queryErr, pending, time.Now()) ||
+					(task.LastStartedAt == "" && task.State != "starting" && targetTableMissing(task, queryErr)) {
 					continue
 				}
 				_ = db.Close()
@@ -135,7 +162,8 @@ func (c *Controller) mssqlCaptureRows(ctx context.Context, tasks []Task) ([]MSSQ
 			_ = rows.Close()
 			// Never infer that an older/stopped process released its instance
 			// merely because its binary has not published the new status table.
-			if !found && task.LastStartedAt != "" {
+			if !found && (task.LastStartedAt != "" || task.State == "starting") &&
+				!pendingCaptureRegistration(task, name, nil, pending, time.Now()) {
 				_ = db.Close()
 				return nil, fmt.Errorf("任务 %s 的 %s 进程尚未发布 CDC 使用状态，禁止自动停用实例", task.ID, kind)
 			}
@@ -259,11 +287,21 @@ func (c *Controller) MSSQLCaptures(ctx context.Context, id string) (MSSQLCapture
 		// it reads the tables, not change tables
 		return MSSQLCaptureReport{}, nil
 	}
-	rows, err := c.mssqlCaptureRows(ctx, c.mssqlSourceTasks(task))
+	var pending []string
+	rows, err := c.readMSSQLCaptureRows(ctx, c.mssqlSourceTasks(task), &pending)
 	if err != nil {
 		return MSSQLCaptureReport{}, err
 	}
-	return captureReport(task, rows), nil
+	report := captureReport(task, rows)
+	if len(pending) != 0 {
+		sort.Strings(pending)
+		report.Pending = pending
+		for i := range report.Tables {
+			// Occupancy and retirement advice require a complete inventory.
+			report.Tables[i].Advice = ""
+		}
+	}
+	return report, nil
 }
 
 func mssqlCaptureCatalog(ctx context.Context, db *sql.DB) (map[mssqlCaptureCandidate]mssqlCaptureCatalogEntry, error) {

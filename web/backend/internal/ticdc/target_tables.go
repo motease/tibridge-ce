@@ -455,6 +455,9 @@ func (r *runner) updateTargetTables(id string, config TargetTableConfig) (Task, 
 		return Task{}, errors.New("请先暂停或停止任务，再修改目标表准备方式")
 	}
 	if err := r.store.update(id, func(task *Task) error {
+		if task.Incremental != nil {
+			return errors.New("仅增量任务固定使用已有目标表")
+		}
 		if err := validateTargetDDL(targetEngine(*task), config.Mode, config.DDL); err != nil {
 			return err
 		}

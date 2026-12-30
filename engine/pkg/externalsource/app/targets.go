@@ -92,6 +92,14 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		}
 		defer batch.FinishTargetColumns()
 	}
+	oracleToMySQL := ts.mysql() && (options.Source == SourceLogMiner || options.Source == SourceFingerprint || oracleSnapshot)
+	var targetEnv mysqlDefinitionEnvironment
+	if oracleToMySQL {
+		targetEnv, err = definitionEnvironment(ctx, target)
+		if err != nil {
+			return err
+		}
+	}
 	var plan initialDDLPlan
 	return plan.run(ctx, mapping.Tables, options.CheckDefaultsOnly, func(_ int, r externalsource.TableRule) error {
 		rule, ok, err := router.Resolve(r.Source)
@@ -109,6 +117,11 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 		cols, key, err := describe(ctx, conn, owner, table)
 		if err != nil {
 			return err
+		}
+		var integerDigits map[string]int
+		if oracleToMySQL {
+			// Only trust the declared domain, not a view refiner's inference.
+			integerDigits = oracleIntegerDigits(rule, r, cols)
 		}
 		if refiner != nil {
 			cols, err = refiner.RefineTargetColumns(ctx, options, oracle, r, cols)
@@ -162,9 +175,7 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 			return nil
 		}
 		if attrs.Columns != nil {
-			if err := prepareMySQLAttributes(ctx, target, &attrs, keys, rule.IncludesDDLColumn); err != nil {
-				return err
-			}
+			applyMySQLAttributes(targetEnv, &attrs, keys, rule.IncludesDDLColumn)
 		}
 		ddl, err := createTableSQLWithIndexes(rule, r, database, srcCols, key, keys, attrs)
 		if err != nil {
@@ -174,10 +185,33 @@ func createTargetTables(ctx context.Context, target, oracle *sql.DB, pdb string,
 			fillMissingTableComment: options.BaseTablesOnly && options.Source == SourceLogMiner &&
 				options.CreateTargetTables && attrs.MySQLDefaults == initialddl.TiDBDefaults,
 		}
+		if oracleToMySQL {
+			opts.oracleIntegerDigits = integerDigits
+			opts.oracleToTiDB = targetEnv.defaultSupport() == initialddl.TiDBDefaults
+		}
 		return plan.add(func() error {
 			return prepareInitialMySQL(ctx, options.target(), target, rule, ddl, allowCreate, attrs, opts)
 		})
 	})
+}
+
+// The default INT / BIGINT mapping widens NUMBER(p,0) through 18 digits.
+// Retain the declared precision for precreated targets, never for overrides.
+func oracleIntegerDigits(rule *externalsource.ResolvedRule, r externalsource.TableRule, cols []oracleschema.Column) map[string]int {
+	overridden := make(map[string]bool, len(r.ColumnTypes))
+	for name := range r.ColumnTypes {
+		overridden[strings.ToUpper(strings.TrimSpace(name))] = true
+	}
+	digits := make(map[string]int)
+	for _, c := range cols {
+		if !strings.EqualFold(c.DataType, "NUMBER") || c.Scale != 0 || c.Precision < 1 || c.Precision > 18 || overridden[strings.ToUpper(c.Name)] {
+			continue
+		}
+		if name, included := rule.DDLColumn(c.Name, strings.ToLower); included {
+			digits[strings.ToLower(name)] = int(c.Precision)
+		}
+	}
+	return digits
 }
 
 // ExactNumberTargetColumnRefiner lets an Oracle-compatible View extension

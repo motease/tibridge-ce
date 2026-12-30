@@ -15,12 +15,15 @@ const javascript = ts.transpileModule(functions.map(node => node.getText(ast)).j
 const recoverySource = await readFile(new URL('../src/sync/recovery-progress.ts', import.meta.url), 'utf8');
 const recoveryJS = ts.transpileModule(recoverySource, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
 const { recoveryNeedsResync } = await import(`data:text/javascript;base64,${Buffer.from(recoveryJS).toString('base64')}`);
+const lifecycle = await readFile(new URL('../src/sync/task-lifecycle.ts', import.meta.url), 'utf8');
+const lifecycleJS = ts.transpileModule(lifecycle, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
+const { stopBlocksStart, stopBlockLabel } = await import(`data:text/javascript;base64,${Buffer.from(lifecycleJS).toString('base64')}`);
 
 function harness(failure = false, preflightStatus = 'failed') {
   const calls = [];
   const context = {
     selectedID: { value: 'task1' }, busy: { value: '' }, error: { value: '' }, detailTab: { value: 'config' },
-    tasks: { value: [{ id: 'task1', state: 'paused' }] }, recoveryNeedsResync,
+    tasks: { value: [{ id: 'task1', state: 'paused' }] }, recoveryNeedsResync, stopBlocksStart, stopBlockLabel,
     props: { section: 'tasks', routePath: '/sync/tasks/task1/error?from=monitor&range=1h' },
     monitorReturnPath: { value: '' }, historyRange: { value: '1h' }, URLSearchParams, URL, Error,
     initializedCreatePath: '', createRouteGeneration: 0, window: { location: { origin: 'http://localhost' } },
@@ -49,6 +52,55 @@ test('start and resume go directly to backend without a client preflight', async
     const { context, calls } = harness();
     await context.runTask(action);
     assert.deepEqual(calls, [['POST', `/tasks/task1/${action}`], ['GET', '/tasks/task1']]);
+    assert.equal(context.detailTab.value, 'progress');
+    assert.equal(context.busy.value, '');
+  }
+});
+
+test('pause and stop open the progress tab to follow checkpoint verification', async () => {
+  for (const action of ['pause', 'stop']) {
+    const { context, calls } = harness();
+    await context.runTask(action);
+    assert.deepEqual(calls, [['POST', `/tasks/task1/${action}`]]);
+    assert.equal(context.detailTab.value, 'progress');
+  }
+});
+
+test('neither restart action can bypass missing, invalid or unreadable forced checkpoints', async () => {
+  for (const action of ['start', 'resume']) {
+    for (const reason of ['read_failed', 'missing', 'invalid', 'incomplete']) {
+      const { context, calls } = harness();
+      context.tasks.value[0].stop_result = { method:'forced', checkpoint_status:'pending', reason };
+      await context.runTask(action);
+      assert.deepEqual(calls, []);
+      assert.equal(context.detailTab.value, 'progress');
+      assert.equal(context.error.value, stopBlockLabel(reason));
+    }
+  }
+});
+
+test('a failed task with an unverified exit allows Stop before checkpoint verification', async () => {
+  const { context, calls } = harness();
+  const selectedTask = { id:'task1', state:'failed', stop_result:{method:'abnormal', checkpoint_status:'pending', reason:'exit_unverified'} };
+  context.tasks.value = [selectedTask];
+  const disabled = source.match(/:disabled="([^"]+)" @click="runTask\('stop'\)">停止/)[1];
+  assert.equal(vm.runInNewContext(disabled, { canManageSelectedTask:true, busy:'', selectedTask, stopBlocksStart }), false);
+  await context.runTask('resume');
+  assert.match(context.error.value, /点击“停止”/);
+  await context.runTask('stop');
+  assert.deepEqual(calls, [['POST','/tasks/task1/stop']]);
+  assert.equal(context.detailTab.value, 'progress');
+});
+
+test('a checkpoint lost after confirmation opens the verification panel instead of stale preflight or logs', async () => {
+  for (const action of ['start', 'resume']) {
+    const { context, calls } = harness(true);
+    context.tasks.value[0].stop_result = { method:'forced', checkpoint_status:'confirmed' };
+    context.loadTasks = async () => {
+      context.tasks.value[0].stop_result = { method:'forced', checkpoint_status:'pending', reason:'invalid' };
+    };
+    await context.runTask(action);
+    assert.deepEqual(calls, [['POST', `/tasks/task1/${action}`]]);
     assert.equal(context.detailTab.value, 'progress');
     assert.equal(context.busy.value, '');
   }

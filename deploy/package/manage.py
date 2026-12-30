@@ -177,7 +177,9 @@ def check_health(cfg):
         host = '::1' if ':' in host else '127.0.0.1'
     url = 'http://{}:{}/api/ready'.format('['+host+']' if ':' in host else host, cfg['WEB_PORT'])
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    for _ in range(50):
+    # The first SQLite schema migration may need many fsyncs on busy hosts.
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
         try:
             with client.open(url, timeout=2) as response:
                 ready = json.load(response)
@@ -235,7 +237,14 @@ def install(cfg, source):
     os.chown(str(data),account.pw_uid,account.pw_gid)
     data.chmod(0o700)
     releases = root/'releases'
+    if releases.is_symlink():
+        raise ValueError('版本目录不能是符号链接')
     releases.mkdir(exist_ok=True)
+    check_owner(releases)
+    # The installer may run under umask 077. Only the service group needs
+    # to traverse this directory and read the installed runtime.
+    os.chown(str(releases), 0, account.pw_gid)
+    releases.chmod(0o750)
     dest = Path(tempfile.mkdtemp(prefix='ce-',dir=str(releases)))
     dest.chmod(0o755)
     old = os.readlink(str(root/'current')) if (root/'current').is_symlink() else None
@@ -247,6 +256,9 @@ def install(cfg, source):
             shutil.copytree(str(PACKAGE/folder),str(dest/folder))
         for name in ('manage.py','BUILD','SHA256SUMS','README.md','install.sh','uninstall.sh'):
             shutil.copyfile(str(PACKAGE/name),str(dest/name))
+        for path in (dest/'manage.py', dest/'bin', dest/'ui', *(dest/'bin').rglob('*'), *(dest/'ui').rglob('*')):
+            os.chown(str(path), 0, account.pw_gid)
+            path.chmod(0o750 if path.is_dir() or path.parent == dest/'bin' else 0o640)
         # Refuse a port conflict before stopping any existing service.
         old_cfg = config(saved) if had_unit and saved.exists() else {}
         if not had_unit or cfg['WEB_PORT'] != old_cfg.get('WEB_PORT'):

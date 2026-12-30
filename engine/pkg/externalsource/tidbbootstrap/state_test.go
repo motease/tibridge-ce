@@ -15,6 +15,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestIncrementalHandoffRequiresNoSnapshot(t *testing.T) {
+	db, err := openState(filepath.Join(t.TempDir(), "incremental.db"))
+	require.NoError(t, err)
+	defer db.Close()
+	binding := Handoff{IncrementalOnly: true, StartTS: 1024, Routes: []Route{{Source: "src.t", TargetSchema: "APP", TargetTable: "T"}}}
+	s := &state{Version: 1, Handoff: binding, Shape: "schema-only", Ready: true}
+	require.NoError(t, s.save(db))
+	got, err := loadState(db, binding)
+	require.NoError(t, err)
+	require.Empty(t, got.Progress)
+	full := binding
+	full.IncrementalOnly = false
+	_, err = loadState(db, full)
+	require.Error(t, err)
+	s.Ready = false
+	require.NoError(t, s.save(db))
+	_, err = loadState(db, binding)
+	require.Error(t, err)
+	s.Ready = true
+	s.Progress = []tableProgress{{Done: true}}
+	require.NoError(t, s.save(db))
+	_, err = loadState(db, binding)
+	require.Error(t, err)
+}
+
 func TestConcurrentSnapshotProgress(t *testing.T) {
 	db, err := openState(filepath.Join(t.TempDir(), "bootstrap.db"))
 	require.NoError(t, err)

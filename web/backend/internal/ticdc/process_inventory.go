@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Command lines are private input only: never persist, log, or return them.
@@ -133,7 +134,14 @@ func (r *runner) residualTaskPIDs(t Task) ([]int, error) {
 	}
 	processes, err := r.findTaskProcesses(t)
 	if err != nil {
-		return nil, err
+		// A process-table scan may fail transiently under load. Only a
+		// fresh successful scan can clear the guard; never trust partial
+		// output. Retain independently observed PIDs on persistent failure.
+		time.Sleep(50 * time.Millisecond)
+		processes, err = r.findTaskProcesses(t)
+		if err != nil {
+			processes = nil
+		}
 	}
 	for _, p := range processes {
 		if kind, _, child := strings.Cut(p.kind, ".oi."); child {
@@ -163,7 +171,7 @@ func (r *runner) residualTaskPIDs(t Task) ([]int, error) {
 		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
-	return pids, nil
+	return pids, err
 }
 
 func residualProcessError(operation string, pids []int, err error) error {

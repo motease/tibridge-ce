@@ -7,6 +7,7 @@ package ticdc
 import (
 	"context"
 	"errors"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ func sourceProcessInventory() ([]sourceProcess, error) {
 		return nil, errors.New("process inventory unavailable")
 	}
 	var out []sourceProcess
+	self := false
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		index := strings.IndexAny(line, " \t")
@@ -30,7 +32,13 @@ func sourceProcessInventory() ([]sourceProcess, error) {
 		pid, err := strconv.Atoi(line[:index])
 		if err == nil {
 			out = append(out, sourceProcess{pid: pid, command: strings.TrimSpace(line[index:])})
+			self = self || pid == os.Getpid()
 		}
+	}
+	// An empty/truncated response without even the calling process is not
+	// evidence of an empty process table.
+	if !self {
+		return nil, errors.New("incomplete process inventory")
 	}
 	return out, nil
 }

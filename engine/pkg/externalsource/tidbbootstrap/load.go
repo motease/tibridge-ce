@@ -42,11 +42,13 @@ import (
 // if lease renewal fails. Target tables must have no other writers, DDL,
 // triggers, or foreign-key side effects until native changefeed takes over.
 type Config struct {
+	IncrementalOnly                       bool // Verify the existing baseline without scanning or writing source rows.
 	StateFile                             string
 	SourceClusterID                       uint64
 	Keyspace                              string
 	StartTS                               uint64
 	Changefeed, FeedDigest                string
+	ChangefeedErrorStuckDuration          *time.Duration // Nil preserves the original request and handoff digest.
 	SourceAddress, SourceUser, SourcePass string
 	SourceTLS                             *tls.Config
 	SourcePDTLS                           *tls.Config
@@ -116,9 +118,21 @@ func loadSnapshot(ctx context.Context, cfg Config, binding Handoff, uri *url.URL
 		defer backend.Close()
 	}
 	id := common.NewChangeFeedIDWithName(binding.Changefeed, binding.Keyspace)
-	plans, shape, err := preflight(ctx, source, backend, binding.Routes, saved == nil)
+	plans, shape, err := preflight(ctx, source, backend, binding.Routes, saved == nil && !binding.IncrementalOnly)
 	if err != nil {
 		return Handoff{}, err
+	}
+	if binding.IncrementalOnly {
+		// Catalog and key admission are shared with bootstrap. No page cursor,
+		// converter, writer or snapshot completion is created in this mode.
+		if err := cfg.VerifySourceAndLease(ctx); err != nil {
+			return Handoff{}, err
+		}
+		ready := &state{Version: 1, Handoff: binding, Shape: shape, Ready: true}
+		if err := ready.save(db); err != nil {
+			return Handoff{}, err
+		}
+		return binding, nil
 	}
 	if saved == nil {
 		saved = &state{Version: 1, Handoff: binding, Shape: shape, Progress: make([]tableProgress, len(plans))}
@@ -287,7 +301,7 @@ func (cfg Config) validate() (Handoff, *url.URL, error) {
 		}
 		seen[target] = true
 	}
-	return Handoff{SourceClusterID: cfg.SourceClusterID, Keyspace: cfg.Keyspace, StartTS: cfg.StartTS,
+	return Handoff{IncrementalOnly: cfg.IncrementalOnly, SourceClusterID: cfg.SourceClusterID, Keyspace: cfg.Keyspace, StartTS: cfg.StartTS,
 		Changefeed: cfg.Changefeed, FeedDigest: strings.ToLower(cfg.FeedDigest), TargetDigest: hex.EncodeToString(targetDigest[:]), Routes: routes}, uri, nil
 }
 

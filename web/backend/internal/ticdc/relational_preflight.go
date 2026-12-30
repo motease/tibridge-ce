@@ -90,13 +90,17 @@ func postgresCaptureName(taskID, kind string) string {
 
 func postgresTaskReplicationCapacityChecks(ctx context.Context, db *sql.DB, task Task) []Check {
 	required, temporary := len(kinds(task)), ""
-	if taskHasRowKeyTable(task) {
+	if task.Incremental == nil && taskHasRowKeyTable(task) {
 		// a table keyed by row hash is read in the snapshot of a temporary slot
 		required, temporary = required+1, "（含按整行行键同步的表复制时用的 1 个临时槽）"
 	}
 	expected := map[string]bool{}
 	for _, kind := range kinds(task) {
-		expected[postgresCaptureName(task.ID, kind)] = true
+		if task.Incremental != nil {
+			expected[task.Incremental.Slot] = true
+		} else {
+			expected[postgresCaptureName(task.ID, kind)] = true
+		}
 	}
 	slotCheck := Check{Name: "PostgreSQL 任务 replication slot 容量"}
 	var maximum int

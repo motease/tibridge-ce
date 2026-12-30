@@ -56,8 +56,11 @@ func taskBinaryChecks(ctx context.Context, binary string, task Task) (checks []C
 			c.OK = false
 			c.Detail = err.Error()
 		}
-		if targetEngine(task) != "tidb" {
+		if nativeUsesBootstrap(task) {
 			flags := []string{"snapshot-speed-file"}
+			if task.Incremental != nil {
+				flags = []string{"incremental-only"}
+			}
 			if task.SnapshotConcurrency > 1 {
 				flags = append(flags, "snapshot-concurrency")
 			}

@@ -131,6 +131,7 @@ type Options struct {
 	RecoverExpiredSnapshot      bool
 	fingerprintSnapshotRecovery bool
 	StartSCN                    uint64
+	OracleAfterSCN              bool
 	SnapshotMode                string
 	oracleOriginBinding         string
 	oracleUTCColumns            map[string]map[string]bool
@@ -398,6 +399,7 @@ func (o *Options) RegisterFlags(fs *flag.FlagSet) {
 	fs.StringVar(&o.FeedPrefix, "feed-prefix", "", "ogg: feed file prefix (the two-character EXTTRAIL/EXTFILE name)")
 	o.Oracle.registerFlags(fs)
 	fs.Uint64Var(&o.StartSCN, "start-scn", 0, "logminer with --snapshot=none: SCN to start from without a checkpoint; 0 is the current SCN")
+	fs.BoolVar(&o.OracleAfterSCN, "oracle-after-scn", false, "with --snapshot=none and --start-scn: the existing baseline covers all commits through this SCN; require complete redo for later transactions")
 	fs.StringVar(&o.SnapshotMode, "snapshot", SnapshotAuto,
 		"logminer without a checkpoint: auto copies the tables as of the start SCN into empty targets, truncate empties the targets first, none only streams changes, "+
 			"datafile reads the copy from datafile copies (RMAN BACKUP AS COPY) into empty targets (--datafile-*)")
@@ -1516,6 +1518,11 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 		}
 		// The objects are read as of the snapshot SCN first, which may take
 		// as long as a snapshot query before its first row.
+		if o.OracleAfterSCN && !found {
+			if err := oraclelogminer.InitializeIncremental(ctx, oracleDB, store, o.StartSCN); err != nil {
+				return false, err
+			}
+		}
 		if err := prepareSnapshot(ctx, o.SnapshotMode, o.SnapshotLookback, oraclelogminer.Flashback(o.Oracle.Flashback), o.target(), db, mapping,
 			snapshotDB, store, o.Oracle.PDB, capture, &o.Datafile); err != nil {
 			return false, err
@@ -2030,6 +2037,7 @@ func runPipeline(ctx context.Context, o *Options, mapping *externalsource.Mappin
 				LOBTxnMaxBytes:     o.LOBTxnMaxBytes,
 				LOBLookback:        o.LOBLookback,
 				StartSCN:           o.StartSCN,
+				AfterSCN:           o.OracleAfterSCN,
 				Lag:                o.LogMinerLag,
 				PollInterval:       o.PollInterval,
 				Duty:               o.LogMinerDuty,
@@ -2194,6 +2202,9 @@ func (o *Options) complete() error {
 			return err
 		}
 	case SourceLogMiner:
+		if o.OracleAfterSCN && (o.SnapshotMode != SnapshotNone || o.StartSCN == 0 || o.CreateTargetTables || o.SnapshotOnly) {
+			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--oracle-after-scn requires --snapshot=none, a positive --start-scn and existing tables")
+		}
 		if err := o.Oracle.validate(); err != nil {
 			return err
 		}
@@ -2211,6 +2222,9 @@ func (o *Options) complete() error {
 			return err
 		}
 	case SourcePostgres:
+		if o.Postgres.StartLSN != "" && (o.SnapshotMode != SnapshotNone || o.CreateTargetTables || o.SnapshotOnly) {
+			return errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("--pg-start-lsn requires --snapshot=none and existing tables")
+		}
 		if err := o.Postgres.complete(o.ApplierName); err != nil {
 			return err
 		}

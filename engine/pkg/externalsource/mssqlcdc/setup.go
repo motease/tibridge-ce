@@ -423,6 +423,18 @@ func SnapshotStart(ctx context.Context, db *sql.DB, tables []*Table, enabledBefo
 	return lsn, nil
 }
 
+// ValidateIncrementalStart prevents persisting an unusable user-specified LSN.
+func ValidateIncrementalStart(ctx context.Context, db *sql.DB, tables []*Table, from LSN) error {
+	high, err := MaxLSN(ctx, db)
+	if err != nil {
+		return err
+	}
+	if from.IsZero() || from.Compare(high) > 0 {
+		return errPositionLost("SQL Server start LSN must be positive and within the harvested CDC range")
+	}
+	return checkValidity(ctx, db, tables, from)
+}
+
 // checkValidity fails when the changes after the checkpoint are no longer in
 // a change table: CDC cleanup passed the checkpoint, or a capture instance
 // was created after it.

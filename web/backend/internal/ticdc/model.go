@@ -81,7 +81,10 @@ type CompareRequest struct {
 }
 
 type Task struct {
-	CanRemoveFailedTable bool `json:"can_remove_failed_table,omitempty"`
+	Incremental          *IncrementalStart `json:"incremental,omitempty"`
+	ReverseOf            string            `json:"reverse_of,omitempty" public:"identifier"`
+	ReverseGeneration    string            `json:"reverse_generation,omitempty"`
+	CanRemoveFailedTable bool              `json:"can_remove_failed_table,omitempty"`
 	// Internal creation hint: allocate an automatic quality name under the store lock.
 	qualityDefaultName bool
 	QualityReportID    string                 `json:"quality_report_id,omitempty"`
@@ -168,12 +171,13 @@ type Task struct {
 	LastExitReason        string             `json:"last_exit_reason,omitempty"`
 	// StopRequestedAt is when the current pause or stop interrupted the
 	// sync processes; the UI tells a slow exit from it.
-	StopRequestedAt     string `json:"stop_requested_at,omitempty"`
-	NextRestartAt       string `json:"next_restart_at,omitempty"`
-	ErrorStuckMinutes   int    `json:"error_stuck_minutes"`
-	SnapshotSpeed       string `json:"snapshot_speed"`
-	PGOrderedCommit     bool   `json:"pg_ordered_commit,omitempty"`
-	SnapshotConcurrency int    `json:"snapshot_concurrency"`
+	StopRequestedAt     string      `json:"stop_requested_at,omitempty"`
+	StopResult          *StopResult `json:"stop_result,omitempty"`
+	NextRestartAt       string      `json:"next_restart_at,omitempty"`
+	ErrorStuckMinutes   int         `json:"error_stuck_minutes"`
+	SnapshotSpeed       string      `json:"snapshot_speed"`
+	PGOrderedCommit     bool        `json:"pg_ordered_commit,omitempty"`
+	SnapshotConcurrency int         `json:"snapshot_concurrency"`
 	// SnapshotSliceRows pages the slices of an Oracle watermark View without
 	// a key of its rows (--snapshot-slice-rows); nil keeps the engine default.
 	SnapshotSliceRows *int64 `json:"snapshot_slice_rows,omitempty"`
@@ -350,7 +354,8 @@ func newStore(dir string) (*store, error) {
 		if err := decodeStoredTask(data, &t); err != nil || t.ID != e.Name() {
 			continue
 		}
-		if t.State == "starting" || t.State == "running" || t.State == "stopping" {
+		restoreManualStop(&t)
+		if t.State == "starting" || t.State == "running" {
 			t.State = "interrupted"
 			t.AutoResume = true
 		}
@@ -570,6 +575,9 @@ func (s *store) createWithBaseline(t Task, origin string, reset bool) (Task, err
 	t.Source.Password, t.Target.Password = "", ""
 	t.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	t.State, t.ResyncPending = "stopped", reset
+	t.FirstStartedAt, t.LastStartedAt = "", ""
+	t.AutoResume, t.NextRestartAt = false, ""
+	t.StopResult, t.StopRequestedAt = nil, ""
 	t.SCNSync = nil
 	t.ResyncProgress = nil
 	t.BaselineSourceTaskID, t.BaselinePending = origin, origin != "" && !reset
@@ -647,6 +655,9 @@ func validateEndpoint(e Endpoint, engine string, source bool) error {
 }
 
 func validateTask(t *Task) error {
+	if t.Incremental != nil && t.Engine == "mssql" && t.MSSQLAddedColumns == "" {
+		t.MSSQLAddedColumns = "stop"
+	}
 	if err := validateEditionTask(*t); err != nil {
 		return err
 	}
@@ -858,7 +869,7 @@ func validateTask(t *Task) error {
 		return err
 	}
 	t.TargetTableMode = targetTableMode(*t)
-	return nil
+	return validateIncremental(*t)
 }
 
 func normalizePerformanceConfig(t *Task) {

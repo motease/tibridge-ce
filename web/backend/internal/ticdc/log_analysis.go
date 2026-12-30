@@ -176,6 +176,9 @@ func analyzeTiCDCLogs(task Task, logs map[string]string) LogAnalysis {
 				severity, code = "error", "mssql_cdc_job_error"
 				message = pipelineLogError(line)
 				advice = "检查源端 SQL Server Agent 的 CDC 捕获作业历史。源端恢复后，同步会继续使用已有检查点。"
+				if strings.HasPrefix(message, "SQL Server CDC job ") && strings.Contains(message, " (error 217):") {
+					advice = "源端 CDC 捕获作业触发了 SQL Server 嵌套层数限制。请检查 SQL Server Agent 作业历史和 CDC 扫描会话。如果是 SQL Server 2017 且尚未安装 CU4 修复，请 DBA 核对 KB4073684。"
+				}
 			}
 			if strings.Contains(line, "[WARN]") && strings.Contains(line, "replaced soft deleted conflicting rows") {
 				severity, code = "warning", "soft_delete_unique_replaced"
@@ -185,9 +188,8 @@ func analyzeTiCDCLogs(task Task, logs map[string]string) LogAnalysis {
 			}
 			if severity == "" && strings.Contains(line, "[WARN]") && strings.Contains(line, stopTimeoutMarker) {
 				severity, code = "warning", "stop_timeout"
-				message = "同步进程停止超时，已强制退出（堆栈见日志）"
-				advice = "暂停或停止时，读源库的会话迟迟没有返回（例如源库网络中断或大 LOB 读取卡住），进程在等待后自行退出并把协程堆栈写入了日志。" +
-					"断点已持久化，恢复任务会从断点续传；如果反复出现，请检查源库网络和对应会话"
+				message = "同步进程停止超时（堆栈见日志）"
+				advice = "请在同步进度页确认进程退出结果和最后持久化断点。若反复超时，请检查源库网络、会话和大 LOB 读取。"
 			}
 			if severity == "" && strings.Contains(line, "[WARN]") && strings.Contains(line, "without a snapshot key") {
 				severity, code = "warning", "row_key_no_snapshot_key"

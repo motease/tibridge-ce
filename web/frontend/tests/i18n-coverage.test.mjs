@@ -2,11 +2,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, readdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { parse } from 'vue/compiler-sfc';
 
-const root = new URL('..', import.meta.url).pathname;
+const root = fileURLToPath(new URL('..', import.meta.url));
 
 async function load(path) {
   const source = await readFile(join(root, path), 'utf8');
@@ -84,7 +85,7 @@ function scanTemplate(node, file, found, skipped = false) {
 
 async function sourceFiles(directory) {
   const entries = await readdir(join(root, directory), { withFileTypes: true });
-  const nested = await Promise.all(entries.map(entry => entry.isDirectory() ? sourceFiles(join(directory, entry.name)) : [join(directory, entry.name)]));
+  const nested = await Promise.all(entries.map(entry => entry.isDirectory() ? sourceFiles(posix.join(directory, entry.name)) : [posix.join(directory, entry.name)]));
   return nested.flat().filter(file => /\.(ts|vue)$/.test(file) && !file.includes('/i18n/'));
 }
 

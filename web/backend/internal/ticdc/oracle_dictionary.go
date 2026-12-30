@@ -23,7 +23,7 @@ var errOracleDictionaryRecovery = errors.New("此任务的持久位点已绑定 
 func managedOracleDictionaryCandidate(t Task) bool {
 	// EE enables the shared preference by default, even for table-only tasks
 	// that have no shared capture route. Check their actual generation instead.
-	return t.Engine == "oracle" && targetEngine(t) == "tidb" && t.Source.PDB != "" && taskHasTable(t) &&
+	return t.Incremental == nil && t.Engine == "oracle" && targetEngine(t) == "tidb" && t.Source.PDB != "" && taskHasTable(t) &&
 		!taskWatermark(t) && !taskSnapshotOnly(t) && !t.SnapshotConsistent && t.Datafile == nil &&
 		t.ObjectFailurePolicy != "isolate" && t.sharedStream == nil && targetTableMode(t) != TargetTableModeManaged &&
 		(t.SharedCapture == nil || t.SharedCapture.Mode != sharedModeShared) &&

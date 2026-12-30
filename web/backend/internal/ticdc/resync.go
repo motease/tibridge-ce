@@ -622,6 +622,9 @@ func (r *runner) resyncCandidateLocked(id string) (Task, error) {
 	if err := validateEditionTask(task); err != nil {
 		return Task{}, err
 	}
+	if task.Incremental != nil {
+		return Task{}, errors.New("仅增量任务保留原始基线，禁止清表和重新全量")
+	}
 	if task.Datafile != nil || len(task.Objects) == 0 {
 		return Task{}, errors.New("重新全量同步需要在线普通表任务")
 	}
@@ -763,6 +766,7 @@ func (r *runner) fullResync(ctx context.Context, id, fingerprint string, claims 
 	}
 	updateErr := r.store.update(id, func(current *Task) error {
 		current.State, current.Error, current.AutoResume = state, message, false
+		current.StopResult, current.StopRequestedAt, current.LastExitReason = nil, "", ""
 		current.Compare, current.CompareStartedAt, current.LastComparedAt = "", "", ""
 		current.LastCompareTrigger, current.NextCompareAt = "", ""
 		current.CompareObjects, current.LastCompareObjects = nil, nil

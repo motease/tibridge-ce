@@ -139,6 +139,48 @@ test('creating a task opens preflight when clearing the password invalidates the
   }
 });
 
+test('incremental-only wizard freezes the exact TiDB preview, skips baseline import and requires confirmation', async () => {
+  const form = reactive({});
+  const calls = [];
+  const busy = ref('');
+  const resolvedPoint = ref(null);
+  const exact = '471468400553230378';
+  const page = panel(['taskFormDefaults', 'createCatalogGeneration', 'createTask', 'resolutionVersion'], {
+    form, oracleDefaults: { address: '', service: '', pdb: '' },
+    mode: ref('create'), canCreatePipeline: ref(true), busy, error: ref(''),
+    createCatalogLoading: ref(false), createReviewMappings: ref([{}]), createReviewIssueCount: ref(0),
+    availableTargetEngines: ref(['oracle']), nativeCrossTarget: ref(true), catalog: ref([]),
+    capabilities: ref(null), recoveryCapability: ref(null), isWatermark: ref(false), createSliceRowsActive: ref(false),
+    captureModeSupport: () => true, buildSyncObjects: () => [{ kind: 'table', source: 'sales.orders' }],
+    sourceOverrideFields: () => [], targetOverrideFields: () => [],
+    sourceEndpoint: () => ({}), targetEndpoint: () => ({}), validNativeTimeZone: z => z === 'UTC',
+    createParallelReady: ref(true), submittedPolicies: () => ({ objectFailurePolicy: 'stop', schemaRecovery: 'off' }),
+    selfHealConfig: () => ({}), loadTasks: async () => {}, signal: () => {}, preflight: ref(null),
+    openDetail: async () => {}, fail: e => { throw e; },
+    startPoint: ref({mode: 'current', baseline_confirmed: false}), resolvedPoint, startRequest: (_, start) => start,
+    async syncAPI(path, method, payload) {
+      calls.push(path);
+      assert.equal(method, 'POST');
+      assert.equal(payload.target_table_mode, 'existing');
+      assert.equal(payload.capture_mode, 'log');
+      assert.equal(payload.target_engine, 'oracle');
+      if (path === '/incremental/resolve') return { mode: 'current', resolved: exact, proof: 'preview', identity: 'tidb:123' };
+      assert.equal(payload.incremental.resolved, exact);
+      assert.equal(payload.incremental.proof, 'preview');
+      assert.equal(payload.incremental.baseline_confirmed, true);
+      return { id: 'tidb-cdc' };
+    },
+  });
+  Object.assign(form, vm.runInContext('taskFormDefaults', page), {
+    engine: 'tidb', targetEngine: 'oracle', targetTableMode: 'existing', name: 'orders', incrementalOnly: true,
+  });
+  await page.createTask(true);
+  await assert.rejects(page.createTask(), /请先解析起点并确认目标基线/);
+  resolvedPoint.value.baseline_confirmed = true;
+  await page.createTask();
+  assert.deepEqual(calls, ['/incremental/resolve', '/tasks']);
+});
+
 test('CE reports ordinary table sync and comparison independently through a capability check', async () => {
   const form = reactive({ engine: 'oracle' });
   let resolve, reject, requests = 0;

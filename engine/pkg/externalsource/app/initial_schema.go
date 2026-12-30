@@ -75,7 +75,9 @@ func inspectStructures(ctx context.Context, rules []externalsource.TableRule, in
 }
 
 type initialShape struct {
-	columns []sqltarget.TargetColumn
+	oracleIntegerDigits map[string]int
+	oracleToTiDB        bool
+	columns             []sqltarget.TargetColumn
 	// Each entry is a complete unique constraint, in declared key order.
 	unique         [][]string
 	key            []string
@@ -90,6 +92,7 @@ type initialShape struct {
 type mysqlColumnOptions struct {
 	comment, defaultValue                               string
 	hasDefault, expression, decimal, identity, onUpdate bool
+	unsigned                                            bool
 }
 
 func compareMySQLOptions(want, got initialShape, mssqlToTiDB bool) error {
@@ -246,6 +249,7 @@ func mysqlInitialShape(ddl string, mode mysql.SQLMode, ignoreIndexDirection bool
 			hasDefault:   c.GetDefaultValue() != nil || c.DefaultIsExpr,
 			expression:   c.DefaultIsExpr,
 			decimal:      c.GetType() == mysql.TypeNewDecimal,
+			unsigned:     mysql.HasUnsignedFlag(c.GetFlag()),
 			identity:     mysql.HasAutoIncrementFlag(c.GetFlag()),
 			onUpdate:     mysql.HasOnUpdateNowFlag(c.GetFlag()),
 		}
@@ -333,6 +337,14 @@ func validateInitialShape(want, got initialShape, mssqlToTiDB bool) error {
 			return fmt.Errorf("key column %s uses collation %s, expected %s", c.Name, d.Collation, c.Collation)
 		}
 		if c.TypeName == "" || c.TypeName != d.TypeName {
+			// An Oracle NUMBER(p,0) mapped to INT / BIGINT is narrower
+			// than that intermediate type. A precreated *signed* TiDB
+			// DECIMAL(p,0) preserves exactly the original domain both ways.
+			if p := want.oracleIntegerDigits[name]; want.oracleToTiDB && p > 0 &&
+				c.Type.Kind == ir.KindInt && d.Type.Kind == ir.KindDecimal && !got.options[name].unsigned &&
+				d.Type.Precision == p && d.Type.Scale == 0 {
+				continue
+			}
 			// SQL Server commonly stores uint64 positions in DECIMAL(20,0).
 			// The TiDB writer checks each actual value against the unsigned range.
 			if mssqlToTiDB && c.Type.Kind == ir.KindDecimal && c.Type.Precision == 20 && c.Type.Scale == 0 &&
@@ -340,6 +352,10 @@ func validateInitialShape(want, got initialShape, mssqlToTiDB bool) error {
 				continue
 			}
 			if ok, why := ir.Assignable(c.Type, d.Type); !ok {
+				if n := want.oracleIntegerDigits[name]; n >= 10 && c.Type.Kind == ir.KindInt && d.Type.Kind == ir.KindInt {
+					limit := strings.Repeat("9", n)
+					return fmt.Errorf("incompatible column %s: Oracle NUMBER(%d,0) allows -%s..%s, exceeding target %s. Use signed BIGINT", c.Name, n, limit, limit, d.TypeName)
+				}
 				return fmt.Errorf("incompatible column %s: %s", c.Name, why)
 			}
 		}
@@ -397,6 +413,8 @@ func allKeyParts(key, parts []string) bool {
 }
 
 type mysqlInitialOptions struct {
+	oracleIntegerDigits     map[string]int
+	oracleToTiDB            bool
 	mssqlToTiDB             bool
 	fillMissingTableComment bool
 }
@@ -439,6 +457,8 @@ func prepareInitialMySQL(ctx context.Context, ts targetSQL, db *sql.DB, r *exter
 	if err != nil {
 		return err
 	}
+	want.oracleIntegerDigits = opts.oracleIntegerDigits
+	want.oracleToTiDB = opts.oracleToTiDB
 	exists, err := mysqlTableExists(ctx, conn, r)
 	if err != nil {
 		return err

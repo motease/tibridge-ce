@@ -1,7 +1,8 @@
 services:
   tibridge:
-    # arm64: set TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64 in .env
-    image: "${TIBRIDGE_IMAGE:-registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0}"
+    # The default image is for x86_64 (amd64). On aarch64 (arm64), add the following line to .env.
+    # TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0-arm64
+    image: "${TIBRIDGE_IMAGE:-registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0}"
     user: "${TIBRIDGE_USER:-0:0}"
     init: true
     restart: unless-stopped

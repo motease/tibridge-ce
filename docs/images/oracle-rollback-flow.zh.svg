@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="914" viewBox="0 0 1220 914" role="img" aria-labelledby="title desc">
+<title id="title">从 Oracle 切到 TiDB，再切回 Oracle 的六步测试路线</title>
+<desc id="desc">盘点表结构和数据，迁表后执行全量加增量，停止 Oracle 写入并核对。TiDB 接单前先记录切换 TSO，下单和退款后从这个位置首次启动反向增量，再更新发货状态。需要回退时先停 TiDB 业务写入，读取停写 TSO，追平、暂停、校验、检查取号，最后由 Oracle 试单。</desc>
+<style>text{font-family:"Microsoft YaHei","PingFang SC",sans-serif;dominant-baseline:central}.num{font-family:Consolas,monospace}</style>
+<rect x="0" y="0" width="1220" height="914" fill="#fff" rx="0"/>
+<rect x="0" y="0" width="1220" height="96" fill="#123343" rx="0"/>
+<rect x="0" y="0" width="9" height="96" fill="#1cc3a6" rx="0"/>
+<text x="40" y="46" fill="white" font-weight="700" text-anchor="start" font-size="35" class="">订单系统从 Oracle 迁到 TiDB，怎么切回来？</text>
+<text x="1181" y="47" fill="#99e8db" font-weight="600" text-anchor="end" font-size="27" class="">TiBridge CE</text>
+<rect x="0" y="96" width="1220" height="67" fill="#eaf1f3" rx="0"/>
+<text x="43" y="129" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">测试路线</text>
+<g transform="translate(365,114)" fill="none" stroke="#416473" stroke-width="2.3"><ellipse cx="15" cy="5" rx="14" ry="5"/><path d="M1 5v21c0 7 28 7 28 0V5M1 16c0 7 28 7 28 0"/></g>
+<text x="416" y="129" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">Oracle 原库</text>
+<text x="753" y="129" fill="#123343" font-weight="600" text-anchor="middle" font-size="23" class="">同步与交接</text>
+<g transform="translate(977,114)" fill="none" stroke="#416473" stroke-width="2.3"><ellipse cx="15" cy="5" rx="14" ry="5"/><path d="M1 5v21c0 7 28 7 28 0V5M1 16c0 7 28 7 28 0"/></g>
+<text x="1025" y="129" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">TiDB 新库</text>
+<path d="M25 275 L1195 275" fill="none" stroke="#dce7e9" stroke-width="1.5"/>
+<path d="M53 219 L53 331" fill="none" stroke="#b7ced2" stroke-width="3"/>
+<rect x="0" y="275" width="1220" height="112" fill="#f7fafb" rx="0"/>
+<path d="M25 387 L1195 387" fill="none" stroke="#dce7e9" stroke-width="1.5"/>
+<path d="M53 331 L53 443" fill="none" stroke="#b7ced2" stroke-width="3"/>
+<path d="M25 499 L1195 499" fill="none" stroke="#dce7e9" stroke-width="1.5"/>
+<path d="M53 443 L53 555" fill="none" stroke="#b7ced2" stroke-width="3"/>
+<rect x="0" y="499" width="1220" height="112" fill="#f7fafb" rx="0"/>
+<rect x="0" y="499" width="1220" height="112" fill="#fff8ee" rx="0"/>
+<path d="M25 611 L1195 611" fill="none" stroke="#dce7e9" stroke-width="1.5"/>
+<path d="M53 555 L53 667" fill="none" stroke="#b7ced2" stroke-width="3"/>
+<path d="M25 723 L1195 723" fill="none" stroke="#dce7e9" stroke-width="1.5"/>
+<path d="M53 667 L53 779" fill="none" stroke="#b7ced2" stroke-width="3"/>
+<rect x="0" y="723" width="1220" height="112" fill="#f7fafb" rx="0"/>
+<path d="M25 835 L1195 835" fill="none" stroke="#dce7e9" stroke-width="1.5"/>
+<path d="M306 163 L306 275" fill="none" stroke="#dde7e9" stroke-width="1.5"/>
+<circle cx="53" cy="219" r="22" fill="#006f66"/>
+<text x="53" y="219" fill="white" font-weight="700" text-anchor="middle" font-size="26" class="num">1</text>
+<text x="96" y="202" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">迁移准备</text>
+<text x="96" y="239" fill="#475f6b" font-weight="400" text-anchor="start" font-size="20" class="">盘点对象和数据</text>
+<text x="455" y="202" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">核对主键、序列</text>
+<text x="455" y="238" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">查表结构与行数</text>
+<text x="1053" y="202" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">检查历史版本保留期</text>
+<text x="1053" y="238" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">新建空库</text>
+<path d="M624 219 L882 219" fill="none" stroke="#9eb3ba" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="753" y="194" fill="#006f66" font-weight="600" text-anchor="middle" font-size="21" class="">确认映射</text>
+<text x="753" y="243" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">备好连接和权限</text>
+<path d="M306 275 L306 387" fill="none" stroke="#dde7e9" stroke-width="1.5"/>
+<circle cx="53" cy="331" r="22" fill="#006f66"/>
+<text x="53" y="331" fill="white" font-weight="700" text-anchor="middle" font-size="26" class="num">2</text>
+<text x="96" y="314" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">正向迁移</text>
+<text x="96" y="351" fill="#475f6b" font-weight="400" text-anchor="start" font-size="20" class="">全量期间继续接单</text>
+<rect x="323" y="286" width="265" height="90" fill="#daf3eb" rx="12"/>
+<text x="455" y="314" fill="#006f66" font-weight="600" text-anchor="middle" font-size="22" class="">下单、扣款、开票</text>
+<text x="455" y="350" fill="#006f66" font-weight="400" text-anchor="middle" font-size="20" class="">业务写入</text>
+<text x="1053" y="314" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">接收全量和变更</text>
+<text x="1053" y="350" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">核实增量到达</text>
+<path d="M614 331 L892 331" fill="none" stroke="#006f66" stroke-width="3"/>
+<path d="M892 331l-16 -9v18z" fill="#006f66"/>
+<text x="753" y="306" fill="#006f66" font-weight="600" text-anchor="middle" font-size="21" class="">按源表结构建表</text>
+<text x="753" y="355" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">全量 + 增量</text>
+<path d="M306 387 L306 499" fill="none" stroke="#dde7e9" stroke-width="1.5"/>
+<circle cx="53" cy="443" r="22" fill="#006f66"/>
+<text x="53" y="443" fill="white" font-weight="700" text-anchor="middle" font-size="26" class="num">3</text>
+<text x="96" y="426" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">停写，等追平</text>
+<text x="96" y="463" fill="#475f6b" font-weight="400" text-anchor="start" font-size="20" class="">确认最后一笔订单</text>
+<text x="455" y="426" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">停止业务写入</text>
+<text x="455" y="462" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">等在途事务结束</text>
+<text x="1053" y="426" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">核对末笔交易</text>
+<text x="1053" y="462" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">暂不开放写入</text>
+<path d="M624 443 L882 443" fill="none" stroke="#9eb3ba" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="753" y="418" fill="#006f66" font-weight="600" text-anchor="middle" font-size="21" class="">核对两端数据</text>
+<text x="753" y="467" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">暂停正向</text>
+<path d="M306 499 L306 611" fill="none" stroke="#dde7e9" stroke-width="1.5"/>
+<circle cx="53" cy="555" r="22" fill="#98441c"/>
+<text x="53" y="555" fill="white" font-weight="700" text-anchor="middle" font-size="26" class="num">4</text>
+<text x="96" y="538" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">切到 TiDB</text>
+<text x="96" y="575" fill="#475f6b" font-weight="400" text-anchor="start" font-size="20" class="">先记位点，再接单</text>
+<rect x="917" y="510" width="272" height="90" fill="#feecd9" rx="12"/>
+<text x="455" y="538" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">保留切换时的数据</text>
+<text x="455" y="574" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">不接业务写入</text>
+<text x="1053" y="538" fill="#98441c" font-weight="600" text-anchor="middle" font-size="22" class="">下单、退款</text>
+<text x="1053" y="574" fill="#98441c" font-weight="400" text-anchor="middle" font-size="20" class="">业务写入</text>
+<path d="M624 555 L882 555" fill="none" stroke="#9eb3ba" stroke-width="2" stroke-dasharray="7 6"/>
+<text x="753" y="530" fill="#98441c" font-weight="600" text-anchor="middle" font-size="21" class="">记录切换 TSO</text>
+<text x="753" y="579" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">只建任务，先不启动</text>
+<path d="M306 611 L306 723" fill="none" stroke="#dde7e9" stroke-width="1.5"/>
+<circle cx="53" cy="667" r="22" fill="#98441c"/>
+<text x="53" y="667" fill="white" font-weight="700" text-anchor="middle" font-size="26" class="num">5</text>
+<text x="96" y="650" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">首次启动反向</text>
+<text x="96" y="687" fill="#475f6b" font-weight="400" text-anchor="start" font-size="20" class="">补回新单和退款</text>
+<rect x="917" y="622" width="272" height="90" fill="#feecd9" rx="12"/>
+<text x="455" y="650" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">原表接收变更</text>
+<text x="455" y="686" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">不接业务写入</text>
+<text x="1053" y="650" fill="#98441c" font-weight="600" text-anchor="middle" font-size="22" class="">更新为已发货</text>
+<text x="1053" y="686" fill="#98441c" font-weight="400" text-anchor="middle" font-size="20" class="">业务写入</text>
+<path d="M892 667 L614 667" fill="none" stroke="#98441c" stroke-width="3"/>
+<path d="M614 667l16 -9v18z" fill="#98441c"/>
+<text x="753" y="642" fill="#98441c" font-weight="600" text-anchor="middle" font-size="21" class="">从切换 TSO 回写</text>
+<text x="753" y="691" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">仅增量</text>
+<path d="M306 723 L306 835" fill="none" stroke="#dde7e9" stroke-width="1.5"/>
+<circle cx="53" cy="779" r="22" fill="#98441c"/>
+<text x="53" y="779" fill="white" font-weight="700" text-anchor="middle" font-size="26" class="num">6</text>
+<text x="96" y="762" fill="#123343" font-weight="700" text-anchor="start" font-size="25" class="">模拟结算异常</text>
+<text x="96" y="799" fill="#475f6b" font-weight="400" text-anchor="start" font-size="20" class="">准备切回 Oracle</text>
+<text x="455" y="762" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">核对余额和序列</text>
+<text x="455" y="798" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">复检通过，先试单</text>
+<text x="1053" y="762" fill="#123343" font-weight="600" text-anchor="middle" font-size="22" class="">停止业务写入</text>
+<text x="1053" y="798" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">读取停写 TSO</text>
+<path d="M892 779 L614 779" fill="none" stroke="#98441c" stroke-width="3"/>
+<path d="M614 779l16 -9v18z" fill="#98441c"/>
+<text x="753" y="754" fill="#98441c" font-weight="600" text-anchor="middle" font-size="21" class="">追平，暂停反向</text>
+<text x="753" y="803" fill="#475f6b" font-weight="400" text-anchor="middle" font-size="20" class="">全表校验</text>
+<rect x="0" y="836" width="1220" height="78" fill="#123343" rx="0"/>
+<text x="40" y="874" fill="#9ae8da" font-weight="700" text-anchor="start" font-size="23" class="">切换 TSO</text>
+<text x="176" y="874" fill="#fff" font-weight="400" text-anchor="start" font-size="22" class="">TiDB 接第一笔业务之前</text>
+<path d="M593 855 L593 892" fill="none" stroke="#567280" stroke-width="2"/>
+<text x="642" y="874" fill="#9ae8da" font-weight="700" text-anchor="start" font-size="23" class="">停写 TSO</text>
+<text x="775" y="874" fill="#fff" font-weight="400" text-anchor="start" font-size="22" class="">TiDB 最后一笔事务结束之后</text>
+</svg>

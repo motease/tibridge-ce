@@ -76,7 +76,7 @@ INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='replace-with-your-password'
 ```
 
-Check the output of `docker compose config --images` before starting the service. If you are upgrading, update only `TIBRIDGE_IMAGE` in your existing `.env` to keep your data directory and other settings.
+Check the output of `docker compose config --images` before starting the service.
 
 ```sh
 chmod 600 .env
@@ -87,6 +87,19 @@ docker compose config -q &&
 ```
 
 By default, SQLite metadata and task state persist in `./data`. Use `DATA_DIR` in `.env` to set a different storage path, and `WEB_HOST` and `WEB_PORT` to change the listen address and port.
+
+#### Upgrade an existing Compose deployment
+
+1. Pause running tasks in the console and verify their saved checkpoints. Back up the existing `.env`, data directory, and metadata database. Back up an external metadata database separately.
+2. In the original deployment directory, change only `TIBRIDGE_IMAGE` in `.env`. Keep `DATA_DIR` and the database connection settings unchanged. Check the image with `docker compose config --images`, then run `docker compose pull && docker compose up -d`.
+3. Check the version and readiness from inside the container. These commands use the container port `8080` even if you changed `WEB_PORT` on the host.
+
+```sh
+docker compose exec -T tibridge wget -qO- http://127.0.0.1:8080/api/health
+docker compose exec -T tibridge wget -qO- http://127.0.0.1:8080/api/ready
+```
+
+Verify that `version` matches the intended release and that both `status` and `ticdc` report `ready`. Sign in and check the existing tasks and checkpoints before resuming replication. If the task list is unexpectedly empty, check the data mount and metadata connection before creating any tasks.
 
 ### Check readiness and sign in
 

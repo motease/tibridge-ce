@@ -76,7 +76,7 @@ INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为实际密码'
 ```
 
-启动前，用 `docker compose config --images` 核对实际镜像地址。升级已有部署时，只修改原 `.env` 中的 `TIBRIDGE_IMAGE`，保留数据目录和其他配置。
+启动前，用 `docker compose config --images` 核对实际镜像地址。
 
 ```sh
 chmod 600 .env
@@ -87,6 +87,19 @@ docker compose config -q &&
 ```
 
 SQLite 元数据库和任务状态默认保存在 `./data`。可通过 `.env` 中的 `DATA_DIR` 指定持久化目录，通过 `WEB_HOST` 和 `WEB_PORT` 调整监听地址和端口。
+
+#### 升级已有 Compose 部署
+
+1. 在控制台暂停运行中的同步任务，确认断点已保存。备份原 `.env`、数据目录和元数据库。使用外部元数据库时，请单独备份该数据库。
+2. 在原部署目录中，只更新 `.env` 的 `TIBRIDGE_IMAGE`，保留原 `DATA_DIR` 和数据库连接配置。运行 `docker compose config --images` 核对镜像，再执行 `docker compose pull && docker compose up -d`。
+3. 从容器内检查版本和就绪状态。即使修改了宿主机的 `WEB_PORT`，以下命令仍使用容器端口 `8080`。
+
+```sh
+docker compose exec -T tibridge wget -qO- http://127.0.0.1:8080/api/health
+docker compose exec -T tibridge wget -qO- http://127.0.0.1:8080/api/ready
+```
+
+确认 `version` 为目标版本，且 `status` 和 `ticdc` 均为 `ready`。登录后核对原任务及断点，再恢复同步。若任务列表意外为空，先检查数据目录挂载和元数据库连接，避免重复创建任务。
 
 ### 检查服务并登录
 

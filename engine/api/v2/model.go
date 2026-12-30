@@ -1420,6 +1420,9 @@ type ChangeFeedInfo struct {
 	Error          *config.RunningError `json:"error,omitempty" toml:"error,omitempty"`
 	CreatorVersion string               `json:"creator_version,omitempty" toml:"creator-version,omitempty"`
 
+	// DispatcherResolvedTs is independently observed. The compatibility
+	// resolved_ts field can be a copy of the checkpoint on this API.
+	DispatcherResolvedTs uint64 `json:"dispatcher_resolved_ts,omitempty" toml:"-"`
 	ResolvedTs     uint64                     `json:"resolved_ts" toml:"resolved-ts"`
 	CheckpointTs   uint64                     `json:"checkpoint_ts" toml:"checkpoint-ts"`
 	CheckpointTime api.JSONTime               `json:"checkpoint_time" toml:"checkpoint-time"`
@@ -1540,6 +1543,7 @@ type ProcessorDetail struct {
 
 // ServerStatus holds some common information of a server
 type ServerStatus struct {
+	SupportsIncrementalSQL      bool              `json:"supports_incremental_sql,omitempty"`
 	SupportsIgnoreTargetColumns bool              `json:"supports_ignore_target_columns,omitempty"`
 	Version                     string            `json:"version"`
 	GitHash                     string            `json:"git_hash"`

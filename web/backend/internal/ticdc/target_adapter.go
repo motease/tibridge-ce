@@ -290,14 +290,26 @@ func oracleMappedTarget(ctx context.Context, db targetQuerier, schema, table str
 
 func mappedTargetTablesCheck(ctx context.Context, db targetQuerier, task Task, password string) Check {
 	check := Check{Name: engineLabel(targetEngine(task)) + " 目标表"}
-	missing, err := missingMappedTargetTables(ctx, db, task)
-	if err != nil {
-		check.Detail = redactDBError(err, password).Error()
-		return check
-	}
-	if len(missing) > 0 {
-		check.Detail = missingMappedTargetTablesDetail(missing)
-		return check
+	if checkInitialTargetNames(task) {
+		report, err := resolveTargetNames(ctx, db, task)
+		if err != nil {
+			check.Detail = redactDBError(err, password).Error()
+			return check
+		}
+		if err := report.problems(true); err != nil {
+			check.Detail = err.Error()
+			return check
+		}
+	} else {
+		missing, err := missingMappedTargetTables(ctx, db, task)
+		if err != nil {
+			check.Detail = redactDBError(err, password).Error()
+			return check
+		}
+		if len(missing) > 0 {
+			check.Detail = missingMappedTargetTablesDetail(missing)
+			return check
+		}
 	}
 	if nativeTiDBTask(task) && targetEngine(task) == "mysql" {
 		// Report visible triggers before starting the worker. The Engine still

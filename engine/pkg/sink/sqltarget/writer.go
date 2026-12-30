@@ -98,10 +98,11 @@ func (w *Writer) grantWrite() bool {
 // A row TiCDC sends again after a restart may collide on a secondary unique
 // key with a row the target already has from a later transaction. When the
 // batch fails so, it runs again in replace mode, which first deletes the
-// rows that hold the unique values of the new rows.
+// rows that hold the unique values of the new rows. Existing-baseline feeds
+// must instead return the error: there is no proof those rows belong to us.
 func (w *Writer) Flush(events []*commonEvent.DMLEvent) error {
 	err := w.flush(events, false)
-	if err != nil && w.dialect.IsDuplicateKey(errors.Cause(err)) {
+	if err != nil && !w.cfg.IncrementalOnly && w.dialect.IsDuplicateKey(errors.Cause(err)) {
 		log.Info("SQL target unique key collision, write the batch again in replace mode",
 			zap.Stringer("changefeed", w.changefeedID), zap.Error(err))
 		err = w.flush(events, true)
@@ -124,9 +125,13 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, replace bool) error {
 	for _, counter := range writecounter.Statements(events, false, 0) {
 		stmts = append(stmts, statement{sql: counter.SQL, args: counter.Args})
 	}
-	return w.stats.RecordBatchExecution(func() (int, int64, error) {
+	err = w.stats.RecordBatchExecution(func() (int, int64, error) {
 		return rows, size, w.execWithRetry(stmts)
 	})
+	if err == nil {
+		w.stats.RecordNativeDML(events)
+	}
+	return err
 }
 
 // prepare turns events into statements. Within an event, the old rows of

@@ -538,6 +538,15 @@ func (h *OpenAPIV2) GetChangeFeed(c *gin.Context) {
 
 	taskStatus := make([]config.CaptureTaskStatus, 0)
 	detail := CfInfoToAPIModel(cfInfo, status, taskStatus)
+	// Optional and local only. Never substitute checkpoint_ts when the
+	// maintainer for this exact generation is not available on this node.
+	if c.Query("include_watermark") == "true" && cfInfo.State == config.StateNormal {
+		if manager := h.server.GetMaintainerManager(); manager != nil {
+			if owner, ok := manager.GetMaintainerForChangefeed(cfInfo.ChangefeedID); ok {
+				detail.DispatcherResolvedTs = owner.ReplicationResolvedTS()
+			}
+		}
+	}
 	respondWithFormat(c, http.StatusOK, detail)
 }
 

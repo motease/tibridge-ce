@@ -11,6 +11,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTargetTableCase(t *testing.T) {
+	names := []relation{{schema: "dbo", name: "Orders"}, {schema: "dbo", name: "ORDERS"}}
+	got, err := pickRelation(names[:1], "DBO", "orders")
+	require.NoError(t, err)
+	require.Equal(t, &names[0], got)
+	got, err = pickRelation(names, "dbo", "ORDERS")
+	require.NoError(t, err)
+	require.Equal(t, &names[1], got)
+	_, err = pickRelation(names, "dbo", "orders")
+	require.ErrorContains(t, err, "several tables")
+}
+
 func TestSQLServerLoadTableUsesOnlyEnforcedUniqueKeys(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
 	require.NoError(t, err)

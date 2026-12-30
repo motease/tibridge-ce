@@ -38,7 +38,7 @@ func TestNativeMySQLTriggerPreflight(t *testing.T) {
 				Incremental: &IncrementalStart{Mode: "position"},
 				Objects:     []Object{{Source: "src.sales", Kind: "table", TargetSchema: "dst", TargetTable: "orders"}}}
 			mock.ExpectQuery("FROM information_schema.TABLES").WithArgs("dst", "orders").
-				WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+				WillReturnRows(sqlmock.NewRows([]string{"TABLE_SCHEMA", "TABLE_NAME"}).AddRow("dst", "orders"))
 			if tc.source == "tidb" {
 				query := mock.ExpectQuery("FROM INFORMATION_SCHEMA.TRIGGERS").WithArgs("dst", "orders")
 				if tc.catalogErr {

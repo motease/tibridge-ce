@@ -99,26 +99,13 @@ func loadSnapshot(ctx context.Context, cfg Config, binding Handoff, uri *url.URL
 		return saved.Handoff, nil
 	}
 
-	names := make([]string, 0, len(binding.Routes))
-	for _, route := range binding.Routes {
-		names = append(names, route.Source)
-	}
-	source, err := mysqlbinlog.OpenTiDBTableSnapshot(ctx, cfg.SourceAddress, cfg.SourceUser, cfg.SourcePass,
-		cfg.SourceTLS, cfg.ReadTimeout, binding.StartTS, names)
+	source, backend, closeCatalogs, err := openCatalogs(ctx, cfg, binding, uri, backend)
 	if err != nil {
 		return Handoff{}, err
 	}
-	defer source.Close()
-	if backend == nil {
-		sqlBackend, err := openSnapshotBackend(ctx, binding, uri)
-		if err != nil {
-			return Handoff{}, err
-		}
-		backend = &sqlSnapshotTarget{sqlBackend}
-		defer backend.Close()
-	}
+	defer closeCatalogs()
 	id := common.NewChangeFeedIDWithName(binding.Changefeed, binding.Keyspace)
-	plans, shape, err := preflight(ctx, source, backend, binding.Routes, saved == nil && !binding.IncrementalOnly)
+	plans, shape, err := preflight(ctx, source, backend, binding, saved == nil)
 	if err != nil {
 		return Handoff{}, err
 	}
@@ -281,6 +268,9 @@ func (cfg Config) validate() (Handoff, *url.URL, error) {
 	if err != nil {
 		return Handoff{}, nil, err
 	}
+	if uri.Query().Has(sqltarget.IncrementalParam) && !cfg.IncrementalOnly {
+		return fail("tibridge-incremental requires incremental-only mode")
+	}
 	identity := *uri
 	identity.User = url.User(uri.User.Username())
 	targetDigest := sha256.Sum256([]byte(identity.String()))
@@ -324,6 +314,11 @@ func normalizeTargetURI(targetURI *url.URL) (*url.URL, error) {
 	if config.IsMySQLCompatibleScheme(uri.Scheme) {
 		return normalizeMySQLTarget(&uri, query)
 	}
+	for name, values := range query {
+		if strings.EqualFold(name, sqltarget.IncrementalParam) && (name != sqltarget.IncrementalParam || len(values) != 1 || values[0] != "true") {
+			return nil, bootstrapConfigError("tibridge-incremental must be specified once as true")
+		}
+	}
 	strictOracle, err := config.OracleStrictMode(&uri)
 	if err != nil {
 		return nil, err
@@ -364,9 +359,12 @@ type tableShape struct {
 	Indexes       []sqltarget.TargetIndex
 }
 
-func preflight(ctx context.Context, source *mysqlbinlog.TiDBSnapshot, target snapshotTarget, routes []Route,
-	fresh bool,
+func preflight(ctx context.Context, source *mysqlbinlog.TiDBSnapshot, target snapshotTarget, binding Handoff,
+	firstAttempt bool,
 ) ([]*common.TableInfo, string, error) {
+	routes := binding.Routes
+	sqlTarget, isSQL := target.(*sqlSnapshotTarget)
+	guarded := binding.IncrementalOnly && isSQL && sqlTarget.Config.IncrementalOnly
 	plans := make([]*common.TableInfo, 0, len(routes))
 	shapes := make([]tableShape, 0, len(routes))
 	tables := source.Tables()
@@ -387,19 +385,17 @@ func preflight(ctx context.Context, source *mysqlbinlog.TiDBSnapshot, target sna
 		if model.Partition != nil || model.Name.O != table.Name {
 			return bootstrapConfigError("requires an ordinary unpartitioned table: " + route.Source)
 		}
-		for _, index := range model.Indices {
-			if index.Unique && !index.Primary {
-				return bootstrapConfigError("secondary unique keys are outside first bootstrap scope: " + route.Source)
-			}
-		}
 		info := common.WrapTableInfo(table.Schema, model).CloneWithRouting(route.TargetSchema, route.TargetTable)
+		if err := checkSourceIndexes(info, binding.IncrementalOnly, guarded); err != nil {
+			return err
+		}
 		if _, err := info.TargetColumnMask(route.IgnoreTargetColumns); err != nil {
 			return err
 		}
-		if err := sourceShape(table, info); err != nil {
+		if err := sourceShape(table, info, binding.IncrementalOnly); err != nil {
 			return err
 		}
-		shape, err := target.admit(ctx, table, info, fresh)
+		shape, err := target.admit(ctx, table, info, firstAttempt && !binding.IncrementalOnly)
 		if err != nil {
 			return err
 		}
@@ -441,13 +437,11 @@ func (target *sqlSnapshotTarget) admit(ctx context.Context, table *mysqlbinlog.T
 			targetCount++
 		}
 	}
-	if sourceCount != targetCount || len(catalog.UniqueKeys) != 1 {
+	if sourceCount != targetCount {
 		return tableShape{}, bootstrapConfigError("target must match all source columns and have one usable key: " + table.String())
 	}
-	for _, index := range catalog.Indexes {
-		if index.Unique && !index.Disabled && !slices.Equal(index.Columns, catalog.UniqueKeys[0]) {
-			return tableShape{}, bootstrapConfigError("secondary unique keys are outside first bootstrap scope: " + table.String())
-		}
+	if err := checkTargetKeys(info, table, catalog, target.Config.IncrementalOnly); err != nil {
+		return tableShape{}, err
 	}
 	for _, column := range catalog.Columns {
 		if mask[strings.ToLower(column.Name)] {
@@ -457,7 +451,10 @@ func (target *sqlSnapshotTarget) admit(ctx context.Context, table *mysqlbinlog.T
 			(column.Type.Kind == ir.KindString || column.Type.Kind == ir.KindBytes) && !d.RejectsNonNullEmpty(&column) {
 			return tableShape{}, bootstrapConfigError("Oracle character and binary targets require VARCHAR2, NVARCHAR2 or RAW: " + table.String() + "." + column.Name)
 		}
-		if column.Generated || column.Identity {
+		if !writableColumn(column, target.Config.IncrementalOnly) {
+			if target.Config.IncrementalOnly {
+				return tableShape{}, bootstrapConfigError("target generated or non-overridable identity column is not writable in incremental mode: " + table.String() + "." + column.Name)
+			}
 			return tableShape{}, bootstrapConfigError("target generated and identity columns are outside first bootstrap scope: " + table.String())
 		}
 	}
@@ -476,7 +473,7 @@ func (target *sqlSnapshotTarget) admit(ctx context.Context, table *mysqlbinlog.T
 	}, nil
 }
 
-func sourceShape(table *mysqlbinlog.Table, info *common.TableInfo) error {
+func sourceShape(table *mysqlbinlog.Table, info *common.TableInfo, incremental bool) error {
 	columns, keys := info.GetColumns(), info.GetOrderedHandleKeyColumnIDs()
 	if len(columns) != len(table.Columns) || len(keys) != len(table.Key) {
 		return bootstrapConfigError("historical DDL and catalog do not match: " + table.String())
@@ -494,7 +491,11 @@ func sourceShape(table *mysqlbinlog.Table, info *common.TableInfo) error {
 	for i, index := range table.Key {
 		column := columns[index]
 		kind := ir.FromTiDB(&column.FieldType).Kind
-		if keys[i] != column.ID || kind != ir.KindInt && kind != ir.KindDecimal {
+		if incremental {
+			if keys[i] != column.ID || kind != ir.KindInt && kind != ir.KindDecimal && kind != ir.KindString && kind != ir.KindBytes {
+				return bootstrapConfigError("incremental mode requires an exact numeric, character or binary primary key: " + table.String())
+			}
+		} else if keys[i] != column.ID || kind != ir.KindInt && kind != ir.KindDecimal {
 			return bootstrapConfigError("first bootstrap requires an exact numeric primary key: " + table.String())
 		}
 	}

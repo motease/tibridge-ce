@@ -163,6 +163,7 @@ func (d Dialect) LoadTable(ctx context.Context, q sqltarget.Querier, schema, tab
 		col.Type.SourceName = col.TypeName
 		col.Generated = generated != ""
 		col.Identity = identity != ""
+		col.IdentityByDefault = identity == "d"
 		if typType == "e" {
 			enums = append(enums, enumCol{idx: len(t.Columns), oid: typOID})
 		}

@@ -46,6 +46,20 @@ func reverseGeneration(t Task) string { return t.CreatedAt + "/" + t.LastStarted
 func reversibleMapping(o Object) bool {
 	return o.Kind == "table" && o.ExchangeType == nil && len(o.Key)+len(o.Columns)+len(o.ColumnTypes)+len(o.IgnoreColumns)+len(o.IgnoreTargetColumns) == 0
 }
+
+// Match only the original source name. A business table renamed at the
+// destination must not become optional during reversal.
+func internalSyncTable(source string) bool {
+	switch strings.ToLower(source[strings.LastIndexByte(source, '.')+1:]) {
+	case "external_source_checkpoint", "external_source_incarnation", "external_source_mssql_capture",
+		"external_source_row_key_deletes", "external_source_watermarks", "external_source_row_key_gates",
+		"external_source_snapshot_progress", "external_source_oracle_dictionary",
+		"external_source_write_counters", "es_snapshot_progress":
+		return true
+	}
+	return false
+}
+
 func validateReverse(t, peer Task) error {
 	if peer.ID != t.ReverseOf || peer.ID == t.ID || peer.ReverseOf != "" || !mirroredPair(t, peer) || peer.LastStartedAt == "" || t.ReverseGeneration != reverseGeneration(peer) {
 		return errors.New("正向任务尚未启动、已重新启动或连接不匹配，需重新核对切换位点")
@@ -56,7 +70,7 @@ func validateReverse(t, peer Task) error {
 	if peer.State != "paused" && peer.State != "stopped" && peer.State != "completed" {
 		return errors.New("正向任务尚未停稳")
 	}
-	if len(t.Objects) == 0 || len(peer.Objects) != len(t.Objects) {
+	if len(t.Objects) == 0 || len(peer.Objects) < len(t.Objects) {
 		return errors.New("反向表清单与正向任务不一致")
 	}
 	if (t.TargetEngine == "postgres" || t.TargetEngine == "mssql") && !strings.EqualFold(peer.Source.Database, t.Target.Database) {
@@ -76,7 +90,11 @@ func validateReverse(t, peer Task) error {
 		if !reversibleMapping(o) {
 			return errors.New("正向表含列转换、行键覆盖或软删除，不能自动反转")
 		}
-		pairs[o.TargetSchema+"."+o.TargetTable] = relationName(o.Source)
+		key := o.TargetSchema + "." + o.TargetTable
+		if _, duplicate := pairs[key]; duplicate {
+			return errors.New("正向目标映射重复，不能自动反转")
+		}
+		pairs[key] = relationName(o.Source)
 	}
 	for _, o := range t.Objects {
 		if !reversibleMapping(o) || pairs[o.Source] != relationName(o.TargetSchema+"."+o.TargetTable) {
@@ -84,8 +102,10 @@ func validateReverse(t, peer Task) error {
 		}
 		delete(pairs, o.Source)
 	}
-	if len(pairs) != 0 {
-		return errors.New("反向映射不完整")
+	for _, source := range pairs {
+		if !internalSyncTable(source) {
+			return errors.New("反向映射不完整，不能遗漏业务表")
+		}
 	}
 	return nil
 }

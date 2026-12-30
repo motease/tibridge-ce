@@ -81,7 +81,7 @@ func licenseControlledTiCDCMutation(method, path string) bool {
 	if strings.HasPrefix(path, "/quality/") {
 		return path == "/quality/tasks"
 	}
-	for _, safePath := range []string{"/catalog", "/preflight", "/oracle/pdbs", "/workflows/oceanbase-handoff", "/chaos/preflight", "/metrics/config", "/tasks/baselines", "/notifications/channels", "/notifications/test"} {
+	for _, safePath := range []string{"/catalog", "/target-names/resolve", "/preflight", "/oracle/pdbs", "/workflows/oceanbase-handoff", "/chaos/preflight", "/metrics/config", "/tasks/baselines", "/notifications/channels", "/notifications/test"} {
 		if path == safePath {
 			return false
 		}
@@ -89,7 +89,7 @@ func licenseControlledTiCDCMutation(method, path string) bool {
 	if strings.HasPrefix(path, "/data-sources/") && strings.HasSuffix(path, "/test") {
 		return false
 	}
-	for _, suffix := range []string{"/pause", "/stop", "/compare", "/recover"} {
+	for _, suffix := range []string{"/pause", "/stop", "/compare", "/recover", "/target-names-preview"} {
 		if strings.HasSuffix(path, suffix) {
 			return false
 		}
@@ -134,6 +134,24 @@ func (s *Server) handleTiCDC(w http.ResponseWriter, r *http.Request, path string
 		return
 	}
 	switch path {
+	case "/target-names/resolve":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, errors.New("method not allowed"))
+			return
+		}
+		var task ticdc.Task
+		if !decodeTiCDC(w, r, &task) {
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+		defer cancel()
+		report, err := s.ticdc.ResolveTargetNames(ctx, task)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, report)
 	case "/incremental/resolve":
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3 * time.Minute))
 		if r.Method != http.MethodPost {
@@ -808,6 +826,68 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 			writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
 			return
 		}
+		if action == "target-names-preview" || action == "target-names-save" {
+			var edit ticdc.TargetNameEdit
+			if !decodeTiCDC(w, r, &edit) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+			defer cancel()
+			save := action == "target-names-save"
+			result, err := s.ticdc.EditTargetNames(ctx, id, edit, save)
+			if err != nil {
+				if save {
+					s.auditTiCDC(r, "task.target.names.configure", id, "rejected")
+				}
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			if save {
+				s.auditTiCDC(r, "task.target.names.configure", id, "accepted")
+				task, ok := s.ticdc.Get(id)
+				if !ok {
+					writeError(w, http.StatusNotFound, errors.New("任务不存在"))
+					return
+				}
+				writeJSON(w, http.StatusOK, task)
+				return
+			}
+			writeJSON(w, http.StatusOK, result)
+			return
+		}
+		if action == "incremental-preview" || action == "incremental-start" {
+			var point ticdc.IncrementalStart
+			if !decodeTiCDC(w, r, &point) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+			defer cancel()
+			save := action == "incremental-start"
+			result, err := s.ticdc.EditIncrementalStart(ctx, id, point, save)
+			if err != nil {
+				if save {
+					s.auditTiCDC(r, "task.incremental.start.configure", id, "rejected")
+				}
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			if save {
+				s.auditTiCDC(r, "task.incremental.start.configure", id, "accepted")
+			}
+			writeJSON(w, http.StatusOK, result)
+			return
+		}
+		if action == "reverse-endpoints" {
+			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+			defer cancel()
+			addresses, err := s.ticdc.DiscoverReverseEndpoints(ctx, id)
+			if err != nil {
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, addresses)
+			return
+		}
 		if action == "rollback-check" {
 			var request ticdc.RollbackRequest
 			if !decodeTiCDC(w, r, &request) {
@@ -1103,7 +1183,7 @@ func taskResponseBudget(method, action string) time.Duration {
 	}
 	if method == http.MethodPost {
 		switch action {
-		case "start", "resume", "resync", "rollback-check", "add-table", "retry-table", "objects", "prepare-target-tables", "repair-target-structure":
+		case "start", "resume", "resync", "incremental-preview", "incremental-start", "target-names-preview", "target-names-save", "rollback-check", "add-table", "retry-table", "objects", "prepare-target-tables", "repair-target-structure":
 			return 2 * time.Minute
 		}
 	}

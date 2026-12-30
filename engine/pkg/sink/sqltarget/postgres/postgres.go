@@ -26,6 +26,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -307,6 +308,16 @@ func (Dialect) Bind(src ir.Type, v ir.Value, dst *sqltarget.TargetColumn) (any, 
 		return nil, nil
 	}
 	switch dst.Type.Kind {
+	case ir.KindUUID:
+		if src.Kind == ir.KindUUID {
+			// Only the canonical 8-4-4-4-12 representation is reversible.
+			// Do not include the rejected value in a task error.
+			id, err := uuid.Parse(v.Text)
+			if err != nil || v.Binary || len(v.Text) != 36 {
+				return nil, errors.ErrSQLTargetConvertValue.GenWithStackByArgs("expected a UUID in 8-4-4-4-12 hexadecimal format")
+			}
+			return id.String(), nil
+		}
 	case ir.KindBool:
 		if v.Binary {
 			return nil, errors.ErrSQLTargetConvertValue.GenWithStackByArgs("binary value for a boolean column")

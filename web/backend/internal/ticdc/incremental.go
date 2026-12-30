@@ -17,7 +17,7 @@ import (
 	_ "time/tzdata"
 )
 
-// IncrementalStart is immutable after creation. Native positions are decimal or
+// IncrementalStart is immutable once admitted. Native positions are decimal or
 // database-specific text even on the wire (a TiDB TSO exceeds JS safe integers).
 type IncrementalStart struct {
 	Mode              string `json:"mode"`
@@ -30,6 +30,7 @@ type IncrementalStart struct {
 	Identity          string `json:"identity,omitempty"`
 	ResolvedAt        string `json:"resolved_at,omitempty"`
 	Proof             string `json:"proof,omitempty"`
+	GCSafePoint       string `json:"gc_safe_point,omitempty"` // Preview only. Never used as a restart position.
 }
 
 func validateIncremental(t Task) error {
@@ -124,7 +125,11 @@ func previewProof(t Task) string {
 	i.Proof = ""
 	src := t.Source
 	src.Password = ""
-	b, _ := json.Marshal([]any{t.Engine, src, t.Objects, t.ReverseOf, t.ReverseGeneration, i})
+	return signStartPreview([]any{t.Engine, src, t.Objects, t.ReverseOf, t.ReverseGeneration, i})
+}
+
+func signStartPreview(fields []any) string {
+	b, _ := json.Marshal(fields)
 	h := hmac.New(sha256.New, previewKey)
 	h.Write(b)
 	return hex.EncodeToString(h.Sum(nil))
@@ -164,7 +169,7 @@ func (c *Controller) ResolveIncremental(ctx context.Context, t Task) (Incrementa
 		}
 	}
 	i := *t.Incremental
-	i.Resolved, i.Identity, i.ResolvedAt, i.Proof = "", "", "", ""
+	i.Resolved, i.Identity, i.ResolvedAt, i.Proof, i.GCSafePoint = "", "", "", "", ""
 	t.Incremental = &i
 	if err := c.runner.resolvePoint(ctx, t, t.Source); err != nil {
 		return IncrementalStart{}, redactDBError(err, t.Source.Password)
@@ -192,6 +197,15 @@ func (c *Controller) prepareIncremental(ctx context.Context, t *Task) error {
 	if err := validateTask(t); err != nil {
 		return err
 	}
+	if standaloneIncremental(*t) {
+		report, err := resolveTaskTargetNames(ctx, *t, t.Target.Password)
+		if err != nil {
+			return fmt.Errorf("%s 目标表识别失败: %w", engineLabel(targetEngine(*t)), err)
+		}
+		if err := report.applyAtCreation(t); err != nil {
+			return err
+		}
+	}
 	if t.ReverseOf != "" {
 		peer, ok := c.store.get(t.ReverseOf)
 		if !ok {
@@ -213,7 +227,7 @@ func (c *Controller) prepareIncremental(ctx context.Context, t *Task) error {
 	if i.ResolvedAt == "" {
 		i.ResolvedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
-	i.Proof = ""
+	i.Proof, i.GCSafePoint = "", ""
 	return nil
 }
 
@@ -278,16 +292,31 @@ func resolveTiDBStart(ctx context.Context, t Task, source Endpoint, at time.Time
 	if candidate > now {
 		return "", "", errors.New("指定 TSO 晚于当前源库位点")
 	}
+	i.GCSafePoint, err = verifyTiDBRetention(ctx, binding.EffectivePD[0], candidate)
+	if err != nil {
+		return "", "", err
+	}
+	return strconv.FormatUint(candidate, 10), fmt.Sprintf("tidb:%d", binding.Info.SourceClusterID), nil
+}
+
+func checkTiDBRetention(ctx context.Context, pd string, candidate uint64) error {
+	_, err := verifyTiDBRetention(ctx, pd, candidate)
+	return err
+}
+
+// Preview, create, edit and first admission always read PD independently.
+// Return the exact decimal string so the browser never rounds a TSO.
+func verifyTiDBRetention(ctx context.Context, pd string, candidate uint64) (string, error) {
 	var gc struct {
 		SafePoint *uint64 `json:"gc_safe_point"`
 	}
-	if err := newNativeHTTP(binding.EffectivePD[0]).request(ctx, "GET", "/pd/api/v1/gc/safepoint", nil, &gc); err != nil || gc.SafePoint == nil {
-		return "", "", errors.New("无法核实源 PD 的 GC 安全点")
+	if err := newNativeHTTP(pd).request(ctx, "GET", "/pd/api/v1/gc/safepoint", nil, &gc); err != nil || gc.SafePoint == nil {
+		return "", errors.New("无法核实源 PD 的 GC 安全点，请检查 PD 地址和连接后重试")
 	}
 	if candidate <= *gc.SafePoint {
-		return "", "", fmt.Errorf("指定 TSO 已超出日志保留范围，GC 安全点 %d", *gc.SafePoint)
+		return "", fmt.Errorf("起始 TSO %d 已超出日志保留范围，必须大于 GC 安全点 %d。请停写并重新核对两端数据，再修改增量起点。", candidate, *gc.SafePoint)
 	}
-	return strconv.FormatUint(candidate, 10), fmt.Sprintf("tidb:%d", binding.Info.SourceClusterID), nil
+	return strconv.FormatUint(*gc.SafePoint, 10), nil
 }
 
 func (r *runner) checkIncrementalStart(ctx context.Context, t Task) error {

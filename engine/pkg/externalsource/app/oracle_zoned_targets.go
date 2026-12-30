@@ -5,7 +5,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/pingcap/ticdc/pkg/errors"
 	"github.com/pingcap/ticdc/pkg/externalsource"
@@ -66,16 +65,15 @@ func validateOracleZonedTargets(ctx context.Context, mapping *externalsource.Map
 
 func zonedTargetFits(target *externalsource.TargetTable, name string, utcPrecision int) bool {
 	if target.Target != nil {
-		for _, col := range target.Target.Columns {
-			if col.Generated || !strings.EqualFold(col.Name, name) {
-				continue
-			}
-			if utcPrecision < 0 {
-				return col.Type.Kind == ir.KindString && (col.Type.Length == 0 || col.Type.Length >= 128)
-			}
-			return col.Type.Kind == ir.KindTimestampTZ && col.Type.FracDigits >= utcPrecision
+		offset, err := target.Target.ResolveColumn(name)
+		if err != nil || target.Target.Columns[offset].Generated {
+			return false
 		}
-		return false
+		col := target.Target.Columns[offset]
+		if utcPrecision < 0 {
+			return col.Type.Kind == ir.KindString && (col.Type.Length == 0 || col.Type.Length >= 128)
+		}
+		return col.Type.Kind == ir.KindTimestampTZ && col.Type.FracDigits >= utcPrecision
 	}
 	offset, ok := target.ColumnOffset(name)
 	if !ok {

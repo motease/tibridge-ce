@@ -67,6 +67,8 @@ type Preflight struct {
 }
 
 type TiDBNativeInfo struct {
+	effectivePD       string
+	incrementalSQL    bool
 	TiCDCVersion      string                   `json:"ticdc_version"`
 	Architecture      string                   `json:"architecture"`
 	UpstreamID        uint64                   `json:"upstream_id,omitempty"`
@@ -788,6 +790,7 @@ func detailForCheck(err error) string {
 }
 
 type Checkpoint struct {
+	nativeFrontier *NativeFrontier
 	Source             string   `json:"source,omitempty"`
 	ApplierName        string   `json:"applier_name,omitempty"`
 	Kind               string   `json:"kind"`

@@ -2,9 +2,17 @@
 // Copyright 2026 TenSafe, Inc.
 import { computed, ref, watch } from 'vue';
 import { recoveryProgress, structureOperations, type RecoveryTask, type RecoveryTelemetry, type RecoveryPreflight, type StageProgress } from '../sync/recovery-progress';
+import { hasNativeBreakdown, nativeCount, nativeFrontierLabel, type NativeFrontier, type NativeWrites } from '../sync/progress-state';
 import { publicMessage } from '../sync/usability';
-const props = defineProps<{ task: RecoveryTask; stages?: StageProgress; phases?: RecoveryTelemetry['phases']; telemetry?: RecoveryTelemetry; preflight?: RecoveryPreflight | null; snapshotReadRows?: number }>();
+import SyncFailureReport from './SyncFailureReport.vue';
+const props = defineProps<{
+  task: RecoveryTask; stages?: StageProgress; phases?: RecoveryTelemetry['phases']; telemetry?: RecoveryTelemetry;
+  preflight?: RecoveryPreflight | null; snapshotReadRows?: number; nativeWrites?: NativeWrites; frontier?: NativeFrontier;
+}>();
 const now = ref(Date.now());
+const writes = computed(() => props.nativeWrites ?? props.stages?.native_writes);
+const breakdownPartial = computed(() => writes.value?.partial || writes.value?.table_partial);
+const frontierLabel = computed(() => props.frontier && nativeFrontierLabel(props.frontier, props.task.state, now.value));
 watch(() => [props.task.state, props.task.auto_resume, props.task.next_restart_at] as const, ([state, resume, next], _, onCleanup) => {
   now.value = Date.now();
   if (state === 'running' || state === 'resetting' || (resume && next && !props.task.error?.includes('结构同步失败（') && ['failed', 'interrupted'].includes(state))) {
@@ -62,13 +70,34 @@ function localTime(value?: string) { return value ? new Date(value).toLocaleStri
     </article>
     <article>
       <h3>增量写入</h3>
-      <strong>{{ task.full_sync_only ? '仅全量任务' : rows(stages?.change_written) }}</strong>
-      <span v-if="!task.full_sync_only && stages?.change_written != null">累计写入的变更行数</span>
+      <template v-if="!task.full_sync_only && writes">
+        <strong v-if="writes.rows != null">{{ nativeCount(writes.rows, writes.partial) }} 行</strong>
+        <strong v-else>暂无写入统计</strong>
+        <span v-if="hasNativeBreakdown(writes)">
+          新增 {{ nativeCount(writes.inserted_rows, breakdownPartial) }} · 更新 {{ nativeCount(writes.updated_rows, breakdownPartial) }} · 删除 {{ nativeCount(writes.deleted_rows, breakdownPartial) }}
+        </span>
+        <span v-else-if="writes.rows != null">累计写入的变更行数</span>
+      </template>
+      <template v-else>
+        <strong>{{ task.full_sync_only ? '仅全量任务' : rows(stages?.change_written) }}</strong>
+        <span v-if="!task.full_sync_only && stages?.change_written != null">累计写入的变更行数</span>
+      </template>
+    </article>
+    <article v-if="frontier && !task.full_sync_only">
+      <h3>增量追平</h3>
+      <strong>{{ frontierLabel }}</strong>
+      <div class="positions">
+        <span>采集位点</span><code>{{ frontier.resolved_ts }}</code>
+        <span>持久化位点</span><code>{{ frontier.checkpoint_ts }}</code>
+      </div>
+      <span v-if="frontierLabel === '追赶中'">位点时间差 {{ frontier.lag_ms.toLocaleString() }} 毫秒</span>
     </article>
   </section>
   <section v-if="status && !status.snapshot" class="recovery-progress" :class="{ terminal: !status.active }" aria-label="任务状态">
-    <strong>{{ status.title }}</strong>
-    <p>{{ publicMessage(status.detail) }}</p>
+    <SyncFailureReport :message="task.state === 'failed' ? task.error : undefined">
+      <strong>{{ status.title }}</strong>
+      <p>{{ publicMessage(status.detail) }}</p>
+    </SyncFailureReport>
     <progress v-if="status.progress !== undefined" :value="status.progress" max="100" aria-label="当前阶段进度" />
     <p>下一步：{{ status.next }}</p>
     <small v-if="status.active">{{ status.estimate }}<template v-if="status.since"> · 已耗时 {{ elapsed }}</template> · 最近更新 {{ localTime(status.updated) }}</small>
@@ -80,6 +109,8 @@ function localTime(value?: string) { return value ? new Date(value).toLocaleStri
 .stage-grid article { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
 .stage-grid h3, .stage-grid span, .recovery-progress small { margin: 0; color: var(--muted); font-size: 13px; font-weight: 400; }
 .stage-grid strong { font-size: 16px; font-variant-numeric: tabular-nums; }
+.positions { display:grid; grid-template-columns:auto 1fr; align-items:baseline; gap:4px 8px; font-size:13px }
+.positions code { overflow-wrap:anywhere }
 .structure-stage { --progress-color: var(--blue); }
 .snapshot-stage { --progress-color: var(--green); }
 .failure, .terminal > strong { color: var(--red); }

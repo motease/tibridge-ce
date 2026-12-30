@@ -83,6 +83,34 @@ test('running structure and snapshot cards place the meter between the count and
   }
 });
 
+test('incremental-only TiCDC cards show exact TSOs and distinguish partial breakdowns from task totals', async () => {
+  const { createServer } = await import('vite');
+  const { createSSRApp } = await import('vue');
+  const { renderToString } = await import('vue/server-renderer');
+  const vite = await createServer({
+    root: fileURLToPath(new URL('../', import.meta.url)), server: { middlewareMode: true, hmr: false },
+    optimizeDeps: { noDiscovery: true, include: [] }, appType: 'custom',
+  });
+  try {
+    const { default: component } = await vite.ssrLoadModule('/src/components/SyncRecoveryProgress.vue');
+    const frontier = { resolved_ts: '471494596904615952', checkpoint_ts: '471494596904615951', caught_up: false,
+      observed_at: new Date().toISOString(), state: 'normal', lag_ms: 0 };
+    const render = (nativeWrites, state = 'running') => renderToString(createSSRApp(component, {
+      task: { state, incremental: { resolved: '471494596904615900' } }, nativeWrites, frontier,
+    }));
+    const html = await render({ rows: 12, inserted_rows: 2, updated_rows: 0, deleted_rows: 1, table_partial: true });
+    assert.match(html, /已跳过全量复制/);
+    assert.match(html, />12 行<.*新增 ≥ 2 · 更新 ≥ 0 · 删除 ≥ 1/s);
+    assert.match(html, /追赶中.*471494596904615952.*471494596904615951/s);
+    assert.doesNotMatch(html, /待采样|已追平采集位点/);
+    const paused = await render({ rows: 9, partial: true }, 'paused');
+    assert.match(paused, /≥ 9 行/);
+    assert.doesNotMatch(paused, /新增|删除|追赶中|已追平采集位点/);
+  } finally {
+    await vite.close();
+  }
+});
+
 test('structure failures retain every reason without an active progress or retry countdown', () => {
   const report = '结构同步失败（2 项）\ndb.a：missing key\ndb.b：missing column';
   const result = recoveryProgress({ state: 'failed', auto_resume: true, error: report, next_restart_at: '2026-11-04T09:30:20Z' }, undefined, undefined, now);

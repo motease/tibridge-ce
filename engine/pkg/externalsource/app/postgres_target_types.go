@@ -116,19 +116,12 @@ func (contracts *postgresNumericTargets) validate(target *sqltarget.TargetTable)
 	contracts.mu.RLock()
 	defer contracts.mu.RUnlock()
 	for name, source := range contracts.columns[[2]string{target.Schema, target.Name}] {
-		var column *sqltarget.TargetColumn
-		for i := range target.Columns {
-			candidate := &target.Columns[i]
-			if candidate.Name == name {
-				column = candidate
-				break
-			}
-			if strings.EqualFold(candidate.Name, name) {
-				column = candidate
-			}
-		}
-		reason := "column is missing"
-		if column != nil {
+		offset, err := target.ResolveColumn(name)
+		var reason string
+		if err != nil {
+			reason = err.Error()
+		} else {
+			column := &target.Columns[offset]
 			valid := false
 			if contracts.allowRounding && column.Type.Kind == ir.KindDecimal {
 				valid = source.Precision == 0 || column.Type.Precision == 0 || column.Type.Precision-column.Type.Scale >= source.Precision-source.Scale

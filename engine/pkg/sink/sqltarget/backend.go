@@ -68,8 +68,10 @@ func NewBackend(
 		store:        newDDLTsStore(db, d, cfg),
 	}
 	b.plans.ignoreTargetColumns = opts.IgnoreTargetColumns
+	b.plans.incrementalOnly = cfg.IncrementalOnly
 	b.plans.validate = opts.ValidateTarget
-	b.verifier = &ddlVerifier{ignoreTargetColumns: opts.IgnoreTargetColumns, db: db, dialect: d, store: b.store, forceReplicate: opts.ForceReplicate}
+	b.verifier = &ddlVerifier{ignoreTargetColumns: opts.IgnoreTargetColumns, db: db, dialect: d,
+		store: b.store, forceReplicate: opts.ForceReplicate, incrementalOnly: cfg.IncrementalOnly}
 	if cfg.AutoDDL {
 		b.auto = &autoDDL{db: db, dialect: d, forceReplicate: opts.ForceReplicate}
 		b.plans.auto = b.auto

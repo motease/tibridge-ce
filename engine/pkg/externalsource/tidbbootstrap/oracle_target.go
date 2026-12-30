@@ -44,7 +44,7 @@ func normalizeOracleTarget(uri *url.URL, query url.Values) (url.Values, error) {
 			return nil, bootstrapConfigError("Oracle target URI parameters must be unique, including case variants")
 		}
 		switch name {
-		case config.OracleStrictParam, "worker-count", "max-txn-row", "max-retry", "time-zone",
+		case config.OracleStrictParam, "worker-count", "max-txn-row", "max-retry", "time-zone", sqltarget.IncrementalParam,
 			"connect timeout", "read timeout":
 		case "ddl-policy":
 			if values[0] != sqltarget.DDLPolicyManual {

@@ -123,10 +123,16 @@ func TestMySQLBootstrapRequiresExactTypesAndNumericPrimaryKey(t *testing.T) {
 	}
 	target := newTarget()
 	require.True(t, matchesMySQLShape(&source, &target))
+	target.Columns[0].Name, target.Columns[2].Name = "ID", "Note"
+	require.True(t, matchesMySQLShape(&source, &target))
+	require.Equal(t, "ID", target.Columns[0].Name)
+	require.Equal(t, "Note", target.Columns[2].Name)
+	require.True(t, matchesMySQLShape(&source, &target, "NOTE"))
 	for _, test := range []struct {
 		name   string
 		change func(*mysqlbinlog.Table)
 	}{
+		{"different name", func(t *mysqlbinlog.Table) { t.Columns[0].Name = "order_id" }},
 		{"signed", func(t *mysqlbinlog.Table) { t.Columns[0].ColumnType = "bigint" }},
 		{"not null", func(t *mysqlbinlog.Table) { t.Columns[2].Nullable = false }},
 		{"short text", func(t *mysqlbinlog.Table) { t.Columns[2].ColumnType = "varchar(19)" }},

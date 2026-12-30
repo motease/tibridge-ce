@@ -29,6 +29,33 @@ function panel(names, bindings) {
   return context;
 }
 
+test('native write trends keep missing samples as gaps, observed zeros and no incremental-only full totals', () => {
+  const points = [
+    { state: 'running', full_synced_rows: 0 },
+    { state: 'running', incremental_rows_per_second: 0, incremental_bytes: 0, incremental_bytes_per_second: 0 },
+    { state: 'paused', incremental_rows_per_second: 3, incremental_bytes: 11, incremental_bytes_per_second: 3 },
+    { state: 'running', incremental_rows_per_second: 2, incremental_bytes: 19, incremental_bytes_per_second: 8, write_counters_partial: true },
+  ];
+  const metricsTask = ref({ engine: 'tidb', incremental: { resolved: '471494596904615952' } });
+  const page = panel(['taskSnapshot', 'isNativeCDC', 'rowHistorySeries', 'byteHistorySeries', 'throughputHistorySeries'], {
+    metricHistory: ref({ points }), statistics: ref(null), metricsTask, taskTargetLabel: () => 'PG',
+    intentionallyInactive: state => state === 'paused',
+  });
+  const series = name => JSON.parse(vm.runInContext('JSON.stringify(' + name + '.value)', page));
+  assert.deepEqual(series('throughputHistorySeries')[0].data, [null, 0, null, 2]);
+  assert.deepEqual(series('byteHistorySeries').map(item => item.data), [[null, 0, 11, null], [null, 0, null, 8]]);
+  assert.deepEqual(series('rowHistorySeries').map(item => item.name), ['增量写入速率']);
+  for (const target_engine of ['tidb', 'oracle', 'mysql', 'postgres', 'sqlserver']) {
+    metricsTask.value = { engine: 'tidb', target_engine };
+    assert.equal(vm.runInContext('isNativeCDC.value', page), true);
+    assert.equal(series('rowHistorySeries')[0].name, '全量累计写入');
+  }
+  for (const task of [{ engine: 'tidb', full_sync_only: true }, { engine: 'tidb', capture_mode: 'snapshot' }, { engine: 'mysql' }]) {
+    metricsTask.value = task;
+    assert.equal(vm.runInContext('isNativeCDC.value', page), false);
+  }
+});
+
 test('CE opens ordinary task creation without reading an old workflow draft', () => {
   const routes = [];
   const props = { canManage: true };
@@ -148,8 +175,9 @@ test('incremental-only wizard freezes the exact TiDB preview, skips baseline imp
   const busy = ref('');
   const resolvedPoint = ref(null);
   const exact = '471468400553230378';
+  const createNamesReady = ref(false);
   const page = panel(['taskFormDefaults', 'createCatalogGeneration', 'createTask', 'resolutionVersion'], {
-    form, oracleDefaults: { address: '', service: '', pdb: '' },
+    form, createNamesReady, oracleDefaults: { address: '', service: '', pdb: '' },
     mode: ref('create'), canCreatePipeline: ref(true), busy, error: ref(''),
     createCatalogLoading: ref(false), createReviewMappings: ref([{}]), createReviewIssueCount: ref(0),
     availableTargetEngines: ref(['oracle']), nativeCrossTarget: ref(true), catalog: ref([]),
@@ -178,10 +206,103 @@ test('incremental-only wizard freezes the exact TiDB preview, skips baseline imp
     engine: 'tidb', targetEngine: 'oracle', targetTableMode: 'existing', name: 'orders', incrementalOnly: true,
   });
   await page.createTask(true);
+  assert.deepEqual(calls, []);
+  createNamesReady.value = true;
+  await page.createTask(true);
   await assert.rejects(page.createTask(), /请先解析起点并确认目标基线/);
   resolvedPoint.value.baseline_confirmed = true;
   await page.createTask();
   assert.deepEqual(calls, ['/incremental/resolve', '/tasks']);
+});
+
+test('only standalone incremental creation requests a catalog name check and uses the selected endpoints', () => {
+  const form = reactive({
+    id: 'case', name: 'case', engine: 'tidb', targetEngine: 'postgres', incrementalOnly: false,
+    sourceDataSourceID: 'tidb-src', targetDataSourceID: 'pg-dst', tidbTimeZone: 'UTC', tidbCDCAddress: 'cdc', tidbPDAddress: 'pd',
+  });
+  const row = { source: 's.t', kind: 'table', target_schema: 's', target_table: 'MyTable', issue: '' };
+  const mode = ref('create');
+  const page = panel(['targetNameRequest'], {
+    form, mode, createStep: ref(3), canCreatePipeline: ref(true), createCatalogLoading: ref(false),
+    createReviewMappings: ref([row]), createReviewIssueCount: ref(0),
+    sourceOverrideFields: () => [], targetOverrideFields: () => [],
+    sourceEndpoint: () => ({ address: 'src' }), targetEndpoint: () => ({ address: 'dst' }),
+  });
+  const input = () => vm.runInContext('targetNameRequest.value', page);
+  assert.equal(input(), null);
+  form.incrementalOnly = true;
+  for (const engine of ['mysql', 'tidb', 'oracle', 'mssql', 'postgres']) {
+    form.targetEngine = engine;
+    assert.equal(input().target_engine, engine);
+    assert.equal(input().source.address, 'src');
+    assert.equal(input().target.address, 'dst');
+    assert.equal(input().target_table_mode, 'existing');
+    assert.equal(input().objects[0].target_table, 'MyTable');
+    assert.equal(input().objects[0].issue, undefined);
+  }
+  mode.value = 'detail';
+  assert.equal(input(), null);
+});
+
+test('failed task mapping repair saves only the reviewed names and current proof, with no start or rebase', async () => {
+  const id = 'tidb_to_pg';
+  const calls = [], editNamesReport = ref(), editNamesID = ref(id);
+  const item = { source: 's.t', target_schema: 's', target_table: 'MyTable' };
+  const report = { items: [{ ...item, status: 'matched' }], changed: 1, unresolved: 0, proof: 'fresh' };
+  const selectedTask = ref({ id, can_edit_target_names: false, objects: [{ ...item, target_table: 'mytable' }] });
+  const page = panel(['canEditTargetNames', 'submitTargetNames', 'cancelTargetNames'], {
+    selectedTask, canManageSelectedTask: ref(true), editNamesID, editNamesReport, taskDetailScope: ref(id),
+    checkTargetReport: r => r, busy: ref(''), error: ref(''), taskPreflight: ref({}), loadTasks: async () => {},
+    signal: () => {}, fail: e => { throw e; },
+    async syncAPI(path, method, body) {
+      calls.push({ path, body });
+      assert.equal(method, 'POST');
+      return report;
+    },
+  });
+  await page.submitTargetNames([]);
+  assert.equal(calls.length, 0);
+  selectedTask.value.can_edit_target_names = true;
+  await page.submitTargetNames([]);
+  await page.submitTargetNames([item], 'outdated');
+  assert.equal(calls.length, 1);
+  await page.submitTargetNames([item], 'fresh');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+    { path: '/tasks/tidb_to_pg/target-names-preview', body: { objects: [] } },
+    { path: '/tasks/tidb_to_pg/target-names-save', body: { objects: [item], proof: 'fresh' } },
+  ]);
+  assert.equal(editNamesID.value, '');
+});
+
+test('editing an expired start requires a fresh confirmed preview and never starts the task', async () => {
+  const calls = [], editPreview = ref(null), id = 'return_saved', editStartID = ref(id);
+  const busy = ref(''), selectedTask = ref({id, engine:'tidb', can_edit_incremental_start:true});
+  const page = panel(['canEditStart','cancelStartEdit','submitStartEdit'], {
+    canManageSelectedTask:ref(true), selectedTask, editStartID, editPreview, taskDetailScope:ref(id),
+    busy, error:ref(''), editPoint:ref({mode:'current'}), startRequest:(_,v) => v,
+    taskPreflight:ref(null), loadTasks:async () => {}, signal:() => {}, fail:e => { throw e; },
+    async syncAPI(path,method,data) {
+      assert.equal(method,'POST');
+      calls.push(path);
+      if (path.endsWith('/incremental-preview')) return {mode:'current',resolved:'471492635372552219',proof:'signed',gc_safe_point:'471492635372552218'};
+      assert.equal(data.baseline_confirmed,true);
+      assert.equal(data.proof,'signed');
+      if (calls.length === 2) throw new Error('GC advanced');
+      return data;
+    },
+  });
+  await page.submitStartEdit(false);
+  await page.submitStartEdit(true);
+  assert.equal(calls.length,1);
+  editPreview.value.baseline_confirmed=true;
+  await assert.rejects(page.submitStartEdit(true), /GC advanced/);
+  assert.equal(editPreview.value,null);
+  assert.equal(editStartID.value,id);
+  await page.submitStartEdit(false);
+  editPreview.value.baseline_confirmed=true;
+  await page.submitStartEdit(true);
+  assert.equal(editStartID.value,'');
+  assert.deepEqual(calls, Array(2).fill(['/tasks/return_saved/incremental-preview','/tasks/return_saved/incremental-start']).flat());
 });
 
 test('CE reports ordinary table sync and comparison independently through a capability check', async () => {

@@ -19,6 +19,8 @@ const statisticsCacheTTL = 30 * time.Minute
 const targetStatisticsPrefix = "目标库: "
 
 type ObjectStatistics struct {
+	NativeWrites *NativeWrites `json:"native_writes,omitempty"`
+
 	Source                string `json:"source" public:"identifier"`
 	Kind                  string `json:"kind" public:"identifier"`
 	Target                string `json:"target" public:"identifier"`
@@ -37,6 +39,7 @@ type ObjectStatistics struct {
 }
 
 type TaskStatistics struct {
+	NativeWrites          *NativeWrites      `json:"native_writes,omitempty"`
 	TaskID                string             `json:"task_id" public:"identifier"`
 	State                 string             `json:"state"`
 	Status                string             `json:"status"`
@@ -120,7 +123,7 @@ func (c *Controller) StatisticsSummary() StatisticsSummary {
 			}
 		}
 		statistics = c.refreshLogCounters(task, statistics)
-		if statistics.WriteCountersPartial || statistics.FullSyncedRows == nil || statistics.IncrementalSyncedRows == nil {
+		if statistics.WriteCountersPartial || (task.Incremental == nil && statistics.FullSyncedRows == nil) || statistics.IncrementalSyncedRows == nil {
 			out.WriteCountersPartial = true
 		}
 		if statistics.SourceRows != nil {
@@ -249,6 +252,7 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 		}
 		item.FullSyncedRows, item.IncrementalSyncedRows, item.NativeSnapshotRows = nil, nil, nil
 		item.WriteCountersPartial = false
+		item.NativeWrites = nil
 		if rows, ok := logs.fullRows[canonicalObjectName(task, item.Source)]; ok {
 			item.NativeSnapshotRows = int64Pointer(rows)
 		}
@@ -266,6 +270,11 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 				item.IncrementalSyncedRows = int64Pointer(written.Change)
 				item.WriteCountersPartial = report.partial
 			}
+		}
+		if n := logs.native.object(item.Source); n != nil {
+			item.NativeWrites = n
+			item.IncrementalSyncedRows = int64Pointer(n.Rows)
+			item.WriteCountersPartial = n.Partial
 		}
 	}
 	if result.CountsStale {
@@ -302,6 +311,15 @@ func (c *Controller) refreshLogCounters(task Task, result TaskStatistics) TaskSt
 		}
 		result.FullSyncedRows, result.IncrementalSyncedRows = int64Pointer(full), int64Pointer(incremental)
 		result.WriteCountersPartial = len(logs.partialWrites) > 0 || len(logs.snapshotWritten) < len(counts)
+	}
+	result.NativeWrites = logs.native.total
+	if n := result.NativeWrites; n != nil {
+		result.IncrementalSyncedRows = int64Pointer(n.Rows)
+		result.WriteCountAt = n.SampledAt
+		if result.WriteCountSince == "" {
+			result.WriteCountSince = logs.native.since
+		}
+		result.WriteCountersPartial = result.WriteCountersPartial || n.Partial
 	}
 	return result
 }
@@ -703,6 +721,7 @@ func sourceCountQuery(task Task, object Object) (string, error) {
 }
 
 type taskLogStats struct {
+	native          nativeWriteSnapshot
 	runtime         ObjectRuntimeReport
 	objectDDL       map[string]objectDDLEvidence
 	structure       map[string]*StructureRun
@@ -762,6 +781,7 @@ func mappedObjectWrites(task Task, kind string, state writeCounterLedger) object
 var statisticsLogTimestamp = regexp.MustCompile(`^\[([^\]]+)\]`)
 
 func (c *Controller) taskLogStatistics(task Task) taskLogStats {
+	native := c.store.nativeWrites(task)
 	c.store.writeCountersMu.Lock()
 	defer c.store.writeCountersMu.Unlock()
 	result := taskLogStats{objectDDL: map[string]objectDDLEvidence{}, structure: map[string]*StructureRun{}, prepared: map[string]bool{}, fullRows: map[string]int64{}, incrementalRows: map[string]int64{}, snapshotWritten: map[string]int64{}, partialWrites: map[string]bool{}, objectWrites: map[string]objectWriteReport{}, targetCreatedAt: map[string]time.Time{}, countChanged: map[string]time.Time{}}
@@ -812,6 +832,7 @@ func (c *Controller) taskLogStatistics(task Task) taskLogStats {
 	}
 	addMergedCounters(task, &result)
 	result.runtime = objectRuntimeReport(c.store, task)
+	result.native = native
 	// Snapshot logs count rows scanned, even when an isolated batch was
 	// discarded. Keep actual committed-write counters intact.
 	for _, obj := range result.runtime.Objects {

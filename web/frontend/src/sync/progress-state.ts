@@ -32,6 +32,58 @@ export interface PipelineHealth {
 
 const liveSampleSeconds = 30;
 
+// A missing counter and a measured zero are different. Older TiCDC builds can
+// report total rows without a per-table or per-operation breakdown.
+export interface NativeWrites {
+  rows?: number;
+  inserted_rows?: number;
+  updated_rows?: number;
+  deleted_rows?: number;
+  bytes?: number;
+  rows_per_second?: number;
+  bytes_per_second?: number;
+  partial?: boolean;
+  table_partial?: boolean;
+  stale?: boolean;
+  sampled_at?: string;
+  reason?: string;
+}
+
+export interface NativeFrontier {
+  checkpoint_ts: string;
+  resolved_ts: string;
+  checkpoint_time?: string;
+  resolved_time?: string;
+  observed_at: string;
+  caught_up: boolean;
+  state: string;
+  lag_ms: number;
+}
+
+export function hasNativeBreakdown(sample?: NativeWrites) {
+  return sample?.inserted_rows != null || sample?.updated_rows != null || sample?.deleted_rows != null;
+}
+
+export function nativeCount(value?: number | null, partial?: boolean) {
+  if (value == null || !Number.isFinite(value) || value < 0) return '—';
+  return (partial ? '≥ ' : '') + value.toLocaleString();
+}
+
+export function nativeBytes(value?: number, partial?: boolean) {
+  if (value == null || !Number.isFinite(value) || value < 0) return '—';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  const unit = Math.min(units.length - 1, Math.floor(Math.log2(Math.max(1, value)) / 10));
+  const n = (value / 1024 ** unit).toLocaleString(undefined, { maximumFractionDigits: 2 });
+  return (partial ? '≥ ' : '') + (value > 0 && n === '0' ? '< 0.01' : n) + ' ' + units[unit];
+}
+
+export function nativeFrontierLabel(point: NativeFrontier, taskState: string, now: number) {
+  if (taskState === 'paused') return '已暂停';
+  if (taskState === 'stopped') return '已停止';
+  if (taskState !== 'running' || point.state !== 'normal' || telemetryFreshness(point.observed_at, now) !== 'recent') return '等待更新';
+  return point.caught_up ? '已追平采集位点' : '追赶中';
+}
+
 export function telemetrySampleAge(collectedAt: string | undefined, now: number): number | undefined {
   const at = Date.parse(collectedAt || '');
   return Number.isFinite(at) ? Math.max(0, (now - at) / 1000) : undefined;
@@ -92,12 +144,25 @@ export function workflowTelemetrySince<T extends {
 
 type RateActivity = ProgressActivity & { window_rows_per_second?: number; written_rows_per_second?: number; window_seconds?: number };
 
-export function reportedSyncRate(item: {
+interface RateSample {
   engine: string; state: string; collected_at: string; phases: Record<string, RateActivity>;
   progress_age_seconds?: Record<string, number>; processes?: Record<string, { up: boolean }>;
   pipeline_health?: Record<string, PipelineHealth>;
-} | undefined, now: number): number | undefined {
-  if (!item || item.engine === 'tidb' || item.state !== 'running' || activePipelineIncident(item)) return undefined;
+  native_writes?: NativeWrites;
+}
+
+export function nativeWriteRate(item: RateSample | undefined, now: number, key: 'rows_per_second' | 'bytes_per_second') {
+  const sample = item?.native_writes;
+  if (!item || !sample || sample.stale || item.state !== 'running' || item.processes?.table?.up === false ||
+    activePipelineIncident(item) || telemetryFreshness(item.collected_at, now) !== 'recent' ||
+    telemetryFreshness(sample.sampled_at || item.collected_at, now) !== 'recent') return undefined;
+  const rate = sample[key];
+  return typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 ? rate : undefined;
+}
+
+export function reportedSyncRate(item: RateSample | undefined, now: number): number | undefined {
+  if (item?.engine === 'tidb') return nativeWriteRate(item, now, 'rows_per_second');
+  if (!item || item.state !== 'running' || activePipelineIncident(item)) return undefined;
   const sampleAge = telemetrySampleAge(item.collected_at, now);
   if (sampleAge === undefined || sampleAge > liveSampleSeconds) return undefined;
   const measured: number[] = [];

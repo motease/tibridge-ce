@@ -11,6 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// TenSafe TiBridge CE includes downstream changes to this upstream file.
+
 package metrics
 
 import (
@@ -44,6 +46,9 @@ func NewStatistics(
 	statistics.metricExecErrCntForDDL = ExecutionErrorCounter.WithLabelValues(keyspace, changefeedID, "ddl")
 	statistics.metricExecErrCntForDML = ExecutionErrorCounter.WithLabelValues(keyspace, changefeedID, "dml")
 	statistics.metricExecDMLCnt = ExecDMLEventCounter.WithLabelValues(keyspace, changefeedID)
+	if sinkType == "TxnSink" {
+		statistics.native = nativeDML.acquire(changefeed)
+	}
 
 	return statistics
 }
@@ -51,6 +56,8 @@ func NewStatistics(
 // Statistics maintains some status and metrics of the Sink
 // Note: All methods of Statistics should be thread-safe.
 type Statistics struct {
+	native       *nativeDMLFeed
+	nativeClose  sync.Once
 	sinkType     string
 	changefeedID common.ChangeFeedID
 	keyspaceID   string
@@ -114,6 +121,9 @@ func (b *Statistics) RecordDDLExecution(executor func() (string, error)) error {
 
 // Close release some internal resources.
 func (b *Statistics) Close() {
+	if b.native != nil {
+		b.nativeClose.Do(b.native.release)
+	}
 	keyspace := b.changefeedID.Keyspace()
 	changefeedID := b.changefeedID.Name()
 	ExecDDLHistogram.DeleteLabelValues(keyspace, changefeedID)

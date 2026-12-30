@@ -93,7 +93,14 @@ func NewTargetTable(schema string, info *model.TableInfo) (*TargetTable, error) 
 	offsets := make(map[string]int, len(wrapped.GetColumns()))
 	idOffsets := make(map[int64]int, len(wrapped.GetColumns()))
 	for i, col := range wrapped.GetColumns() {
-		offsets[normalizeIdent(col.Name.O)] = i
+		// External source mappings address columns by normalized name. Never
+		// let a later quoted column silently replace an earlier row offset.
+		name := normalizeIdent(col.Name.O)
+		if prev, exists := offsets[name]; exists {
+			return nil, errors.ErrExternalSourceTargetTable.GenWithStackByArgs(schema+"."+info.Name.O,
+				fmt.Sprintf("ambiguous target columns %q and %q after name normalization", wrapped.GetColumns()[prev].Name.O, col.Name.O))
+		}
+		offsets[name] = i
 		idOffsets[col.ID] = i
 	}
 	return &TargetTable{

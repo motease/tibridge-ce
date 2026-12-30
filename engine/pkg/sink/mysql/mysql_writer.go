@@ -313,6 +313,9 @@ func (w *Writer) flush(events []*commonEvent.DMLEvent, admit func(context.Contex
 		return errors.Trace(err)
 	}
 
+	if !w.cfg.DryRun && admit == nil {
+		w.statistics.RecordNativeDML(events)
+	}
 	for _, event := range events {
 		event.PostFlush()
 	}

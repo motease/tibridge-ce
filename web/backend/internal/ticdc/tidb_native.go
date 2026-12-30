@@ -91,11 +91,13 @@ type nativeHTTP struct {
 }
 
 type nativeStatus struct {
-	TargetColumns bool     `json:"supports_ignore_target_columns"`
-	Version       string   `json:"version"`
-	Liveness      int      `json:"liveness"`
-	UpstreamID    uint64   `json:"upstream_id,omitempty"`
-	PDEndpoints   []string `json:"pd_endpoints,omitempty"`
+	IncrementalSQL bool     `json:"supports_incremental_sql"`
+	ClusterID      string   `json:"cluster_id,omitempty"`
+	TargetColumns  bool     `json:"supports_ignore_target_columns"`
+	Version        string   `json:"version"`
+	Liveness       int      `json:"liveness"`
+	UpstreamID     uint64   `json:"upstream_id,omitempty"`
+	PDEndpoints    []string `json:"pd_endpoints,omitempty"`
 }
 
 func (c nativeHTTP) status(ctx context.Context) (nativeStatus, error) {
@@ -201,6 +203,7 @@ func (c nativeHTTP) request(ctx context.Context, method, path string, body, out 
 }
 
 type nativeFeed struct {
+	DispatcherResolvedTS uint64 `json:"dispatcher_resolved_ts"`
 	SinkURI      string           `json:"sink_uri"`
 	ID           string           `json:"id"`
 	State        string           `json:"state"`
@@ -288,6 +291,7 @@ func nativeUsesBootstrap(t Task) bool { return targetEngine(t) != "tidb" || t.In
 func nativeBound(s nativeState) bool  { return s.Complete || s.IncrementalBound }
 
 type nativeState struct {
+	ProtectedSQL        bool                              `json:"protected_sql,omitempty"`
 	IncrementalBound    bool                              `json:"incremental_bound,omitempty"`
 	BootstrapSinkSpeed  *string                           `json:"bootstrap_sink_speed,omitempty"`
 	BootstrapRetry      time.Duration                     `json:"bootstrap_retry_ns,omitempty"`
@@ -684,6 +688,10 @@ func tiDBNativePreflight(ctx context.Context, t Task, source Endpoint) (Check, *
 	c := Check{Name: "TiDB 原生 TiCDC 与 PD"}
 	binding, err := inspectNativeBinding(ctx, t, source)
 	info := binding.Info
+	if len(binding.EffectivePD) > 0 {
+		info.effectivePD = binding.EffectivePD[0]
+		info.incrementalSQL = binding.Status.IncrementalSQL
+	}
 	if err != nil {
 		c.Detail = err.Error()
 		return c, &info
@@ -829,7 +837,8 @@ func tiDBCheckpoints(ctx context.Context, t Task, ownership ...string) ([]Checkp
 			return nil, err
 		}
 	}
-	f, err := newNativeHTTP(t.TiDBCDCAddress).feed(ctx, t.TiDBChangefeedID)
+	var f nativeFeed
+	err := newNativeHTTP(t.TiDBCDCAddress).request(ctx, "GET", "/api/v2/changefeeds/"+t.TiDBChangefeedID+"?include_watermark=true", nil, &f)
 	if errors.Is(err, errNativeMissing) {
 		if nativeBound(s) {
 			return nil, errors.New("TiDB 跨库任务的原生 changefeed 已被移除")
@@ -846,7 +855,14 @@ func tiDBCheckpoints(ctx context.Context, t Task, ownership ...string) ([]Checkp
 		return nil, nil
 	}
 	at := time.UnixMilli(int64(f.CheckpointTS >> 18))
-	return []Checkpoint{{Kind: "table", PositionFile: "tso:" + strconv.FormatUint(f.CheckpointTS, 10), PositionOffset: f.CheckpointTS, UpdatedAt: at.UTC().Format(time.RFC3339Nano)}}, nil
+	ck := Checkpoint{Kind: "table", PositionFile: "tso:" + strconv.FormatUint(f.CheckpointTS, 10), PositionOffset: f.CheckpointTS, UpdatedAt: at.UTC().Format(time.RFC3339Nano)}
+	if !nativeUsesBootstrap(t) && len(ownership) != 0 {
+		// Retain legacy checkpoint behavior even if the optional independent
+		// watermark cannot be associated with this task.
+		s, _ = readNativeState(ownership[0])
+	}
+	ck.nativeFrontier = nativeFrontierForFeed(t, s, f, time.Now())
+	return []Checkpoint{ck}, nil
 }
 
 func nativeLog(message string, fields string) {
@@ -1082,7 +1098,7 @@ func RunTiDBWorker(args []string) (retErr error) {
 	if err := c.request(ctx, "POST", "/api/v2/changefeeds/"+s.FeedID+"/resume", map[string]any{}, nil); err != nil {
 		return err
 	}
-	nativeLog("tidb cdc streaming started", "[changefeed="+s.FeedID+"] [incrementalCounters=unavailable]")
+	nativeLog("tidb cdc streaming started", "[changefeed="+s.FeedID+"] [incrementalCounters=sink-metrics]")
 	return watchNativeFeed(ctx, c, t, s)
 }
 

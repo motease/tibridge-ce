@@ -1250,6 +1250,7 @@ func (e *DispatcherManager) runRemoveChangefeedCleanup() error {
 		if err := recoverySink.CleanupRemovedChangefeed(); err != nil {
 			return errors.Trace(err)
 		}
+		metrics.RemoveNativeDML(e.changefeedID)
 	}
 	return nil
 }

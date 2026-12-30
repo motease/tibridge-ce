@@ -85,14 +85,16 @@ type Task struct {
 	ReverseOf         string            `json:"reverse_of,omitempty" public:"identifier"`
 	ReverseGeneration string            `json:"reverse_generation,omitempty"`
 	// The persisted relationship is private. AddedTables is a read-only projection.
-	parentID             string
-	merged               []mergedTable
-	joinRecoveryError    string // startup quarantine only, never persisted
-	pgStreaming          bool   // set only on the copy used for capture preflight
-	existingTargets      []string
-	AddedTables          []AddedTable `json:"added_tables,omitempty"`
-	CanAddTable          bool         `json:"can_add_table,omitempty"`
-	CanRemoveFailedTable bool         `json:"can_remove_failed_table,omitempty"`
+	parentID                string
+	merged                  []mergedTable
+	joinRecoveryError       string // startup quarantine only, never persisted
+	pgStreaming             bool   // set only on the copy used for capture preflight
+	existingTargets         []string
+	AddedTables             []AddedTable `json:"added_tables,omitempty"`
+	CanAddTable             bool         `json:"can_add_table,omitempty"`
+	CanRemoveFailedTable    bool         `json:"can_remove_failed_table,omitempty"`
+	CanEditTargetNames      bool         `json:"can_edit_target_names,omitempty"`
+	CanEditIncrementalStart bool         `json:"can_edit_incremental_start,omitempty"`
 	// Internal creation hint: allocate an automatic quality name under the store lock.
 	qualityDefaultName bool
 	QualityReportID    string                 `json:"quality_report_id,omitempty"`
@@ -593,6 +595,8 @@ func (s *store) createWithBaseline(t Task, origin string, reset bool) (Task, err
 	t.Source.Password, t.Target.Password = "", ""
 	t.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	t.State, t.ResyncPending = "stopped", reset
+	t.CanEditTargetNames = false
+	t.CanEditIncrementalStart = false
 	t.FirstStartedAt, t.LastStartedAt = "", ""
 	t.AutoResume, t.NextRestartAt = false, ""
 	t.StopResult, t.StopRequestedAt = nil, ""

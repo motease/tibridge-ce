@@ -23,6 +23,7 @@ type TaskProcessMetric struct {
 // state comes from the child process, progress and warnings come from its log,
 // and durable progress comes from TiCDC's checkpoint table in TiDB.
 type TaskTelemetry struct {
+	NativeWrites         *NativeWrites                `json:"native_writes,omitempty"`
 	ObjectStatus         ObjectRuntimeReport          `json:"object_status"`
 	TaskID               string                       `json:"task_id" public:"identifier"`
 	Engine               string                       `json:"engine"`
@@ -120,6 +121,7 @@ func (c *Controller) taskTelemetry(ctx context.Context, id string, readCheckpoin
 		}
 	}
 
+	out.NativeWrites = c.store.nativeWrites(task).total
 	if !readCheckpoints {
 		return out, nil
 	}

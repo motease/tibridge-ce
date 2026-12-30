@@ -411,17 +411,25 @@ func tidbTargetTablesCheck(ctx context.Context, target Endpoint, task Task) Chec
 		return check
 	}
 	defer db.Close()
+	checkedNames := checkInitialTargetNames(task)
+	if checkedNames {
+		if names := mappedTargetTablesCheck(ctx, db, task, target.Password); !names.OK {
+			return names
+		}
+	}
 	var failures []structureFailure
 	for _, object := range task.Objects {
-		var count int
-		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?", object.TargetSchema, object.TargetTable).Scan(&count)
-		if err != nil {
-			check.Detail = redactDBError(err, target.Password).Error()
-			return check
-		}
-		if count == 0 {
-			failures = append(failures, structureFailure{object.TargetSchema + "." + object.TargetTable, "缺少目标表"})
-			continue
+		if !checkedNames {
+			var count int
+			err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = ? AND table_name = ?", object.TargetSchema, object.TargetTable).Scan(&count)
+			if err != nil {
+				check.Detail = redactDBError(err, target.Password).Error()
+				return check
+			}
+			if count == 0 {
+				failures = append(failures, structureFailure{object.TargetSchema + "." + object.TargetTable, "缺少目标表"})
+				continue
+			}
 		}
 		if !objectRowKey(object) {
 			continue

@@ -1,4 +1,5 @@
 // Copyright 2026 TenSafe, Inc.
+import type { NativeWrites } from './progress-state';
 export interface ResyncProgress {
   stage: string; detail: string; completed: number; total: number; started_at: string; updated_at: string;
 }
@@ -26,6 +27,7 @@ export interface ObjectSyncResult {
 }
 
 export interface StageProgress {
+  native_writes?: NativeWrites;
   results?: Record<string, ObjectSyncResult>;
   objects: number;
   structure?: { operation: keyof typeof structureOperations; current?: string; checked: number; failed: number; total: number }[];

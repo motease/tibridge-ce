@@ -380,6 +380,7 @@ type ObjectSyncResult struct {
 }
 
 type StageProgress struct {
+	NativeWrites           *NativeWrites               `json:"native_writes,omitempty"`
 	Results                map[string]ObjectSyncResult `json:"results,omitempty"`
 	Structure              []StructureRun              `json:"structure,omitempty"`
 	Objects                int                         `json:"objects"`
@@ -559,6 +560,14 @@ func taskStageProgress(t Task, stats taskLogStats, phases map[string]SyncProgres
 	p.ChangeWritten = sumKindCounter(t, stats.incrementalRows)
 	p.WriteCountersPartial = len(stats.partialWrites) > 0
 	p.WriteCountSince = stats.writeCountSince
+	p.NativeWrites = stats.native.total
+	if v := p.NativeWrites; v != nil {
+		p.ChangeWritten = int64Pointer(v.Rows)
+		if p.WriteCountSince == "" {
+			p.WriteCountSince = stats.native.since
+		}
+		p.WriteCountersPartial = p.WriteCountersPartial || v.Partial
+	}
 	if native.Complete && targetEngine(t) == "tidb" {
 		p.SnapshotWritten = int64Pointer(native.SnapshotRows)
 	}

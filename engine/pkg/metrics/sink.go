@@ -11,6 +11,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// TenSafe TiBridge CE includes downstream changes to this upstream file.
+
 package metrics
 
 import "github.com/prometheus/client_golang/prometheus"
@@ -171,6 +173,7 @@ func initSinkMetrics(registry *prometheus.Registry) {
 	registry.MustRegister(TotalWriteBytesCounter)
 	registry.MustRegister(EventSizeHistogram)
 	registry.MustRegister(ExecDMLEventCounter)
+	registry.MustRegister(&nativeDML)
 	registry.MustRegister(ExecutionErrorCounter)
 
 	// txn sink metrics

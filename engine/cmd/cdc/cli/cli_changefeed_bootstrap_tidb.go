@@ -31,6 +31,7 @@ const bootstrapTiDBCommand = "bootstrap-tidb"
 func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	cfg := tidbbootstrap.Config{Keyspace: common.DefaultKeyspaceName}
 	var errorStuckDuration time.Duration
+	var checkOnly bool
 	var speedFile string
 	var pdURL, sourcePasswordFile, sourceTLS, sourceCA, targetURIFile, mappingFile string
 	cmd := &cobra.Command{
@@ -101,7 +102,11 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 			if err != nil {
 				return errors.ErrExternalSourceFeed.GenWithStackByArgs("connect to native TiCDC; verify --server and its credentials")
 			}
-			result, err := tidbbootstrap.Start(ctx, cfg, pdURL, client, api)
+			run := tidbbootstrap.Start
+			if checkOnly {
+				run = tidbbootstrap.CheckIncremental
+			}
+			result, err := run(ctx, cfg, pdURL, client, api)
 			if err != nil {
 				return externalsource.RedactError(err)
 			}
@@ -115,6 +120,7 @@ func newCmdBootstrapTiDB(f factory.Factory) *cobra.Command {
 	flags.StringVar(&sourcePasswordFile, "source-password-file", "", "file containing the TiDB SQL password")
 	flags.StringVar(&sourceTLS, "source-tls", "", "TiDB SQL TLS mode: verify or unset for local non-TLS")
 	flags.StringVar(&sourceCA, "source-tls-ca", "", "PEM CA file for TiDB SQL TLS verification")
+	flags.BoolVar(&checkOnly, "check-only", false, "validate an incremental baseline without opening state, acquiring a GC lease or creating a feed")
 	flags.BoolVar(&cfg.IncrementalOnly, "incremental-only", false, "use an existing consistent target baseline at --start-ts; verify schema and skip all snapshot writes")
 	flags.StringVar(&speedFile, "snapshot-speed-file", "", "Web task JSON with a live snapshot_speed (low, medium, high)")
 	flags.IntVar(&cfg.SnapshotConcurrency, "snapshot-concurrency", 1, "maximum number of tables to copy concurrently at the fixed start TSO (1-8)")

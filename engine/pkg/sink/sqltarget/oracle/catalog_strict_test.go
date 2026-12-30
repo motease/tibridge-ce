@@ -15,6 +15,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestTargetTableCase(t *testing.T) {
+	names := [][2]string{{"APP", "ORDERS"}, {"APP", "Orders"}}
+	got, err := pick(names[:1], "app", "orders")
+	require.NoError(t, err)
+	require.Equal(t, &names[0], got)
+	got, err = pick(names, "APP", "Orders")
+	require.NoError(t, err)
+	require.Equal(t, &names[1], got)
+	_, err = pick(names, "APP", "orders")
+	require.ErrorContains(t, err, "several tables")
+}
+
 func TestStrictCatalogIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

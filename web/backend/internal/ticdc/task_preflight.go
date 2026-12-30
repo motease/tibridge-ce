@@ -59,7 +59,7 @@ func taskBinaryChecks(ctx context.Context, binary string, task Task) (checks []C
 		if nativeUsesBootstrap(task) {
 			flags := []string{"snapshot-speed-file"}
 			if task.Incremental != nil {
-				flags = []string{"incremental-only"}
+				flags = []string{"incremental-only", "check-only"}
 			}
 			if task.SnapshotConcurrency > 1 {
 				flags = append(flags, "snapshot-concurrency")
@@ -326,6 +326,11 @@ func (r *runner) capturePreflight(ctx context.Context, task Task) (Preflight, er
 		}
 		result.Checks = append(result.Checks, exchangeTargetChecks(ctx, target, task)...)
 		result.Checks = append(result.Checks, quickTargetColumnChecks(ctx, target, task, result.Checks)...)
+	}
+	if nativeTiDBTask(task) && task.Incremental != nil && allChecksPass(result.Checks) {
+		if check := r.nativeIncrementalCheck(ctx, task, source.Password, target.Password, result.TiDBNative); check != nil {
+			result.Checks = append(result.Checks, *check)
+		}
 	}
 	if usesDefaultConversion(task) && allChecksPass(result.Checks) {
 		result.Checks = append(result.Checks, r.targetDefaultCheck(ctx, task, target.Password))

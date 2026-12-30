@@ -86,6 +86,9 @@ func nativeBootstrapFeedMatches(f nativeFeed, s nativeState, t Task) bool {
 		targetEngine(t) == "oracle" && have.Query().Get("oracle-strict") != "true" {
 		return false
 	}
+	if !matchingIncrementalPolicy(have, s.ProtectedSQL) {
+		return false
+	}
 	if s.SinkIdentity != "" && s.SinkIdentity != nativeSinkIdentity(have) {
 		return false
 	}
@@ -319,7 +322,35 @@ func (s nativeState) bootstrapSinkURL(t Task, password string) *url.URL {
 	if s.BootstrapSinkSpeed != nil {
 		t.SnapshotSpeed = *s.BootstrapSinkSpeed
 	}
-	return nativeBootstrapSinkURL(t, password)
+	u := nativeBootstrapSinkURL(t, password)
+	if u != nil && s.ProtectedSQL {
+		if !supportsProtectedSQL(t) {
+			return nil
+		}
+		q := u.Query()
+		q.Set("tibridge-incremental", "true")
+		u.RawQuery = q.Encode()
+	}
+	return u
+}
+
+func supportsProtectedSQL(t Task) bool {
+	switch targetEngine(t) {
+	case "postgres", "mssql", "oracle":
+		return t.Incremental != nil
+	}
+	return false
+}
+
+func matchingIncrementalPolicy(u *url.URL, protected bool) bool {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return false
+	}
+	if protected {
+		return slices.Equal(q["tibridge-incremental"], []string{"true"})
+	}
+	return !q.Has("tibridge-incremental")
 }
 
 func nativeBootstrapStartTS(ctx context.Context, db *sql.DB) (uint64, error) {
@@ -388,11 +419,18 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 		prepare = true
 	} else if err != nil {
 		return err
-	} else if targetTableMode(t) == TargetTableModeManaged && s.ClusterID == cluster {
+	} else if (targetTableMode(t) == TargetTableModeManaged || !s.ProtectedSQL && supportsProtectedSQL(t) && binding.Status.IncrementalSQL) && s.ClusterID == cluster {
 		prepare, err = nativeBootstrapCanRetryDDL(dir, s, t)
 		if err != nil {
 			return err
 		}
+	}
+	// Never change a persisted handoff, including a paused pre-upgrade feed.
+	if prepare {
+		s.ProtectedSQL = supportsProtectedSQL(t) && binding.Status.IncrementalSQL
+	}
+	if s.ProtectedSQL && (!supportsProtectedSQL(t) || !binding.Status.IncrementalSQL) {
+		return errors.New("当前 TiCDC 服务不支持原任务的增量写入保护，请核实服务版本")
 	}
 	if t.Incremental != nil && targetEngine(t) == "tidb" {
 		out, openErr := openTaskTarget(ctx, t, targetPassword)
@@ -497,7 +535,7 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 			nativeLog("tidb native snapshot completed", fmt.Sprintf("[snapshotTS=%d]", s.StartTS))
 		}
 	}
-	nativeLog("tidb cdc streaming started", "[changefeed="+s.FeedID+"] [incrementalCounters=unavailable]")
+	nativeLog("tidb cdc streaming started", "[changefeed="+s.FeedID+"] [incrementalCounters=sink-metrics]")
 	return watchNativeFeed(ctx, c, t, s)
 }
 
@@ -538,15 +576,15 @@ func prepareNativeCrossTarget(ctx context.Context, t Task, dir, binary, password
 }
 
 func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, sourcePassword, targetPassword string, state nativeState) error {
+	return runNativeBootstrapCommand(ctx, t, dir, binary, pd, sourcePassword, targetPassword, state, false)
+}
+
+func runNativeBootstrapCommand(ctx context.Context, t Task, dir, binary, pd, sourcePassword, targetPassword string, state nativeState, checkOnly bool) error {
 	mapping := struct {
 		Tables []nativeBootstrapRoute `json:"tables"`
 	}{nativeBootstrapRoutes(t)}
 	payload, err := json.Marshal(mapping)
 	if err != nil {
-		return err
-	}
-	mappingPath := filepath.Join(dir, "tidb-native-bootstrap-mapping.json")
-	if err := os.WriteFile(mappingPath, payload, 0600); err != nil {
 		return err
 	}
 	sink := state.bootstrapSinkURL(t, targetPassword)
@@ -558,6 +596,14 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 		return err
 	}
 	defer os.RemoveAll(secretDir)
+	workDir := dir
+	if checkOnly {
+		workDir = secretDir
+	}
+	mappingPath := filepath.Join(workDir, "tidb-native-bootstrap-mapping.json")
+	if err := os.WriteFile(mappingPath, payload, 0600); err != nil {
+		return err
+	}
 	secretPath := filepath.Join(secretDir, "target.uri")
 	if err := os.WriteFile(secretPath, []byte(sink.String()), 0640); err != nil {
 		return err
@@ -568,7 +614,7 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 	cmd := exec.CommandContext(ctx, binary, "cli", "--server", t.TiDBCDCAddress, "changefeed", "bootstrap-tidb",
 		"--source-pd", pd, "--source-address", t.Source.Address, "--source-user", t.Source.User,
 		"--source-password-file", filepath.Join(dir, "source.pwd"), "--target-uri-file", secretPath,
-		"--mapping", mappingPath, "--state-file", filepath.Join(dir, nativeBootstrapFile),
+		"--mapping", mappingPath, "--state-file", filepath.Join(workDir, nativeBootstrapFile),
 		"--changefeed-id", state.FeedID, "--start-ts", strconv.FormatUint(state.StartTS, 10))
 	// Preserve the original request across retries, including pre-upgrade
 	// handoffs which used the Engine default and have no stored duration.
@@ -577,6 +623,9 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 	}
 	if t.Incremental != nil {
 		cmd.Args = append(cmd.Args, "--incremental-only")
+		if checkOnly {
+			cmd.Args = append(cmd.Args, "--check-only")
+		}
 	} else {
 		cmd.Args = append(cmd.Args, "--snapshot-speed-file", filepath.Join(dir, "task.json"))
 		cmd.Args = append(cmd.Args, snapshotConcurrencyArgs(t, "snapshot-concurrency")...)
@@ -590,6 +639,9 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 		return err
 	}
 	writer := &redactingLog{file: diagnostics, mirror: os.Stderr, secrets: []string{sourcePassword, targetPassword}}
+	if checkOnly {
+		writer.mirror = nil
+	}
 	cmd.Stderr = writer
 	stdout, err := cmd.Output()
 	if closeErr := writer.Close(); err == nil && closeErr != nil {
@@ -615,4 +667,70 @@ func executeNativeBootstrap(ctx context.Context, t Task, dir, binary, pd, source
 		return errors.New("TiDB 跨库引导返回的交接记录与原任务身份不符")
 	}
 	return nil
+}
+
+// Only a first admission needs historical metadata. A previously handed-off
+// feed must be allowed to resume even after the initial TSO has been GC'd.
+func (r *runner) nativeIncrementalCheck(ctx context.Context, t Task, src, dst string, info *TiDBNativeInfo) *Check {
+	check := &Check{Name: "仅增量表结构与起点"}
+	fail := func(err error) *Check {
+		check.Detail = RedactPublicText(err.Error(), src, dst)
+		return check
+	}
+	if info == nil || info.effectivePD == "" || info.SourceClusterID == 0 {
+		return fail(errors.New("无法核实增量源集群"))
+	}
+	dir := r.store.path(t.ID, "")
+	s, err := readNativeState(filepath.Join(dir, "tidb-native.json"))
+	if err == nil {
+		if !nativeBootstrapStateMatches(dir, s, t) || s.ClusterID != info.SourceClusterID {
+			return fail(errors.New("原增量起点或集群身份已变化"))
+		}
+		if s.ProtectedSQL && !info.incrementalSQL {
+			return fail(errors.New("当前 TiCDC 服务不支持原任务的增量写入保护"))
+		}
+		if nativeBound(s) || s.Generation != nil {
+			return nil
+		}
+		attempted, err := bootstrapCreateAttempted(dir, &s, t)
+		if err != nil {
+			return fail(err)
+		}
+		if attempted {
+			return nil
+		}
+		empty, err := nativeBootstrapCanRetryDDL(dir, s, t)
+		if err != nil {
+			return fail(err)
+		}
+		if empty {
+			s.ProtectedSQL = supportsProtectedSQL(t) && info.incrementalSQL
+		}
+	} else if os.IsNotExist(err) {
+		if t.LastStartedAt != "" {
+			return fail(errors.New("已启动任务缺少原生断点，不能回到初始位点"))
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, nativeBootstrapFile)); !os.IsNotExist(statErr) {
+			return fail(errors.New("缺少与引擎引导状态配对的起点"))
+		}
+		start, err := parseTSO(t.Incremental.Resolved)
+		if err != nil {
+			return fail(err)
+		}
+		s = nativeState{FeedID: t.TiDBChangefeedID, StartTS: start, ClusterID: info.SourceClusterID, ProtectedSQL: supportsProtectedSQL(t) && info.incrementalSQL}
+	} else {
+		return fail(err)
+	}
+	if t.Incremental.Identity != fmt.Sprintf("tidb:%d", s.ClusterID) {
+		return fail(errors.New("增量起点不属于当前 TiDB 源集群"))
+	}
+	if err := checkTiDBRetention(ctx, info.effectivePD, s.StartTS); err != nil {
+		return fail(err)
+	}
+	if err := runNativeBootstrapCommand(ctx, t, dir, r.cdc, info.effectivePD, src, dst, s, true); err != nil {
+		return fail(err)
+	}
+	check.OK = true
+	check.Detail = fmt.Sprintf("已按起点核对 %d 张表的列类型、行键和唯一约束，保留已有数据", len(t.Objects))
+	return check
 }

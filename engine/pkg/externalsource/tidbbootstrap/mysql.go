@@ -272,6 +272,12 @@ func matchesMySQLShape(source, target *mysqlbinlog.Table, names ...string) bool 
 	}
 	for i, src := range source.Columns {
 		dst := target.Columns[i]
+		// MySQL and TiDB resolve column names case-insensitively even when
+		// table names are case-sensitive. Keep catalog and route names intact.
+		if !strings.EqualFold(src.Name, dst.Name) {
+			return false
+		}
+		dst.Name = src.Name
 		if normalizedMySQLColumn(src) != normalizedMySQLColumn(dst) || src.Generated != "" {
 			return false
 		}

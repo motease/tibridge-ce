@@ -39,6 +39,19 @@ var simpleName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // The configured SQL endpoints must stay bound to the same deployment. This
 // first version uses the classic/default keyspace and UTC sessions.
 func Start(ctx context.Context, cfg Config, pdURL string, pd PDClient, api apiv2client.APIV2Interface) (Handoff, error) {
+	return runBootstrap(ctx, cfg, pdURL, pd, api, false)
+}
+
+// CheckIncremental verifies the exact catalog and routing rules used on first
+// start. It never opens the state file, takes a GC lease or creates a feed.
+func CheckIncremental(ctx context.Context, cfg Config, pdURL string, pd PDClient, api apiv2client.APIV2Interface) (Handoff, error) {
+	if !cfg.IncrementalOnly {
+		return Handoff{}, bootstrapConfigError("--check-only requires --incremental-only")
+	}
+	return runBootstrap(ctx, cfg, pdURL, pd, api, true)
+}
+
+func runBootstrap(ctx context.Context, cfg Config, pdURL string, pd PDClient, api apiv2client.APIV2Interface, checkOnly bool) (Handoff, error) {
 	if !kerneltype.IsClassic() || cfg.Keyspace != common.DefaultKeyspaceName {
 		return Handoff{}, bootstrapConfigError("native bootstrap requires classic TiDB and the default keyspace")
 	}
@@ -74,6 +87,12 @@ func Start(ctx context.Context, cfg Config, pdURL string, pd PDClient, api apiv2
 	}
 	if backend != nil {
 		defer backend.Close()
+	}
+	if checkOnly {
+		if err := inspectTables(ctx, cfg, binding, uri, backend); err != nil {
+			return Handoff{}, err
+		}
+		return binding, nil
 	}
 	stateDB, err := openState(cfg.StateFile)
 	if err != nil {
@@ -219,6 +238,9 @@ func verifyNativeSource(ctx context.Context, cfg Config, pdURL string, pd PDClie
 	detail, err := status.Get(ctx)
 	if err != nil || detail == nil || detail.UpstreamID != clusterID {
 		return 0, bootstrapConfigError("TiCDC API is unavailable or does not serve the declared TiDB source cluster")
+	}
+	if cfg.TargetURI.Query().Has("tibridge-incremental") && (!cfg.IncrementalOnly || !detail.SupportsIncrementalSQL) {
+		return 0, bootstrapConfigError("protected SQL writes require incremental-only and a compatible TiCDC server")
 	}
 	if len(targetColumns(cfg.Routes)) != 0 && !detail.SupportsIgnoreTargetColumns {
 		return 0, bootstrapConfigError("source TiCDC does not support downstream-maintained columns")

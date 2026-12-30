@@ -1,4 +1,5 @@
 // Copyright 2026 TenSafe, Inc.
+import { isSyncMetadata } from './object-editor';
 
 // Never convert a TSO, SCN or LSN to a JavaScript number.
 export interface IncrementalStart {
@@ -10,6 +11,7 @@ export interface IncrementalStart {
   resolved?: string;
   identity?: string;
   proof?: string;
+  gc_safe_point?: string;
   resolved_at?: string;
   baseline_confirmed: boolean;
 }
@@ -48,7 +50,7 @@ export interface CutoverObject {
   exchange_type?: unknown;
 }
 
-export function reverseMappings(objects: CutoverObject[]) {
+export function reverseMappings(objects: CutoverObject[], includedMetadata: readonly string[] = []) {
   const seen = new Set<string>();
   return objects.map(o => {
     const [table, schema] = o.source.split('.').reverse();
@@ -60,5 +62,42 @@ export function reverseMappings(objects: CutoverObject[]) {
     }
     seen.add(source);
     return { source, kind: 'table', target_schema: schema, target_table: table };
-  });
+  }).filter((_, index) => !isSyncMetadata(objects[index].source) || includedMetadata.includes(objects[index].source));
+}
+
+export interface ReverseDataSource {
+  id: string;
+  type: string;
+  endpoint: { address: string; user: string };
+  enabled: boolean;
+  password_set: boolean;
+}
+
+export interface ReverseAccount {
+  user: string;
+  password: string;
+  editing: boolean;
+}
+
+export function reverseCredential(id: string | undefined, engine: string, address: string, user: string,
+  sources: ReverseDataSource[], state: 'loading' | 'ready' | 'failed') {
+  if (!id) return 'temporary';
+  if (state !== 'ready') return state;
+  const ds = sources.find(item => item.id === id);
+  if (!ds || !ds.enabled || ds.type !== engine) return 'unavailable';
+  if (!ds.password_set) return 'missing';
+  if (ds.endpoint.address !== address || ds.endpoint.user !== user.trim()) return 'changed';
+  return 'saved';
+}
+
+// Only the server resolves the saved password. Never forward a stale override.
+export function reverseEndpoint<T extends { user: string; password?: string }>(
+  endpoint: T, account: ReverseAccount, mode: ReturnType<typeof reverseCredential>,
+) {
+  const { password: _ignored, ...connection } = endpoint;
+  const user = account.user.trim();
+  if (!user || mode === 'loading' || mode === 'failed' || mode === 'unavailable') return null;
+  if (mode === 'saved' && !account.editing) return { ...connection, user };
+  if (!account.password) return null;
+  return { ...connection, user, password: account.password };
 }

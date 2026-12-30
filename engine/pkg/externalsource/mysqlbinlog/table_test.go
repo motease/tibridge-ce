@@ -3,7 +3,42 @@
 
 package mysqlbinlog
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/stretchr/testify/require"
+)
+
+func TestTargetTableCase(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	for _, test := range []struct {
+		name string
+		both bool
+		want string
+	}{
+		{"orders", false, "Orders"},
+		{"ORDERS", true, "ORDERS"},
+		{"orders", true, ""},
+	} {
+		rows := sqlmock.NewRows([]string{"schema", "table", "type", "rows", "charset"}).
+			AddRow("app", "Orders", "BASE TABLE", 1, "utf8mb4")
+		if test.both {
+			rows.AddRow("app", "ORDERS", "BASE TABLE", 1, "utf8mb4")
+		}
+		mock.ExpectQuery("SELECT t.TABLE_SCHEMA").WithArgs("app", test.name).WillReturnRows(rows)
+		got, _, err := resolveTable(t.Context(), db, "app", test.name)
+		if test.want == "" {
+			require.ErrorContains(t, err, "name one exactly")
+			continue
+		}
+		require.NoError(t, err)
+		require.Equal(t, test.want, got.Name)
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
 
 func TestMySQL57StorageType(t *testing.T) {
 	for typ, want := range map[string]string{

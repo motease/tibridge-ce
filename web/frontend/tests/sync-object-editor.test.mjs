@@ -109,6 +109,29 @@ test('buildSyncObjects reports empty, duplicate target, and unsupported views', 
   assert.throws(() => buildSyncObjects(legacy, 'mysql'), /仅支持普通表/);
 });
 
+test('sync metadata needs individual opt-in, preserving legacy mappings and similar business names', () => {
+  const names = ['external_source_checkpoint', 'external_source_incarnation', 'external_source_mssql_capture',
+    'external_source_row_key_deletes', 'external_source_row_key_gates', 'external_source_watermarks',
+    'external_source_snapshot_progress', 'external_source_oracle_dictionary', 'external_source_write_counters',
+    'ES_SNAPSHOT_PROGRESS'];
+  const metadata = names.map(name => ({name: 'postgres.public.' + name, kind: 'table'}));
+  const business = ['db.external_source_checkpoint_archive', 'external_source_checkpoint.orders']
+    .map(name => ({name, kind: 'table'}));
+  const objects = prepareCatalog([...metadata, ...business], [], 'store');
+  assert.deepEqual(filterCatalogObjects(objects, false).map(o => o.name), business.map(o => o.name));
+  setCatalogSelection(filterCatalogObjects(objects, true), true);
+  assert.equal(objects.filter(o => o.checked).length, business.length);
+  objects[0].checked = true;
+  const saved = buildSyncObjects(objects, 'postgres');
+  assert.equal(saved.length, business.length + 1);
+  const edited = prepareCatalog([...metadata, ...business], saved, 'store');
+  assert.equal(edited[0].checked, true);
+  assert.equal(edited[0].category, 'internal');
+  assert.equal(edited[1].checked, false);
+  setCatalogSelection(edited, false);
+  assert.equal(edited.some(o => o.checked), false);
+});
+
 test('internal catalog objects are hidden by default and keep their explanation', () => {
   const catalog = prepareCatalog(
     [

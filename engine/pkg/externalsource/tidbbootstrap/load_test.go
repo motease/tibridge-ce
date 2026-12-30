@@ -23,7 +23,7 @@ func TestSnapshotEventUsesNativeSourceTypes(t *testing.T) {
 	tbl := &mysqlbinlog.Table{Schema: "app", Name: "orders", Key: []int{0}, Columns: []mysqlbinlog.Column{
 		{Name: "id"}, {Name: "amount"}, {Name: "content"},
 	}}
-	require.NoError(t, sourceShape(tbl, info))
+	require.NoError(t, sourceShape(tbl, info, false))
 	converter := externalsource.NewConverter(externalsource.BinaryRaw)
 	converter.ExactNumbers = true
 	base := externalsource.RowChange{SourceTable: "app.orders", Op: externalsource.OpInsert, After: []externalsource.Column{

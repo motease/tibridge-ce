@@ -7,7 +7,78 @@ import ts from 'typescript';
 
 const source = await readFile(new URL('../src/sync/progress-state.ts', import.meta.url), 'utf8');
 const javascript = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext } }).outputText;
-const { activePipelineIncident, pipelineStatusLabel, currentProgressLabel, recentActivityLabel, telemetryFreshness, reportedSyncRate, workflowTableWrites, workflowTelemetrySince, workflowWorkerCutoff } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+const { activePipelineIncident, pipelineStatusLabel, currentProgressLabel, recentActivityLabel, telemetryFreshness, reportedSyncRate, workflowTableWrites, workflowTelemetrySince, workflowWorkerCutoff,
+  nativeCount, nativeBytes, nativeFrontierLabel, nativeWriteRate, hasNativeBreakdown } = await import(`data:text/javascript;base64,${Buffer.from(javascript).toString('base64')}`);
+
+test('TiCDC distinguishes missing, partial, zero and observed counters', () => {
+  assert.equal(nativeCount(null), '—');
+  assert.equal(nativeCount(-1), '—');
+  assert.equal(nativeCount(0), '0');
+  assert.equal(nativeCount(3, true), '≥ 3');
+  assert.equal(nativeBytes(undefined), '—');
+  assert.equal(nativeBytes(0), '0 B');
+  assert.equal(nativeBytes(1048576, true), '≥ 1 MiB');
+  assert.equal(hasNativeBreakdown({ rows: 1 }), false);
+  assert.equal(hasNativeBreakdown({ rows: 0, inserted_rows: 0, updated_rows: 0, deleted_rows: 0 }), true);
+});
+
+test('the progress table renders each native DML count, retains missing values and keeps snapshot columns for other tasks', async () => {
+  const { createSSRApp } = await import('vue');
+  const { renderToString } = await import('vue/server-renderer');
+  const panel = await readFile(new URL('../src/components/SyncPanel.vue', import.meta.url), 'utf8');
+  const template = panel.match(/class="sync-volume-table">(<table>[\s\S]*?<\/table>)/)[1];
+  const row = { source: 'db.orders', target: 'public.orders', source_rows: 8, target_rows: 8, difference_rows: 0,
+    full_synced_rows: 7, incremental_synced_rows: 6, sync: { tone: 'ok', label: '同步中', warnings: [] } };
+  const render = (native, sample, detailNativeWrites) => renderToString(createSSRApp({
+    template, setup: () => ({
+      selectedTask: { incremental: native }, isNativeCDC: native, snapshotReadRows: undefined, detailNativeWrites,
+      pagedStatisticsObjects: [{ ...row, native_writes: sample }], nativeCount, rowCount: String, writeCountLabel: String,
+      objectIncrementalRows: item => item.incremental_synced_rows, snapshotCompletionLabel: () => '',
+      canRetryTable: () => false, addedBySource: new Map(),
+    }),
+  }));
+  const sample = { inserted_rows: 3, updated_rows: 2, deleted_rows: 1, rows: 6 };
+  const html = await render(true, sample);
+  assert.match(html, /<th>新增<\/th><th>更新<\/th><th>删除<\/th>/);
+  assert.match(html, /<td>3<\/td><td>2<\/td><td>1<\/td><td>6<\/td>/);
+  assert.doesNotMatch(html, /全量累计写入|全量快照读取/);
+  assert.match(await render(true, sample, { table_partial: true }), /<td>≥ 3<\/td>.*<td>≥ 6<\/td>/);
+  assert.match(await render(true, undefined), /(<td>—<\/td>){4}/);
+  const external = await render(false, sample);
+  assert.doesNotMatch(external, /<th>新增<\/th>/);
+  assert.match(external, /全量累计写入.*<td>7<\/td><td>6<\/td>/s);
+});
+
+test('TiCDC rate samples require live workers, a current sample and an active task', () => {
+  const at = '2026-12-30T08:00:00Z';
+  const now = Date.parse(at);
+  const writes = { rows: 23, bytes: 4242, rows_per_second: 0, bytes_per_second: 24, sampled_at: at };
+  const t = { engine: 'tidb', state: 'running', collected_at: at, native_writes: writes, phases: {}, processes: { table: { up: true } } };
+  assert.equal(reportedSyncRate(t, now), 0);
+  assert.equal(nativeWriteRate(t, now, 'bytes_per_second'), 24);
+  assert.equal(reportedSyncRate({ ...t, native_writes: { ...writes, rows_per_second: 0.25, table_partial: true } }, now), 0.25);
+  assert.equal(reportedSyncRate(t, now + 31000), undefined);
+  for (const patch of [
+    { state: 'paused' }, { state: 'stopped' }, { processes: { table: { up: false } } },
+    { pipeline_health: { table: { status: 'blocked' } } },
+    { native_writes: { ...writes, sampled_at: '2026-12-30T07:59:29Z' } },
+    { native_writes: { ...writes, stale: true } }, { native_writes: { rows: 0 } },
+  ]) {
+    assert.equal(reportedSyncRate({ ...t, ...patch }, now), undefined);
+    assert.equal(nativeWriteRate({ ...t, ...patch }, now, 'bytes_per_second'), undefined);
+  }
+});
+
+test('a cached TiCDC frontier cannot claim catch-up after pause or loss of telemetry', () => {
+  const point = { caught_up: true, state: 'normal', observed_at: '2026-12-30T08:00:00Z' };
+  const now = Date.parse(point.observed_at);
+  assert.equal(nativeFrontierLabel(point, 'running', now), '已追平采集位点');
+  assert.equal(nativeFrontierLabel({ ...point, caught_up: false }, 'running', now), '追赶中');
+  assert.equal(nativeFrontierLabel(point, 'paused', now), '已暂停');
+  assert.equal(nativeFrontierLabel(point, 'stopped', now), '已停止');
+  assert.equal(nativeFrontierLabel(point, 'running', now + 31000), '等待更新');
+  assert.equal(nativeFrontierLabel({ ...point, state: 'error' }, 'running', now), '等待更新');
+});
 const drained = { phase: 'writing', written_snapshot_rows: 10012, written_change_rows: 0, inflight_txns: 0, incremental_ready: true, capture_started_at: '2026-10-07T14:12:16Z', recorded_at: '2026-10-07T14:12:19Z' };
 
 test('snapshot tail window is historical activity after capture starts and writes drain', () => {

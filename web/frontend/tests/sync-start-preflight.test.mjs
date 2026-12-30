@@ -23,6 +23,7 @@ function harness(failure = false, preflightStatus = 'failed') {
   const calls = [];
   const context = {
     selectedID: { value: 'task1' }, busy: { value: '' }, error: { value: '' }, detailTab: { value: 'config' },
+    canEditTargetNames: { value: false }, namesErrorTask: { value: '' },
     tasks: { value: [{ id: 'task1', state: 'paused' }] }, recoveryNeedsResync, stopBlocksStart, stopBlockLabel,
     props: { section: 'tasks', routePath: '/sync/tasks/task1/error?from=monitor&range=1h' },
     monitorReturnPath: { value: '' }, historyRange: { value: '1h' }, URLSearchParams, URL, Error,
@@ -120,6 +121,20 @@ test('a failed start opens the existing preflight and reports the operation erro
   context.props.section = 'compare';
   assert.equal(context.taskDetailPath('task1', 'logs'), '/sync/compare/task1/logs');
   assert.deepEqual(paths, ['/sync/tasks/task1/preflight', '/sync/tasks/task1/logs']);
+});
+
+test('only editable target mapping errors offer a name repair shortcut', async () => {
+  for (const [editable, message, expected] of [
+    [true, 'PostgreSQL 目标表：目标库缺少可见的预建普通表', 'task1'],
+    [false, 'PostgreSQL 目标表：目标库缺少可见的预建普通表', ''],
+    [true, '预检超时', ''],
+  ]) {
+    const { context } = harness(true);
+    context.canEditTargetNames.value = editable;
+    context.syncAPI = async () => { throw new Error(message); };
+    await context.runTask('resume');
+    assert.equal(context.namesErrorTask.value, expected);
+  }
 });
 
 test('a failed resume with a passing preflight opens its runtime log', async () => {

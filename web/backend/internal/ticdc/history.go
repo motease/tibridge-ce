@@ -35,6 +35,9 @@ var metricHistoryRanges = map[string]time.Duration{
 // unavailable values distinct from a real zero so gaps remain visible in the
 // chart instead of being reported as healthy zeroes.
 type MetricHistoryPoint struct {
+	IncrementalBytes          *int64   `json:"incremental_bytes,omitempty"`
+	IncrementalBytesPerSecond *float64 `json:"incremental_bytes_per_second,omitempty"`
+
 	CollectorRSSBytes        *float64 `json:"collector_rss_bytes,omitempty"`
 	CollectorCPUPercent      *float64 `json:"collector_cpu_percent,omitempty"`
 	CollectorHeapBytes       *float64 `json:"collector_heap_bytes,omitempty"`
@@ -183,6 +186,12 @@ func (c *Controller) collectMetricHistoryPoint(ctx context.Context, task Task, c
 		}
 		point.ThroughputRowsPerSecond = telemetryThroughput(telemetry)
 		point.IncrementalRowsPerSecond = incrementalWriteRate(telemetry)
+		if n := telemetry.NativeWrites; n != nil && !n.Stale {
+			point.IncrementalBytes = cloneInt64(n.Bytes)
+			if point.IncrementalRowsPerSecond != nil {
+				point.IncrementalBytesPerSecond = cloneFloat64(n.BytesPerSecond)
+			}
+		}
 		sort.Strings(phases)
 		point.Phase = strings.Join(uniqueStrings(phases), ",")
 		point.ProcessTotal = len(telemetry.Processes)
@@ -254,6 +263,9 @@ func latestCheckpointSyncLag(checkpoints []Checkpoint) *float64 {
 
 func telemetryThroughput(telemetry TaskTelemetry) float64 {
 	var throughput float64
+	if _, havePhase := telemetry.Phases["table"]; !havePhase && telemetry.NativeWrites != nil {
+		throughput += livePhaseThroughput(telemetry, "table", SyncProgress{})
+	}
 	for kind, phase := range telemetry.Phases {
 		throughput += livePhaseThroughput(telemetry, kind, phase)
 	}
@@ -264,6 +276,12 @@ func telemetryThroughput(telemetry TaskTelemetry) float64 {
 // left a gap in the task's cumulative write totals.
 func incrementalWriteRate(telemetry TaskTelemetry) *float64 {
 	const kind = "table"
+	if n := telemetry.NativeWrites; n != nil {
+		if telemetry.State != "running" || n.Stale || !telemetry.Processes[kind].Up || telemetry.PipelineHealth[kind].affected() {
+			return nil
+		}
+		return cloneFloat64(n.RowsPerSecond)
+	}
 	phase := telemetry.Phases[kind]
 	age, known := telemetry.ProgressAgeSeconds[kind]
 	if telemetry.State != "running" || !telemetry.Processes[kind].Up ||
@@ -278,6 +296,12 @@ func incrementalWriteRate(telemetry TaskTelemetry) *float64 {
 // Retained progress describes a completed window. A fresh log alone does not
 // mean the task or its writer is still running.
 func livePhaseThroughput(telemetry TaskTelemetry, kind string, phase SyncProgress) float64 {
+	if kind == "table" && telemetry.NativeWrites != nil {
+		if rate := incrementalWriteRate(telemetry); rate != nil {
+			return *rate
+		}
+		return 0
+	}
 	if telemetry.PipelineHealth[kind].affected() {
 		return 0
 	}

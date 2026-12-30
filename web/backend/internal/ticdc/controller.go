@@ -136,7 +136,8 @@ func NewController(binary, dir, prometheus string) (*Controller, error) {
 
 func (c *Controller) Schedule(ctx context.Context) {
 	var workers sync.WaitGroup
-	workers.Add(5)
+	workers.Add(6)
+	go func() { defer workers.Done(); c.scheduleNativeWrites(ctx) }()
 	go func() { defer workers.Done(); c.scheduleJoinCleanup(ctx) }()
 	go func() {
 		defer workers.Done()
@@ -177,6 +178,7 @@ func (c *Controller) List() []Task {
 	tasks := c.store.visibleTasks()
 	for i := range tasks {
 		tasks[i].CanRemoveFailedTable = canReduceFailedScope(tasks[i])
+		tasks[i].CanEditTargetNames = c.runner.canEditTargetNames(tasks[i])
 		tasks[i].Error = c.redactTaskSecrets(tasks[i].ID, tasks[i].Error)
 		tasks[i].LastExitReason = c.redactTaskSecrets(tasks[i].ID, tasks[i].LastExitReason)
 		tasks[i].Compare = c.redactTaskSecrets(tasks[i].ID, tasks[i].Compare)
@@ -196,6 +198,13 @@ func (c *Controller) Get(id string) (Task, bool) {
 		originalCompareScope(&t)
 	}
 	t.CanRemoveFailedTable = canReduceFailedScope(t)
+	t.CanEditTargetNames = c.runner.canEditTargetNames(t)
+	// A local hint for the detail page only. Preview and save both check the
+	// live cluster, absence of the feed and all direction guards independently.
+	if editableStartTask(t) == nil {
+		_, err := editableNativeState(c.store.path(id, ""), t)
+		t.CanEditIncrementalStart = err == nil
+	}
 	t.Error = c.redactTaskSecrets(id, t.Error)
 	t.LastExitReason = c.redactTaskSecrets(id, t.LastExitReason)
 	t.Compare = c.redactTaskSecrets(id, t.Compare)
@@ -572,7 +581,11 @@ func (c *Controller) groupProgress(ctx context.Context, t Task, workers []Task) 
 		}
 		out.include(worker.Objects[0].Source, part)
 	}
-	return map[string]interface{}{"stages": out.stages, "state": t.State, "checkpoints": out.ck, "last_progress": out.last, "phases": out.phases, "snapshot_watch": out.watches, "checkpoint_error": out.message, "object_status": out.runtime, "handoff": out.handoff, "logminer": out.logMiner}, nil
+	var frontier *NativeFrontier
+	if len(workers) == 0 && len(out.ck) == 1 && out.message == "" {
+		frontier = out.ck[0].nativeFrontier
+	}
+	return map[string]interface{}{"native_frontier": frontier, "stages": out.stages, "state": t.State, "checkpoints": out.ck, "last_progress": out.last, "phases": out.phases, "snapshot_watch": out.watches, "checkpoint_error": out.message, "object_status": out.runtime, "handoff": out.handoff, "logminer": out.logMiner}, nil
 }
 
 func (c *Controller) workerProgress(ctx context.Context, t Task) (progressDisplay, error) {

@@ -2,6 +2,18 @@
 export type SyncKind = 'table' | 'view';
 export type CatalogCategory = 'business' | 'internal';
 
+// Match the forward source name, never a schema or a user-defined target
+// alias. Keep this exact list in sync with reverse admission on the server.
+const syncMetadataNames = new Set([
+  'external_source_checkpoint', 'external_source_incarnation', 'external_source_mssql_capture',
+  'external_source_row_key_deletes', 'external_source_row_key_gates', 'external_source_watermarks',
+  'external_source_snapshot_progress', 'external_source_oracle_dictionary', 'external_source_write_counters',
+  'es_snapshot_progress',
+]);
+export function isSyncMetadata(name: string): boolean {
+  return syncMetadataNames.has(name.slice(name.lastIndexOf('.') + 1).toLowerCase());
+}
+
 export interface DiscoveredCatalogObject {
   name: string;
   kind: SyncKind;
@@ -88,9 +100,9 @@ export function prepareCatalog(
   const savedBySource = new Map(saved.map(object => [object.source, object]));
   const merged: Array<DiscoveredCatalogObject & { category: CatalogCategory; selectable: boolean; reason: string }> = discovered.filter(item => item.kind === 'table').map(item => ({
     ...item,
-    category: item.category || 'business',
+    category: isSyncMetadata(item.name) ? 'internal' : item.category || 'business',
     selectable: item.selectable !== false,
-    reason: item.reason || '',
+    reason: item.reason || (isSyncMetadata(item.name) ? '同步内部表，需单独勾选。' : ''),
   }));
   for (const object of saved) {
     if (!merged.some(item => item.name === object.source)) {
@@ -133,7 +145,7 @@ export function filterCatalogObjects(catalog: EditableCatalogObject[], showSyste
 
 export function setCatalogSelection(catalog: EditableCatalogObject[], checked: boolean, viewUnavailable = false) {
   for (const object of catalog) {
-    if (checked && (!object.selectable || (object.kind === 'view' && viewUnavailable))) continue;
+    if (checked && (!object.selectable || isSyncMetadata(object.name) || (object.kind === 'view' && viewUnavailable))) continue;
     object.checked = checked;
   }
 }

@@ -349,6 +349,7 @@ func (c *server) Run(ctx context.Context) error {
 		return errors.Trace(err)
 	}
 
+	metrics.StartNativeDML(config.GetGlobalServerConfig().DataDir)
 	log.Info("server initialized", zap.Any("server", c.info))
 	// Base modules have a longer lifecycle compared to other sub-modules; therefore, their context ought to be set as the parent context for the latter.
 	eg, egctx := errgroup.WithContext(ctx)
@@ -677,6 +678,7 @@ func (c *server) Close() {
 		log.Info("sub base module closed", zap.String("module", nm.Name()))
 	}
 	cleanShutdown = <-preServicesClosed && cleanShutdown
+	metrics.StopNativeDML(cleanShutdown)
 
 	// Publish a durable proof only after all modules have stopped. The compare on
 	// the lease prevents a slow shutdown from recreating an expired capture key.

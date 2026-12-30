@@ -91,6 +91,7 @@ type ddlVerifier struct {
 	dialect             Dialect
 	store               *ddlTsStore
 	forceReplicate      bool
+	incrementalOnly     bool
 }
 
 // verify returns ErrSQLTargetDDLPending while the target does not match the
@@ -194,7 +195,7 @@ func (v *ddlVerifier) checkTableMatches(ctx context.Context, ti *common.TableInf
 	if ti == nil || ti.IsView() || ti.IsSequence() || !ti.IsEligible(v.forceReplicate) {
 		return nil, nil
 	}
-	_, err := buildPlan(ctx, v.dialect, v.db, ti, false, v.ignoreTargetColumns[ti.TableName.Schema+"."+ti.TableName.Table]...)
+	_, err := buildPlan(ctx, v.dialect, v.db, ti, planMode{incrementalOnly: v.incrementalOnly}, v.ignoreTargetColumns[ti.TableName.Schema+"."+ti.TableName.Table]...)
 	if err == nil {
 		return nil, nil
 	}

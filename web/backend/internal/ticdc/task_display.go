@@ -33,6 +33,7 @@ func (out *StageProgress) include(part StageProgress) {
 	}
 	out.SnapshotWritten = totalWrites(out.SnapshotWritten, part.SnapshotWritten)
 	out.ChangeWritten = totalWrites(out.ChangeWritten, part.ChangeWritten)
+	out.NativeWrites = combineNativeWrites(out.NativeWrites, part.NativeWrites)
 	out.WriteCountersPartial = out.WriteCountersPartial || part.WriteCountersPartial
 	out.SnapshotHistoryMissing = out.SnapshotHistoryMissing || part.SnapshotHistoryMissing
 	for source, result := range part.Results {
@@ -76,6 +77,7 @@ func (out *TaskStatistics) include(part TaskStatistics) {
 	}
 	out.FullSyncedRows = totalWrites(out.FullSyncedRows, part.FullSyncedRows)
 	out.IncrementalSyncedRows = totalWrites(out.IncrementalSyncedRows, part.IncrementalSyncedRows)
+	out.NativeWrites = combineNativeWrites(out.NativeWrites, part.NativeWrites)
 	out.WriteCountersPartial = out.WriteCountersPartial || part.WriteCountersPartial
 	out.CountsStale = out.CountsStale || part.CountsStale
 	out.Cached = out.Cached || part.Cached
@@ -220,6 +222,7 @@ func (c *Controller) readGroupTelemetry(ctx context.Context, id string, workers 
 			}
 			includeWorkerMetric(out.SnapshotWatch, part.SnapshotWatch, key)
 		}
+		out.NativeWrites = combineNativeWrites(out.NativeWrites, part.NativeWrites)
 		out.RestartCount += part.RestartCount
 		out.Checkpoints = append(out.Checkpoints, part.Checkpoints...)
 		out.CheckpointError = checkpointMessages(out.CheckpointError, key, part.CheckpointError)

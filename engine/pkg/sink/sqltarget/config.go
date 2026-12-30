@@ -37,6 +37,9 @@ const (
 	paramTimeZone    = "time-zone"
 	paramMaxRetry    = "max-retry"
 	paramDDLPolicy   = "ddl-policy"
+	// IncrementalParam selects the existing-baseline policy for a native
+	// TiDB feed. It must survive the handoff to the independent TiCDC server.
+	IncrementalParam = "tibridge-incremental"
 
 	// DDLPolicyAuto changes the target to follow upstream DDLs.
 	DDLPolicyAuto = "auto"
@@ -75,6 +78,9 @@ type Config struct {
 	// AutoDDL makes the target follow upstream DDLs; without it the sink
 	// waits until the operator has changed the target.
 	AutoDDL bool
+	// IncrementalOnly never resolves a duplicate by deleting a conflicting
+	// target row. Existing feeds retain their original policy.
+	IncrementalOnly bool
 	// OracleStrict rejects identity columns and non-NULL empty values in
 	// the Oracle types covered by the strict dialect.
 	OracleStrict bool
@@ -100,7 +106,18 @@ func NewConfig(sinkURI *url.URL, changefeedID string, opts Options) (*Config, *u
 	if cfg.OracleStrict, err = config.OracleStrictMode(sinkURI); err != nil {
 		return nil, nil, err
 	}
-	query := sinkURI.Query()
+	query, err := url.ParseQuery(sinkURI.RawQuery)
+	if err != nil {
+		return nil, nil, errors.ErrSQLTargetInvalidConfig.GenWithStackByArgs("malformed SQL target query options")
+	}
+	if values, ok := query[IncrementalParam]; ok {
+		if len(values) != 1 || values[0] != "true" || len(query[paramDDLPolicy]) != 1 ||
+			query.Get(paramDDLPolicy) != DDLPolicyManual || opts.CarrierIsTarget {
+			return nil, nil, errors.ErrSQLTargetInvalidConfig.GenWithStackByArgs(
+				IncrementalParam + "=true requires manual DDL and native source types")
+		}
+		cfg.IncrementalOnly = true
+	}
 	if cfg.WorkerCount, err = intParam(query, paramWorkerCount, cfg.WorkerCount, 1, maxWorkerCount); err != nil {
 		return nil, nil, err
 	}
@@ -150,7 +167,7 @@ func NewConfig(sinkURI *url.URL, changefeedID string, opts Options) (*Config, *u
 
 // driverURI removes the parameters TiCDC reads from a sink URI.
 func driverURI(sinkURI *url.URL, query url.Values) *url.URL {
-	for _, key := range []string{paramWorkerCount, paramMaxTxnRow, paramTimeZone, paramMaxRetry, paramDDLPolicy, config.OracleStrictParam} {
+	for _, key := range []string{paramWorkerCount, paramMaxTxnRow, paramTimeZone, paramMaxRetry, paramDDLPolicy, config.OracleStrictParam, IncrementalParam} {
 		query.Del(key)
 	}
 	u := *sinkURI

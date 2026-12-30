@@ -1418,6 +1418,19 @@ func (m *Maintainer) pushEvent(event *Event) {
 	m.eventCh.In() <- filteredEvent
 }
 
+// ReplicationResolvedTS returns the maintained dispatcher watermark, not the
+// initial checkpoint used while bootstrapping the maintainer.
+func (m *Maintainer) ReplicationResolvedTS() uint64 {
+	if !m.initialized.Load() {
+		return 0
+	}
+	watermark := m.getWatermark()
+	if watermark.ResolvedTs <= m.startCheckpointTs || watermark.ResolvedTs == math.MaxUint64 {
+		return 0
+	}
+	return watermark.ResolvedTs
+}
+
 func (m *Maintainer) getWatermark() heartbeatpb.Watermark {
 	m.watermark.mu.RLock()
 	defer m.watermark.mu.RUnlock()

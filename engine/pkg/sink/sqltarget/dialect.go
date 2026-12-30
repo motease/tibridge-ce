@@ -56,9 +56,11 @@ type TargetColumn struct {
 	HasDefault bool
 	// Generated marks a column the target computes.
 	Generated bool
-	// Identity marks a column that rejects explicit values unless the
-	// insert overrides it.
+	// Identity marks a target-managed identity column.
 	Identity bool
+	// IdentityByDefault allows explicit PostgreSQL identity values without
+	// overriding ALWAYS. Keep older snapshot shape digests unchanged.
+	IdentityByDefault bool `json:"-"`
 	// HexBytes marks a text column that holds binary values (Type) as
 	// lowercase hex: a key of a YashanDB target, which indexes no binary
 	// column.

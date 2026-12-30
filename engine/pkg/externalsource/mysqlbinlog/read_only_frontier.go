@@ -187,7 +187,7 @@ func sampleReadOnlySnapshotHigh(ctx context.Context, cfg Config, frontier *readO
 		err = checkCheckpointServer(cfg.ServerUUID, server)
 	}
 	var file string
-	var offset uint32
+	var offset uint64
 	if err == nil {
 		file, offset, err = BinlogPosition(ctx, conn)
 	}

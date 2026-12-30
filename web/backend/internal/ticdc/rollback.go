@@ -110,7 +110,7 @@ func (c *Controller) RollbackCheck(ctx context.Context, id string, input Rollbac
 	if t.ReverseOf == "" || t.Incremental == nil || t.Engine != "tidb" {
 		return p, errors.New("请在关联的反向增量任务中执行回退检查")
 	}
-	forward, ok := c.store.get(t.ReverseOf)
+	forward, workers, ok := c.store.groupSnapshot(t.ReverseOf)
 	if !ok {
 		return p, errors.New("未找到关联的正向任务")
 	}
@@ -154,7 +154,7 @@ func (c *Controller) RollbackCheck(ctx context.Context, id string, input Rollbac
 		p.FenceAt = fence.CapturedAt
 	}
 	p.check("停写位点有效", validStop, "")
-	p.check("正向代际与反向映射一致", validateReverse(t, forward) == nil, forward.ID)
+	p.check("正向代际与反向映射一致", len(workers) == 0 && validateReverse(t, forward) == nil, forward.ID)
 	if targetEngine(t) == "oracle" {
 		c.checkRollbackSequences(ctx, t, input, &p)
 	}

@@ -201,6 +201,9 @@ func ClassifyError(err error) error {
 
 // Config configures a SQL Server source.
 type Config struct {
+	LiveJoin    *externalsource.TableJoin
+	joined      map[*Table]LSN
+	joinPublish bool
 	// DB queries the source database. Reading a window opens a result set
 	// per captured table at once: the pool must allow that many connections
 	// (Open sets it up).
@@ -349,8 +352,22 @@ func Run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 			return err
 		}
 	}
-	if err := checkValidity(ctx, cfg.DB, cfg.Tables, pos.lsn); err != nil {
+	if cfg.LiveJoin.Worker() && len(cfg.RowKeyTables) > 0 {
+		cfg.LiveJoin = nil
+	}
+	if err := cfg.restoreJoined(pos.lsn); err != nil {
 		return err
+	}
+	if len(cfg.joined) == 0 {
+		if err := checkValidity(ctx, cfg.DB, cfg.Tables, pos.lsn); err != nil {
+			return err
+		}
+	} else {
+		for _, t := range cfg.Tables {
+			if err := checkValidity(ctx, cfg.DB, []*Table{t}, cfg.joinFrom(t, pos.lsn)); err != nil {
+				return err
+			}
+		}
 	}
 	if err := cfg.loadGates(ctx); err != nil {
 		return err

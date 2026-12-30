@@ -96,7 +96,14 @@ func prepareIsolatedObject(ctx context.Context, o *Options, ext Extension, mappi
 	if !ok {
 		return "mapping", isolationError("cannot resolve object " + r.Source)
 	}
-	if _, err = newTableSource(o, target).Get(ctx, rule.TargetSchema, rule.TargetTable); err != nil {
+	table, err := newTableSource(o, target).Get(ctx, rule.TargetSchema, rule.TargetTable)
+	if err != nil {
+		return "target", err
+	}
+	if table == nil {
+		return "target", isolationError("missing destination for " + r.Source)
+	}
+	if err = rule.ValidateTargetContext(ctx, table); err != nil {
 		return "target", err
 	}
 	env := &Env{Options: o, Oracle: source, Target: target, Mapping: &one, Router: router, NewCapture: !hasCheckpoint}
@@ -158,6 +165,12 @@ func runIsolationWorker(ctx context.Context, o *Options, ext Extension) error {
 			}
 		}
 	}()
+	if o.ObjectStateFile != "" && os.Getenv("TIBRIDGE_JOIN_ROOT") != "" {
+		o.detachedJoins, err = readDetachedJoins(o.ObjectStateFile)
+		if err != nil {
+			return err
+		}
+	}
 	return Run(ctx, o, ext)
 }
 

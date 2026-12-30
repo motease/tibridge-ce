@@ -81,6 +81,7 @@ func ClassifyError(err error) error {
 
 // Config configures a logical replication source.
 type Config struct {
+	LiveJoin *LiveJoin
 	// ConsistentSnapshot imports one exported snapshot for every initial object.
 	ConsistentSnapshot bool
 	// SnapshotStartTimeout bounds DDL guards, export/import and reader setup,
@@ -370,6 +371,27 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 	asm.ddlPrefix = cfg.DDLPrefix
 	asm.completeBytes = cfg.CompleteTxnBytes
 	asm.validateRelation = cfg.ValidateRelation
+	var live *liveStream
+	if cfg.LiveJoin != nil {
+		asm.ignored = make(map[uint32]uint64)
+		joinCtx, stop := context.WithCancel(ctx)
+		live, err = newLiveStream(joinCtx, &cfg, asm)
+		if err != nil {
+			stop()
+			return err
+		}
+		defer func() {
+			stop()
+			if live.done != nil {
+				<-live.done
+			}
+		}()
+		if live.config.Worker != "" {
+			cfg.StatusInterval = min(cfg.StatusInterval, time.Second)
+		} else {
+			asm.firstChange = func(oid uint32) error { return live.firstChange(&cfg, asm, oid) }
+		}
+	}
 	var (
 		confirmed     pglogrepl.LSN
 		nextStatus    time.Time
@@ -438,6 +460,14 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 			nextCheck = time.Now().Add(tableCheckInterval)
 		}
 		deadline, ticking := nextStatus, false
+		if live != nil && asm.txn == nil {
+			if err := live.tick(&cfg, asm, durable); err != nil {
+				return err
+			}
+			if live.next.Before(deadline) {
+				deadline = live.next
+			}
+		}
 		if !heldSince.IsZero() && asm.txn == nil {
 			if due := heldSince.Add(flushDelay); due.Before(deadline) {
 				deadline, ticking = due, true
@@ -530,6 +560,11 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 					}
 					continue
 				}
+				if live != nil {
+					if err := live.beforeApply(txn); err != nil {
+						return err
+					}
+				}
 				if err := readLargeObjects(ctx, catalog, cfg, txn); err != nil {
 					return err
 				}
@@ -538,6 +573,11 @@ func stream(ctx context.Context, cfg Config, catalog *pgconn.PgConn, baseTypes m
 				}
 				if _, err := sink.Apply(ctx, txn); err != nil {
 					return err
+				}
+				if live != nil && live.config.Worker != "" {
+					if err := live.settle(ctx, &cfg, asm, durable); err != nil {
+						return err
+					}
 				}
 				if sink.Watermark().CommitSeq < txn.CommitSeq {
 					if heldSince.IsZero() {

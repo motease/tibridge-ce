@@ -8,7 +8,7 @@ import SyncIncrementalStart from './SyncIncrementalStart.vue';
 interface Endpoint { address: string; user: string; database?: string; service?: string; pdb_service?: string }
 interface Task {
   id: string; name: string; engine: string; target_engine?: string; state: string; auto_resume?: boolean;
-  reverse_of?: string; source: Endpoint; target: Endpoint; objects: CutoverObject[];
+  reverse_of?: string; source: Endpoint; target: Endpoint; objects: CutoverObject[]; added_tables?: unknown[];
   source_data_source_id?: string; target_data_source_id?: string; last_compared_at?: string;
   compare?: string; last_started_at?: string;
 }
@@ -129,6 +129,7 @@ function download() {
       <h3>创建反向增量任务</h3>
       <p>先隔离业务写入，核对两端数据并暂停正向。反向任务保留原表，从 TiDB 切换位点开始回写。正反向不能同时运行。</p>
       <p v-if="!forwardStopped" class="blocked">请先运行正向任务，追平后暂停或停止，并关闭自动重启。</p>
+      <p v-else-if="task.added_tables?.length" class="blocked">正向任务仍有未完成交接的新增表，请先完成交接并重新核对反向映射</p>
       <p v-else-if="mappings.error" class="blocked">{{ mappings.error }}</p>
       <template v-else>
         <p>{{ task.target.address }} → {{ task.source.address }}</p>

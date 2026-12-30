@@ -33,6 +33,7 @@ type scnOwner interface {
 }
 
 type runner struct {
+	finishJoin      func(Task) error
 	hotOwner        scnOwner
 	scnExecutable   string
 	scnSlots        chan struct{}
@@ -40,6 +41,7 @@ type runner struct {
 	store           *store
 	cdc             string
 	processes       map[string]map[string]*exec.Cmd
+	nativePauses    map[string]*nativePause
 	stopping        map[string]bool
 	pausing         map[string]bool
 	shuttingDown    map[string]bool
@@ -101,6 +103,7 @@ func cloneObjects(objects []Object) []Object {
 		cloned[i] = object
 		cloned[i].ExchangeType = cloneExchangeType(object.ExchangeType)
 		cloned[i].Key = append([]string(nil), object.Key...)
+		cloned[i].SnapshotKey = append([]string(nil), object.SnapshotKey...)
 		cloned[i].IgnoreColumns = append([]string(nil), object.IgnoreColumns...)
 		cloned[i].IgnoreTargetColumns = append([]string(nil), object.IgnoreTargetColumns...)
 
@@ -909,13 +912,16 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 	if r.comparing[id] {
 		return errTaskCompareInProgress
 	}
+	if !r.tableParentActive(t) {
+		return errors.New("原任务已停止，新增表未启动")
+	}
 	// Preflight may take minutes. Recheck before clearing persisted PIDs or
 	// launching anything; another service's surviving applier must still block.
 	if err := r.requireNoResidualProcesses(t); err != nil {
 		return err
 	}
 	for _, kind := range kinds(t) {
-		data, err := mapping(t, kind)
+		data, err := captureMapping(t, kind)
 		if err != nil {
 			return err
 		}
@@ -966,6 +972,11 @@ func (r *runner) startAttempt(id string, automatic bool) (retErr error) {
 		}
 		if err := r.attachSourceState(t, cmd); err != nil {
 			return err
+		}
+		if kind == "table" {
+			if err := r.store.attachLiveJoin(t, cmd); err != nil {
+				return err
+			}
 		}
 		logfile, err := os.OpenFile(r.store.path(id, kind+".log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 		if err != nil {
@@ -1044,6 +1055,12 @@ func (r *runner) reserveStart(id string) (Task, error) {
 	t, ok := r.store.get(id)
 	if !ok {
 		return Task{}, os.ErrNotExist
+	}
+	if t.joinRecoveryError != "" {
+		return Task{}, errors.New(t.joinRecoveryError)
+	}
+	if !r.tableParentActive(t) {
+		return Task{}, errors.New("原任务未运行，不能启动新增表")
 	}
 	if t.SCNSync != nil && t.SCNSync.Mode == "result" {
 		return Task{}, errors.New("任务已使用 SCN 结果同步，请使用手动补差或智能同步继续；重新全量会清除该基线")
@@ -1177,6 +1194,27 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 		cancel()
 		r.mu.Lock()
 	}
+	if task, ok := r.store.get(id); ok && nativeTiDBTask(task) {
+		if task.parentID == "" {
+			r.detachNativeMonitors(task)
+		} else if err == nil && r.acceptNativeMonitor(task, cmd.Process.Pid) {
+			delete(r.processes, id)
+			return
+		}
+	}
+	if w, ok := r.store.get(id); ok && r.finishJoin != nil && r.store.hasJoined(w) {
+		if joinErr := r.finishJoin(w); joinErr == nil {
+			delete(r.processes, id)
+			delete(r.stopping, id)
+			delete(r.pausing, id)
+			delete(r.shuttingDown, id)
+			delete(r.failures, id)
+			delete(r.stopMethods, id)
+			return
+		} else {
+			err = joinErr
+		}
+	}
 	stopped := r.stopping[id] || r.pausing[id] || r.shuttingDown[id]
 	var stopResult *StopResult
 	if r.stopping[id] || r.pausing[id] {
@@ -1203,6 +1241,8 @@ func (r *runner) wait(id, kind string, cmd *exec.Cmd) {
 			r.failures[id] = "本地数据文件导入失败：" + offlineFailure
 		} else if strings.Contains(correctionFailure, structureFailureTitle) {
 			r.failures[id] = correctionFailure
+		} else if strings.Contains(correctionFailure, "Binlog prefix ") {
+			r.failures[id] = kind + ": " + correctionFailure + "；已停止自动重试，请保留断点并核对源库增量日志"
 		} else if correctionFailure != "" {
 			r.failures[id] = kind + ": " + correctionFailure + "；请修正任务配置或目标表后手动开启，已停止自动重试"
 		} else if err != nil {
@@ -1333,11 +1373,23 @@ func (r *runner) stopAs(id string, pause bool) error {
 		return os.ErrNotExist
 	}
 	if nativeTiDBTask(task) && (!nativeUsesBootstrap(task) || len(r.processes[id]) == 0) {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := pauseTiDBTask(ctx, task, r.store.path(id, "tidb-native.json")); err != nil {
+		if err := r.pauseNativeLocked(task); err != nil {
 			return err
 		}
+		// The monitor may have exited while the HTTP request was in flight.
+		task, ok = r.store.get(id)
+		if !ok {
+			return os.ErrNotExist
+		}
+	}
+	if nativeAttached(task) {
+		return r.store.update(id, func(t *Task) error {
+			t.State, t.AutoResume = "stopped", false
+			if pause {
+				t.State = "paused"
+			}
+			return nil
+		})
 	}
 	remaining, inspectErr := r.residualTaskPIDs(task)
 	if inspectErr != nil {
@@ -1365,7 +1417,7 @@ func (r *runner) stopAs(id string, pause bool) error {
 	if len(ps) == 0 {
 		// A failed process can still have an automatic restart pending.
 		// Stopping it must cancel that intent even when no PID remains.
-		if (!pause || nativeTiDBTask(task) && nativeUsesBootstrap(task)) && (task.State == "failed" || task.State == "interrupted") {
+		if (!pause || nativeTiDBTask(task)) && (task.State == "failed" || task.State == "interrupted") {
 			if r.preflight[id] || r.restarting[id] {
 				return errors.New("任务正在恢复，请稍后再停止")
 			}
@@ -1954,9 +2006,10 @@ func (r *runner) updateCompareSchedule(id string, config CompareScheduleConfig) 
 		return Task{}, err
 	}
 	now := time.Now()
+	workers := r.store.tableWorkers(id)
 	err := r.store.update(id, func(task *Task) error {
 		if config.CompareFilters != nil {
-			if err := validateCompareFilters(*task, *config.CompareFilters); err != nil {
+			if err := validateCompareFilters(withTableWorkers(*task, workers), *config.CompareFilters); err != nil {
 				return err
 			}
 			task.CompareFilters = cloneCompareFilters(*config.CompareFilters)
@@ -2288,6 +2341,13 @@ func (r *runner) compareWithTrigger(id, trigger string, fix bool, requested []Co
 	if fix && t.SCNSync != nil && t.SCNSync.Mode == "result" {
 		return errors.New("任务已使用 SCN 结果基线，请使用 SCN 补差修复目标")
 	}
+	workers := r.store.tableWorkers(id)
+	if len(workers) > 0 && fix {
+		originalCompareScope(&t)
+		requested = t.LastCompareObjects
+	}
+	parent := t
+	t = withTableWorkers(t, workers)
 	if fix && t.LastCompareSelection != nil {
 		t.CompareFilters = cloneCompareFilters(t.LastCompareSelection.Filters)
 		t.CompareFrom, t.CompareTo, t.CompareRecentDays = t.LastCompareSelection.From, t.LastCompareSelection.To, 0
@@ -2298,19 +2358,14 @@ func (r *runner) compareWithTrigger(id, trigger string, fix bool, requested []Co
 		return err
 	}
 	if fix {
-		if err := r.requireTargetAvailable(compareTask); err != nil {
-			return err
-		}
 		if t.State != "running" && t.State != "paused" && t.State != "stopped" && t.State != "completed" {
 			return errors.New("仅支持运行中、已暂停、已停止或全量已完成的任务执行差异修复")
 		}
 		if t.Compare != "different" {
 			return errors.New("最近一次校验未确认数据差异，请先执行数据校验")
 		}
-		if t.State != "running" {
-			if err := r.requireNoResidualProcesses(t); err != nil {
-				return fmt.Errorf("差异修复尚未开始: %w", err)
-			}
+		if err := r.checkRepairWriters(parent, workers, compareTask.Objects); err != nil {
+			return err
 		}
 	}
 	started := time.Now().UTC()
@@ -2327,6 +2382,7 @@ func (r *runner) compareWithTrigger(id, trigger string, fix bool, requested []Co
 			return err
 		}
 	}
+	allObjects := len(compareTask.Objects) == len(t.Objects)
 	if err := r.store.update(id, func(t *Task) error {
 		if fix {
 			t.Compare = "repairing"
@@ -2338,7 +2394,7 @@ func (r *runner) compareWithTrigger(id, trigger string, fix bool, requested []Co
 		t.CompareCompletedKinds = 0
 		t.CompareTotalKinds = len(compareKinds)
 		t.CompareObjects = compareObjectRefs(compareTask.Objects)
-		if len(compareTask.Objects) == len(t.Objects) {
+		if allObjects && len(workers) == 0 {
 			t.CompareObjects = nil
 		}
 		t.LastCompareSelection = &CompareSelection{Filters: cloneCompareFilters(compareTask.CompareFilters), From: compareTask.CompareFrom, To: compareTask.CompareTo}
@@ -2448,7 +2504,7 @@ func (r *runner) compareWithTrigger(id, trigger string, fix bool, requested []Co
 			t.CompareObjects = nil
 			t.LastComparedAt = finished.UTC().Format(time.RFC3339)
 			t.CompareScope, t.LastCompareScope = "", scope
-			if !fix && !hasCompareFilters(compareTask) && scope == CompareScopeFull && len(t.LastCompareObjects) == 0 && !strings.HasPrefix(result, "failed") {
+			if !fix && !hasCompareFilters(compareTask) && scope == CompareScopeFull && allObjects && !strings.HasPrefix(result, "failed") {
 				t.LastFullComparedAt = t.LastComparedAt
 			}
 			if t.CompareIntervalMinutes > 0 {
@@ -2532,6 +2588,10 @@ func (r *runner) schedule(ctx context.Context) {
 					}
 					r.mu.Unlock()
 				}
+				if nativeAttached(t) {
+					r.checkNativeMonitor(t)
+					continue
+				}
 				if r.restartDue(t) {
 					r.queueRestart(t.ID)
 					continue
@@ -2554,8 +2614,21 @@ func (r *runner) schedule(ctx context.Context) {
 	}
 }
 
+func (r *runner) tableParentActive(t Task) bool {
+	if t.parentID == "" {
+		return true
+	}
+	parent, ok := r.store.get(t.parentID)
+	return ok && parent.parentID == "" && parent.State == "running"
+}
+
 func (r *runner) resumeInterrupted() {
-	for _, task := range r.store.list() {
+	tasks := r.store.list()
+	sort.SliceStable(tasks, func(i, j int) bool { return tasks[i].parentID == "" && tasks[j].parentID != "" })
+	for _, task := range tasks {
+		if !r.tableParentActive(task) {
+			continue
+		}
 		if r.reconcileSCNResultWorker(task) {
 			continue
 		}
@@ -2568,7 +2641,7 @@ func (r *runner) resumeInterrupted() {
 }
 
 func (r *runner) restartDue(task Task) bool {
-	if !task.KeepAlive || !task.AutoResume || (task.State != "failed" && task.State != "interrupted") {
+	if !task.KeepAlive || !task.AutoResume || !r.tableParentActive(task) || (task.State != "failed" && task.State != "interrupted") {
 		return false
 	}
 	if task.State == "failed" && (needsTaskCorrection(task.LastExitReason) || needsTaskCorrection(task.Error)) {

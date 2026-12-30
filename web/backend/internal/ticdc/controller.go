@@ -29,6 +29,7 @@ type Controller struct {
 	qualityTaskOpenDB  func(context.Context, string, Endpoint, time.Duration) (*sql.DB, error)
 	store              *store
 	dataSources        *dataSourceStore
+	groupOperations    sync.Map
 	dataSourceRefMu    sync.Mutex
 	captureMu          sync.Mutex
 	runner             *runner
@@ -120,6 +121,10 @@ func NewController(binary, dir, prometheus string) (*Controller, error) {
 	c := &Controller{store: s, dataSources: dataSources, runner: newRunner(s, absoluteBinary), ownership: ownership, prometheus: configuredURL, oracleMetrics: oracleMetrics, statisticsRun: make(map[string]chan struct{}), statistics: make(map[string]TaskStatistics), statisticsAt: make(map[string]time.Time), client: &http.Client{Timeout: 8 * time.Second, Transport: prometheusTransport(), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, resyncChallenges: make(map[string]resyncChallenge), resyncNow: time.Now}
 	s.initializeCheckpoint = initializeTaskCheckpoint
 	c.runner.configureSharedCapture(c)
+	c.runner.finishJoin = c.finishJoin
+	if err := c.recoverJoins(); err != nil {
+		log.Printf("isolated tasks with incomplete table handoffs: %v", err)
+	}
 
 	if err := c.initializeEditionRuntime(absoluteDir); err != nil {
 		return nil, err
@@ -131,7 +136,8 @@ func NewController(binary, dir, prometheus string) (*Controller, error) {
 
 func (c *Controller) Schedule(ctx context.Context) {
 	var workers sync.WaitGroup
-	workers.Add(4)
+	workers.Add(5)
+	go func() { defer workers.Done(); c.scheduleJoinCleanup(ctx) }()
 	go func() {
 		defer workers.Done()
 		// Old, never-started tasks may have an uninitialized target.
@@ -168,7 +174,7 @@ func (c *Controller) Close() error {
 	return c.ownership.close()
 }
 func (c *Controller) List() []Task {
-	tasks := c.store.list()
+	tasks := c.store.visibleTasks()
 	for i := range tasks {
 		tasks[i].CanRemoveFailedTable = canReduceFailedScope(tasks[i])
 		tasks[i].Error = c.redactTaskSecrets(tasks[i].ID, tasks[i].Error)
@@ -178,14 +184,22 @@ func (c *Controller) List() []Task {
 	return tasks
 }
 func (c *Controller) Get(id string) (Task, bool) {
-	t, ok := c.store.get(id)
-	if ok {
-		t.CanRemoveFailedTable = canReduceFailedScope(t)
-		t.Error = c.redactTaskSecrets(id, t.Error)
-		t.LastExitReason = c.redactTaskSecrets(id, t.LastExitReason)
-		t.Compare = c.redactTaskSecrets(id, t.Compare)
+	t, workers, ok := c.store.groupSnapshot(id)
+	if !ok || t.parentID != "" {
+		return Task{}, false
 	}
-	return t, ok
+	t.CanAddTable = canAddTable(t)
+	for _, child := range workers {
+		t.AddedTables = append(t.AddedTables, c.tableStatus(child))
+	}
+	if len(t.AddedTables) > 0 {
+		originalCompareScope(&t)
+	}
+	t.CanRemoveFailedTable = canReduceFailedScope(t)
+	t.Error = c.redactTaskSecrets(id, t.Error)
+	t.LastExitReason = c.redactTaskSecrets(id, t.LastExitReason)
+	t.Compare = c.redactTaskSecrets(id, t.Compare)
+	return t, true
 }
 func (c *Controller) Create(t Task) (Task, error) {
 	c.dataSourceRefMu.Lock()
@@ -217,10 +231,11 @@ func (c *Controller) Create(t Task) (Task, error) {
 func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Task, error) {
 	c.dataSourceRefMu.Lock()
 	defer c.dataSourceRefMu.Unlock()
-	source, ok := c.store.get(sourceID)
-	if !ok {
+	source, workers, ok := c.store.groupSnapshot(sourceID)
+	if !ok || source.parentID != "" {
 		return Task{}, os.ErrNotExist
 	}
+	source = withTableWorkers(source, workers)
 	if err := c.validateTaskDataSourceReferences(source); err != nil {
 		return Task{}, err
 	}
@@ -238,7 +253,7 @@ func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Tas
 		SourceDataSourceID: source.SourceDataSourceID, TargetDataSourceID: source.TargetDataSourceID,
 		MySQLFailoverServerUUIDs: source.MySQLFailoverServerUUIDs,
 		PGOrderedCommit:          source.PGOrderedCommit,
-		Source:                   source.Source, Target: source.Target, TestOnly: true,
+		Source:                   source.Source, Target: source.Target, TargetEngine: source.TargetEngine, TestOnly: true,
 		CompareIntervalMinutes: 0, ExactNumbers: source.ExactNumbers,
 		ErrorStuckMinutes: source.ErrorStuckMinutes, SnapshotSpeed: source.SnapshotSpeed, SnapshotConcurrency: source.SnapshotConcurrency, SnapshotSliceRows: source.SnapshotSliceRows, SchemaRecovery: source.SchemaRecovery,
 		SchemaRecoveryTarget: source.SchemaRecoveryTarget, SchemaRecoveryFallback: source.SchemaRecoveryFallback, SelfHealIntervalMin: source.SelfHealIntervalMin, SelfHealMode: source.SelfHealMode,
@@ -252,17 +267,9 @@ func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Tas
 	}
 	clone.Source.Password = string(sourcePassword)
 	clone.Target.Password = string(targetPassword)
-	clone.Objects = make([]Object, len(source.Objects))
-	for index, object := range source.Objects {
-		clone.Objects[index] = object
-		clone.Objects[index].ExchangeType = cloneExchangeType(object.ExchangeType)
-		clone.Objects[index].TargetSchema = config.TargetSchema
-		clone.Objects[index].Key = append([]string(nil), object.Key...)
-		clone.Objects[index].IgnoreColumns = append([]string(nil), object.IgnoreColumns...)
-		clone.Objects[index].IgnoreTargetColumns = append([]string(nil), object.IgnoreTargetColumns...)
-
-		clone.Objects[index].Columns = cloneLabels(object.Columns)
-		clone.Objects[index].ColumnTypes = cloneLabels(object.ColumnTypes)
+	clone.Objects = cloneObjects(source.Objects)
+	for i := range clone.Objects {
+		clone.Objects[i].TargetSchema = config.TargetSchema
 	}
 	return c.store.create(clone)
 }
@@ -270,10 +277,11 @@ func (c *Controller) CloneTestTask(sourceID string, config TestCloneConfig) (Tas
 func (c *Controller) CloneTask(sourceID string, config CloneTaskConfig) (Task, error) {
 	c.dataSourceRefMu.Lock()
 	defer c.dataSourceRefMu.Unlock()
-	source, ok := c.store.get(sourceID)
-	if !ok {
+	source, workers, ok := c.store.groupSnapshot(sourceID)
+	if !ok || source.parentID != "" {
 		return Task{}, os.ErrNotExist
 	}
+	source = withTableWorkers(source, workers)
 	if err := c.validateTaskDataSourceReferences(source); err != nil {
 		return Task{}, err
 	}
@@ -299,33 +307,33 @@ func (c *Controller) CloneTask(sourceID string, config CloneTaskConfig) (Task, e
 	clone.CompareStartedAt, clone.CompareCurrentKind, clone.CompareCompletedKinds, clone.CompareTotalKinds = "", "", 0, 0
 	clone.LastComparedAt, clone.LastCompareTrigger, clone.NextCompareAt = "", "", ""
 	clone.CompareObjects, clone.LastCompareObjects = nil, nil
+	clone.LastCompareSelection = nil
+	clone.CompareScope, clone.LastCompareScope, clone.LastFullComparedAt = "", "", ""
 	clone.TestOnly = source.TestOnly
 	clone.AutoResume = false
 	clone.PprofKind, clone.PprofAddr = "", ""
 	clone.Source.Password = string(sourcePassword)
 	clone.Target.Password = string(targetPassword)
 	objects := source.Objects
-	configurationChanged := len(config.Objects) > 0
+	configurationChanged := len(config.Objects) > 0 || len(workers) > 0 || len(source.existingTargets) > 0
 	if len(config.Objects) > 0 {
 		objects = config.Objects
 	}
-	clone.Objects = make([]Object, len(objects))
-	for index, object := range objects {
-		clone.Objects[index] = object
-		clone.Objects[index].ExchangeType = cloneExchangeType(object.ExchangeType)
-		if strings.TrimSpace(config.TargetSchema) != "" {
-			if !strings.EqualFold(object.TargetSchema, strings.TrimSpace(config.TargetSchema)) {
+	clone.Objects = cloneObjects(objects)
+	clone.CompareFilters = make(map[string][]CompareFilter)
+	schema := strings.TrimSpace(config.TargetSchema)
+	for i, object := range objects {
+		if schema != "" {
+			if !strings.EqualFold(object.TargetSchema, schema) {
 				configurationChanged = true
 			}
-			clone.Objects[index].TargetSchema = strings.TrimSpace(config.TargetSchema)
+			clone.Objects[i].TargetSchema = schema
 		}
-		clone.Objects[index].Key = append([]string(nil), object.Key...)
-		clone.Objects[index].IgnoreColumns = append([]string(nil), object.IgnoreColumns...)
-		clone.Objects[index].IgnoreTargetColumns = append([]string(nil), object.IgnoreTargetColumns...)
-
-		clone.Objects[index].Columns = cloneLabels(object.Columns)
-		clone.Objects[index].ColumnTypes = cloneLabels(object.ColumnTypes)
+		if filters := source.CompareFilters[object.Source]; len(filters) > 0 {
+			clone.CompareFilters[object.Source] = filters
+		}
 	}
+	clone.CompareFilters = cloneCompareFilters(clone.CompareFilters)
 	if configurationChanged && clone.TargetTableMode == TargetTableModeManaged {
 		clone.TargetTableMode = TargetTableModeAuto
 		clone.TargetTableDDL = ""
@@ -351,21 +359,20 @@ func (c *Controller) validateTaskDataSourceReferences(task Task) error {
 // admission check applies to user actions and background checkpoint recovery.
 func (c *Controller) SetStartGuard(guard func() error) { c.runner.startGuard = guard }
 
-func (c *Controller) Start(id string) error {
+func (c *Controller) startOne(id string) error {
 	if handled, err := c.setCompletedSCNSchedule(id, true); handled {
 		return err
 	}
 	return c.runner.start(id)
 }
-func (c *Controller) Stop(id string) error { return c.runner.stop(id) }
-func (c *Controller) Pause(id string) error {
+func (c *Controller) pauseOne(id string) error {
 	if handled, err := c.setCompletedSCNSchedule(id, false); handled {
 		return err
 	}
 	return c.runner.pause(id)
 }
 func (c *Controller) Resume(id string) error { return c.Start(id) }
-func (c *Controller) Delete(id string) error {
+func (c *Controller) deleteOne(id string) error {
 	task, ok := c.store.get(id)
 	if !ok {
 		return os.ErrNotExist
@@ -539,20 +546,54 @@ func (c *Controller) OraclePDBs(ctx context.Context, source Endpoint) ([]OracleP
 }
 
 func (c *Controller) Progress(ctx context.Context, id string) (map[string]interface{}, error) {
-	t, ok := c.store.get(id)
-	if !ok {
-		return nil, os.ErrNotExist
+	t, workers, _ := c.store.groupSnapshot(id)
+	return readStableGroup(c.store, t, workers, func(parent Task, members []Task) (map[string]interface{}, error) {
+		return c.groupProgress(ctx, parent, members)
+	})
+}
+
+func (c *Controller) groupProgress(ctx context.Context, t Task, workers []Task) (map[string]interface{}, error) {
+	// A handoff can consume the remaining checkpoint query budget. Rebuild
+	// from local logs in that case, while respecting client cancellation.
+	if ctx.Err() == context.Canceled {
+		return nil, ctx.Err()
 	}
-	pw, err := os.ReadFile(c.store.path(id, "target.pwd"))
+	out, err := c.workerProgress(ctx, t)
 	if err != nil {
 		return nil, err
 	}
+	for _, worker := range workers {
+		if len(worker.Objects) != 1 {
+			continue
+		}
+		part, err := c.workerProgress(ctx, worker)
+		if err != nil {
+			return nil, err
+		}
+		out.include(worker.Objects[0].Source, part)
+	}
+	return map[string]interface{}{"stages": out.stages, "state": t.State, "checkpoints": out.ck, "last_progress": out.last, "phases": out.phases, "snapshot_watch": out.watches, "checkpoint_error": out.message, "object_status": out.runtime, "handoff": out.handoff, "logminer": out.logMiner}, nil
+}
+
+func (c *Controller) workerProgress(ctx context.Context, t Task) (progressDisplay, error) {
+	id := t.ID
 	var ck []Checkpoint
-	var ckErr error
-	ck, ckErr = c.readMonitoringCheckpoints(ctx, t, string(pw))
 	message := ""
-	if ckErr != nil {
-		message = c.redactTaskSecrets(id, ckErr.Error())
+	if ctx.Err() == nil {
+		pw, err := os.ReadFile(c.store.path(id, "target.pwd"))
+		if err != nil {
+			return progressDisplay{}, err
+		}
+		ck, err = c.readMonitoringCheckpoints(ctx, t, string(pw))
+		if err != nil {
+			message = c.redactTaskSecrets(id, err.Error())
+		}
+	}
+	if ctx.Err() == context.Canceled {
+		return progressDisplay{}, ctx.Err()
+	}
+	if ctx.Err() == context.DeadlineExceeded && (message != "" || len(ck) == 0) {
+		message = "读取同步位点超时，当前显示本地进度"
 	}
 	last := make(map[string]string)
 	phases := make(map[string]SyncProgress)
@@ -589,7 +630,8 @@ func (c *Controller) Progress(ctx context.Context, id string) (map[string]interf
 	if nativeTiDBTask(t) {
 		native, _ = readNativeState(c.store.path(id, "tidb-native.json"))
 	}
-	stages := taskStageProgress(t, c.taskLogStatistics(t), phases, native, ck...)
+	stats := c.taskLogStatistics(t)
+	stages := taskStageProgress(t, stats, phases, native, ck...)
 	secrets := taskSecrets(c.store, id)
 	for source, result := range stages.Results {
 		result.Reason = RedactPublicText(result.Reason, secrets...)
@@ -598,7 +640,7 @@ func (c *Controller) Progress(ctx context.Context, id string) (map[string]interf
 		}
 		stages.Results[source] = result
 	}
-	return map[string]interface{}{"stages": stages, "state": t.State, "checkpoints": ck, "last_progress": last, "phases": phases, "snapshot_watch": watches, "checkpoint_error": message, "object_status": objectRuntimeReport(c.store, t), "handoff": handoff, "logminer": logMiner}, nil
+	return progressDisplay{runtime: stats.runtime, stages: stages, phases: phases, watches: watches, last: last, ck: ck, message: message, handoff: handoff, logMiner: logMiner}, nil
 }
 
 func (c *Controller) Logs(id string) (string, error) {
@@ -627,6 +669,9 @@ func (c *Controller) Diff(id string) (map[string]interface{}, error) {
 	t, ok := c.store.get(id)
 	if !ok {
 		return nil, os.ErrNotExist
+	}
+	if len(c.store.tableWorkers(id)) > 0 {
+		originalCompareScope(&t)
 	}
 	files, err := c.runner.diffFiles(id)
 	if err != nil {

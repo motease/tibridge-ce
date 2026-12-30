@@ -355,6 +355,15 @@ func (m *miner) tail(ctx context.Context, lo uint64, asm *assembler, clock *scnC
 				}
 				safe = min(clock.safe(now), cur-1)
 			}
+			// Reopen the SELECT at the same safe restart SCN to widen its
+			// predicate. No reader process or original table is stopped.
+			if m.cfg.LiveJoin.Pending() {
+				stop()
+				if err := heartbeat(now, true); err != nil {
+					return tailEnd{}, err
+				}
+				return tailEnd{lo: asm.restartSCN(covered + 1), fresh: true, covered: covered}, nil
+			}
 			// Windows wait for a redo thread that is not open, and catch up
 			// with a session that fell behind.
 			if cur == 0 || len(asm.pending) != 0 && passed(now, covered+1) || now.Sub(lastRow) < time.Second && passed(now, lastSCN) {

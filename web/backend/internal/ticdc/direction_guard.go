@@ -95,6 +95,11 @@ func validateReverse(t, peer Task) error {
 func (r *runner) requireDirectionAvailable(task Task) error {
 	found := task.ReverseOf == ""
 	for _, other := range r.store.list() {
+		// Unmerged workers are absent from the parent mapping. A linked
+		// reverse task must never silently omit their tables.
+		if task.ReverseOf != "" && other.parentID == task.ReverseOf {
+			return errors.New("正向任务仍有未完成交接的新增表，请先完成交接并重新核对反向映射")
+		}
 		if other.ID == task.ID {
 			continue
 		}

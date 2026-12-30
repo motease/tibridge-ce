@@ -510,6 +510,9 @@ func readByRowID(ctx context.Context, conn *sql.Conn, tables map[string]*lobTabl
 // changes in filtered Views. The redo tells which rows changed, so undone
 // changes, LOB operations and key updates need no special read query.
 func (lr *lobReader) complete(ctx context.Context, txn *externalsource.Txn) error {
+	if len(lr.tables) == 0 {
+		return nil
+	}
 	var (
 		out   []externalsource.RowChange
 		done  = map[string]bool{}

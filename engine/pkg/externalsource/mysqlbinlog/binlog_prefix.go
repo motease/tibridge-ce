@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"hash"
 	"hash/crc32"
+	"math"
 	"strings"
 
 	"github.com/go-mysql-org/go-mysql/replication"
@@ -22,7 +24,7 @@ import (
 // This primitive does not itself authorize a checkpoint or a source switch.
 type binlogPrefix struct {
 	file      string
-	offset    uint32
+	offset    uint64
 	digest    hash.Hash
 	format    bool
 	checksum  byte
@@ -40,13 +42,19 @@ func newBinlogPrefix(server, file string) (*binlogPrefix, error) {
 
 func (p *binlogPrefix) sum() string { return hex.EncodeToString(p.digest.Sum(nil)) }
 
+// A real ROTATE can also end at a multiple of 2^32. Only the dump's
+// artificial introduction has no physical bytes in the file.
+func syntheticRotate(h *replication.EventHeader) bool {
+	return h.EventType == replication.ROTATE_EVENT && h.LogPos == 0 && h.Flags&replication.LOG_EVENT_ARTIFICIAL_F != 0
+}
+
 func (p *binlogPrefix) add(ev *replication.BinlogEvent) error {
 	if ev == nil || ev.Header == nil {
 		return errPositionLost("Binlog prefix received an empty event")
 	}
 	// The server introduces a dump with an artificial rotate. It is not in
 	// the file and must neither enter the digest nor silently switch files.
-	if rotate, ok := ev.Event.(*replication.RotateEvent); ok && ev.Header.LogPos == 0 {
+	if rotate, ok := ev.Event.(*replication.RotateEvent); ok && syntheticRotate(ev.Header) {
 		if p.offset != 4 || p.format || string(rotate.NextLogName) != p.file || rotate.Position != 4 {
 			return errPositionLost("Binlog prefix received an unexpected synthetic rotation")
 		}
@@ -55,9 +63,16 @@ func (p *binlogPrefix) add(ev *replication.BinlogEvent) error {
 	if ev.Header.EventType == replication.HEARTBEAT_EVENT || ev.Header.EventType == replication.HEARTBEAT_LOG_EVENT_V2 {
 		return nil
 	}
-	size, end := ev.Header.EventSize, ev.Header.LogPos
-	if size < replication.EventHeaderSize || uint64(len(ev.RawData)) != uint64(size) || end < size || end-size != p.offset {
-		return errPositionLost("Binlog prefix has a gap, overlap or invalid event length")
+	// A single transaction can grow a file past 4 GiB before MySQL rotates
+	// it. LogPos contains only the low 32 bits. Derive the physical end
+	// from the verified byte count, never from a decrease in LogPos.
+	size := uint64(ev.Header.EventSize)
+	if size < replication.EventHeaderSize || uint64(len(ev.RawData)) != size || size > math.MaxUint64-p.offset {
+		return errPositionLost(fmt.Sprintf("Binlog prefix invalid event length at %s:%d (event=%s size=%d raw=%d)", p.file, p.offset, ev.Header.EventType, size, len(ev.RawData)))
+	}
+	end := p.offset + size
+	if uint32(end) != ev.Header.LogPos {
+		return errPositionLost(fmt.Sprintf("Binlog prefix gap or overlap at %s:%d (event=%s size=%d expected_end=%d expected_log_pos=%d log_pos=%d)", p.file, p.offset, ev.Header.EventType, size, end, uint32(end), ev.Header.LogPos))
 	}
 	if ev.Header.EventType == replication.FORMAT_DESCRIPTION_EVENT {
 		if _, ok := ev.Event.(*replication.FormatDescriptionEvent); !ok {
@@ -98,7 +113,7 @@ func (p *binlogPrefix) add(ev *replication.BinlogEvent) error {
 // requested boundary. Its owner can verify the saved digest and continue on
 // this same connection, avoiding a verify/reconnect race. The caller owns the
 // connection, identity check, checksum verification and cancellation cleanup.
-func readBinlogPrefix(ctx context.Context, streamer BinlogEventReader, server, file string, end uint32) (*binlogPrefix, error) {
+func readBinlogPrefix(ctx context.Context, streamer BinlogEventReader, server, file string, end uint64) (*binlogPrefix, error) {
 	prefix, err := newBinlogPrefix(server, file)
 	if err != nil {
 		return nil, err

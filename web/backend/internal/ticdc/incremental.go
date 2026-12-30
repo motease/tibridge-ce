@@ -136,7 +136,10 @@ func (c *Controller) ResolveIncremental(ctx context.Context, t Task) (Incrementa
 	}
 	t.ReverseGeneration = ""
 	if t.ReverseOf != "" {
-		peer, ok := c.store.get(t.ReverseOf)
+		peer, workers, ok := c.store.groupSnapshot(t.ReverseOf)
+		if len(workers) != 0 {
+			return IncrementalStart{}, errors.New("正向任务仍有未完成交接的新增表，请先完成交接并重新核对反向映射")
+		}
 		if !ok || peer.LastStartedAt == "" || (peer.State != "paused" && peer.State != "stopped" && peer.State != "completed") || peer.StopResult != nil && peer.StopResult.CheckpointStatus != "confirmed" {
 			return IncrementalStart{}, errors.New("请先停稳正向任务并确认断点")
 		}

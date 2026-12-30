@@ -261,7 +261,16 @@ func (r *runner) capturePreflight(ctx context.Context, task Task) (Preflight, er
 		result.Checks = append(result.Checks, logResult.Checks...)
 		result.Advice = append(result.Advice, logResult.Advice...)
 	}
+	targetPassword, err := os.ReadFile(r.store.path(task.ID, "target.pwd"))
+	if err != nil {
+		return Preflight{}, err
+	}
 	if allChecksPass(sourceResult.Checks) {
+		if task.Engine == "postgres" && task.LastStartedAt != "" && !taskSnapshotOnly(task) && !taskWatermark(task) {
+			if positions, err := checkpoints(ctx, task, string(targetPassword)); err == nil {
+				task.pgStreaming = postgresTableStreaming(positions)
+			}
+		}
 		var objectChecks []Check
 		switch {
 		case taskWatermark(task), taskSnapshotOnly(task):
@@ -289,10 +298,6 @@ func (r *runner) capturePreflight(ctx context.Context, task Task) (Preflight, er
 		check, info := tiDBNativePreflight(ctx, task, source)
 		result.Checks = append(result.Checks, check)
 		result.TiDBNative = info
-	}
-	targetPassword, err := os.ReadFile(r.store.path(task.ID, "target.pwd"))
-	if err != nil {
-		return Preflight{}, err
 	}
 	target := task.Target
 	target.Password = string(targetPassword)

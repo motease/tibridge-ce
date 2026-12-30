@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/pingcap/ticdc/pkg/errors"
 )
@@ -419,6 +420,7 @@ func (r *ResolvedRule) IncludesDDLColumn(source string) bool {
 
 // Router resolves source table names to target tables.
 type Router struct {
+	mu    sync.RWMutex
 	cfg   *MappingConfig
 	exact map[string]*ResolvedRule
 	// short maps SCHEMA.TABLE of three-part rules for sources that omit the
@@ -468,14 +470,26 @@ func NewRouter(cfg *MappingConfig) (*Router, error) {
 	return r, nil
 }
 
+// InstallRoute is called only by the serial capture owner, between commits.
+// All validation, including destination metadata, has already completed.
+func (r *Router) InstallRoute(rule *ResolvedRule) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.exact[rule.Source] = rule
+	r.short[lastTwoParts(rule.Source)] = rule
+}
+
 // Resolve returns the rule of a source table. ok is false when the table is
 // unmapped and the policy is skip.
 func (r *Router) Resolve(sourceTable string) (*ResolvedRule, bool, error) {
 	key := normalizeIdent(sourceTable)
-	if rule, ok := r.exact[key]; ok {
-		return rule, true, nil
+	r.mu.RLock()
+	rule, ok := r.exact[key]
+	if !ok {
+		rule, ok = r.short[lastTwoParts(key)]
 	}
-	if rule, ok := r.short[lastTwoParts(key)]; ok {
+	r.mu.RUnlock()
+	if ok {
 		return rule, true, nil
 	}
 	if r.cfg.AutoMap {
@@ -492,7 +506,9 @@ func (r *Router) Resolve(sourceTable string) (*ResolvedRule, bool, error) {
 				columns:      map[string]string{},
 				ignore:       map[string]struct{}{},
 			}
+			r.mu.Lock()
 			r.exact[key] = rule
+			r.mu.Unlock()
 			return rule, true, nil
 		}
 	}

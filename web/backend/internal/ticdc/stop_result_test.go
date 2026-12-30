@@ -136,6 +136,8 @@ func TestStopResultRecovery(t *testing.T) {
 			{"mysql", "mysql:" + id, "binlog.000018:42", id + "/binlog.000017", 72, 10, false},
 			{"mysql", "mysql:" + id, "binlog.000018:42", id + "/binlog.000018", 0, 10, false},
 			{"mysql", "mysql:" + id, "binlog.000018:42", id + "/binlog.000018", 1 << 32, 10, false},
+			{"mysql", "mysql:" + id, "binlog.000018:42", id + "~s1:" + strings.Repeat("a", 64) + "/binlog.000018", 1<<32 + 12, 10, true},
+			{"mysql", "mysql:" + id, "binlog.000018:42", id + "~s1:bad/binlog.000018", 1<<32 + 12, 10, false},
 			{"mysql", "mysql:" + id, "binlog.000018:42", "", 42, 10, false},
 			{"mysql", "mysql:" + id, "binlog.000018:42", "corrupt", 42, 10, false},
 			{"mysql", "mysql:" + id, "binlog.000018:42", "562f69f4-4c2d-11f0-8d59-0242ac180002/binlog.000018", 42, 10, false},

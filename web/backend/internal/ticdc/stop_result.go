@@ -385,7 +385,7 @@ func validStoppedPosition(t Task, c Checkpoint) bool {
 		server, name, ok := strings.Cut(strings.TrimPrefix(file, "gtid/"), "/")
 		server, seal, sealed := strings.Cut(server, "~")
 		id, err := uuid.Parse(server)
-		if !ok || err != nil || id == uuid.Nil || offset < 4 || offset > 1<<32-1 || name == "" || strings.Contains(name, "/") {
+		if !ok || err != nil || id == uuid.Nil || offset < 4 || (!sealed && offset > 1<<32-1) || name == "" || strings.Contains(name, "/") {
 			return false
 		}
 		if sealed {
@@ -403,12 +403,16 @@ func validStoppedPosition(t Task, c Checkpoint) bool {
 		if strings.HasPrefix(file, "gtid/") || !strings.EqualFold("mysql:"+server, i.Identity) {
 			return false
 		}
-		_, err = nativeExternalPosition("mysql", name+":"+strconv.FormatUint(offset, 10))
+		// Direct starts are 32-bit, but sealed checkpoints resume by
+		// verifying the physical prefix from byte four.
+		if !incrementalBinlog.MatchString(name + ":" + strconv.FormatUint(offset, 10)) {
+			return false
+		}
 		// An incremental task cannot rewind into an earlier binlog or
 		// before its bound transaction boundary in the same file.
 		base, raw, _ := strings.Cut(i.Resolved, ":")
 		first, parseErr := strconv.ParseUint(raw, 10, 32)
-		if err != nil || parseErr != nil || first < 4 {
+		if parseErr != nil || first < 4 {
 			return false
 		}
 		if name == base {

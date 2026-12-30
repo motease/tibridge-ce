@@ -88,11 +88,25 @@ func postgresCaptureName(taskID, kind string) string {
 	return value
 }
 
+func postgresTableStreaming(positions []Checkpoint) bool {
+	found := false
+	for _, ck := range positions {
+		if ck.Kind == "table" {
+			if ck.PositionFile != "lsn" || ck.PositionOffset == 0 {
+				return false
+			}
+			found = true
+		}
+	}
+	return found
+}
+
 func postgresTaskReplicationCapacityChecks(ctx context.Context, db *sql.DB, task Task) []Check {
 	required, temporary := len(kinds(task)), ""
-	if task.Incremental == nil && taskHasRowKeyTable(task) {
-		// a table keyed by row hash is read in the snapshot of a temporary slot
-		required, temporary = required+1, "（含按整行行键同步的表复制时用的 1 个临时槽）"
+	// ExportSnapshot overlaps the permanent slot even for ordinary CE
+	// tables. A durable streaming LSN skips this step on resume.
+	if task.Incremental == nil && !task.pgStreaming && (taskHasRowKeyTable(task) || CommunityEdition && hasTableStream(task)) {
+		required, temporary = required+1, "（含一致性快照所需的 1 个临时槽）"
 	}
 	expected := map[string]bool{}
 	for _, kind := range kinds(task) {
@@ -126,9 +140,9 @@ func postgresTaskReplicationCapacityChecks(ctx context.Context, db *sql.DB, task
 				if err := rows.Err(); err != nil {
 					slotCheck.Detail = err.Error()
 				} else if maximum-unrelated < required {
-					slotCheck.Detail = fmt.Sprintf("上限 %d，其他任务已占 %d，当前任务的 %d 个采集进程%s容量不足", maximum, unrelated, required, temporary)
+					slotCheck.Detail = fmt.Sprintf("上限 %d，其他任务已占 %d，当前任务需要 %d 个复制槽%s，容量不足", maximum, unrelated, required, temporary)
 				} else {
-					slotCheck.OK, slotCheck.Detail = true, fmt.Sprintf("上限 %d，其他任务已占 %d，可容纳当前 %d 个采集进程%s（已有同名槽可复用）", maximum, unrelated, required, temporary)
+					slotCheck.OK, slotCheck.Detail = true, fmt.Sprintf("上限 %d，其他任务已占 %d，可容纳当前 %d 个复制槽%s（已有同名槽可复用）", maximum, unrelated, required, temporary)
 				}
 			}
 			rows.Close()

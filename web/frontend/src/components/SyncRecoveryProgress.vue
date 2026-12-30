@@ -19,7 +19,7 @@ const status = computed(() => {
   }
   return recoveryProgress(props.task, { ...props.telemetry, phases }, props.preflight, now.value);
 });
-const snapshotPercent = computed(() => status.value?.snapshot ? status.value.progress : undefined);
+const snapshotPercent = computed(() => status.value?.snapshot && Object.keys(props.telemetry?.processes ?? props.phases ?? {}).length <= 1 ? status.value.progress : undefined);
 const objectStages = computed(() => {
   if (props.task.incremental) return [];
   const stages = props.stages;

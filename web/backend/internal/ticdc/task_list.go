@@ -110,7 +110,7 @@ func (c *Controller) TaskOptions() []Task {
 }
 func (c *Controller) TaskSummary() TaskListSummary {
 	var out TaskListSummary
-	for _, t := range c.store.list() {
+	for _, t := range c.store.visibleTasks() {
 		out.Total++
 		if t.TestOnly {
 			out.Test++
@@ -120,7 +120,7 @@ func (c *Controller) TaskSummary() TaskListSummary {
 		if taskPresentationState(t) == "running" {
 			out.Running++
 		}
-		if t.State == "failed" || t.State == "interrupted" || c.pipelineAffected(t) || c.objectAffected(t) {
+		if t.State == "failed" || t.State == "interrupted" || c.pipelineAffected(t) || c.objectAffected(t) || addedTableFailed(t) {
 			out.Failed++
 		}
 		if t.Compare == "different" {
@@ -141,8 +141,8 @@ func (c *Controller) TaskPage(q TaskListQuery) TaskListPage {
 	}
 	out := TaskListPage{Items: []Task{}, Page: q.Page, PageSize: q.PageSize}
 	search := strings.ToLower(strings.TrimSpace(q.Search))
-	for _, t := range c.store.list() {
-		if q.State != "" && q.State != "all" && taskPresentationState(t) != q.State && !(q.State == "failed" && (c.pipelineAffected(t) || c.objectAffected(t))) {
+	for _, t := range c.store.visibleTasks() {
+		if q.State != "" && q.State != "all" && taskPresentationState(t) != q.State && !(q.State == "failed" && (c.pipelineAffected(t) || c.objectAffected(t) || addedTableFailed(t))) {
 			continue
 		}
 		if q.Kind != "" && q.Kind != "all" && (q.Kind == "test") != t.TestOnly {

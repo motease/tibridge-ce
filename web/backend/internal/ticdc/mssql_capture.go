@@ -89,6 +89,25 @@ func mssqlApplierIdentity(task Task, kind string) (string, string) {
 	return task.ID + "_" + kind, "mssql:" + task.ID + ":" + kind
 }
 
+func mssqlCaptureTableSQL(task Task) string {
+	return checkpointTableSQL(task, "external_source_mssql_capture")
+}
+
+func scanMSSQLCaptureUsage(rows *sql.Rows, task Task) (MSSQLCaptureUsage, error) {
+	var usage MSSQLCaptureUsage
+	// Oracle stores empty strings as NULL for both optional fields.
+	var startLSN, detail sql.NullString
+	var updated time.Time
+	if err := rows.Scan(&usage.ApplierName, &usage.SourceID, &usage.SourceTable, &usage.CaptureInstance,
+		&usage.State, &startLSN, &detail, &updated); err != nil {
+		return MSSQLCaptureUsage{}, err
+	}
+	usage.TaskID, usage.TaskName = task.ID, task.Name
+	usage.StartLSN, usage.Detail = startLSN.String, detail.String
+	usage.UpdatedAt = updated.In(time.Local).Format(time.RFC3339Nano)
+	return usage, nil
+}
+
 func (c *Controller) mssqlCaptureRows(ctx context.Context, tasks []Task) ([]MSSQLCaptureUsage, error) {
 	// A partial report must never authorize retiring a capture instance.
 	return c.readMSSQLCaptureRows(ctx, tasks, nil)
@@ -126,7 +145,7 @@ func (c *Controller) readMSSQLCaptureRows(ctx context.Context, tasks []Task, pen
 		if err != nil {
 			return nil, fmt.Errorf("任务 %s 的目标库状态不可读: %w", task.ID, redactDBError(err, password))
 		}
-		table := targetTableSQL(task, targetCheckpointSchema(task), "external_source_mssql_capture")
+		table := mssqlCaptureTableSQL(task)
 		for _, kind := range kinds(task) {
 			name, sourceID := mssqlApplierIdentity(task, kind)
 			rows, queryErr := db.QueryContext(ctx, `SELECT applier_name,source_id,source_table,capture_instance,state,start_lsn,detail,updated_at FROM `+
@@ -141,16 +160,12 @@ func (c *Controller) readMSSQLCaptureRows(ctx context.Context, tasks []Task, pen
 			}
 			found := false
 			for rows.Next() {
-				var usage MSSQLCaptureUsage
-				var updated time.Time
-				if err := rows.Scan(&usage.ApplierName, &usage.SourceID, &usage.SourceTable, &usage.CaptureInstance,
-					&usage.State, &usage.StartLSN, &usage.Detail, &updated); err != nil {
+				usage, err := scanMSSQLCaptureUsage(rows, task)
+				if err != nil {
 					_ = rows.Close()
 					_ = db.Close()
 					return nil, err
 				}
-				usage.TaskID, usage.TaskName = task.ID, task.Name
-				usage.UpdatedAt = updated.In(time.Local).Format(time.RFC3339Nano)
 				out = append(out, usage)
 				found = true
 			}
@@ -428,7 +443,7 @@ func (c *Controller) removeMSSQLCaptureTaskRows(ctx context.Context, task Task) 
 		return nil, err
 	}
 	defer db.Close()
-	table := targetTableSQL(task, targetCheckpointSchema(task), "external_source_mssql_capture")
+	table := mssqlCaptureTableSQL(task)
 	where := " WHERE (applier_name=" + targetParameter(task, 1) + " AND source_id=" + targetParameter(task, 2) +
 		") OR (applier_name=" + targetParameter(task, 3) + " AND source_id=" + targetParameter(task, 4) + ")"
 	args := []any{task.ID + "_table", "mssql:" + task.ID + ":table", task.ID + "_view", "mssql:" + task.ID + ":view"}
@@ -441,13 +456,14 @@ func (c *Controller) removeMSSQLCaptureTaskRows(ctx context.Context, task Task) 
 	}
 	set := make(map[mssqlCaptureCandidate]string)
 	for rows.Next() {
-		var table, instance, startLSN string
+		var table, instance string
+		var startLSN sql.NullString
 		if err := rows.Scan(&table, &instance, &startLSN); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		if strings.HasPrefix(strings.ToLower(instance), "ticdc_") && startLSN != "" {
-			set[mssqlCaptureCandidate{strings.ToLower(table), strings.ToLower(instance)}] = startLSN
+		if strings.HasPrefix(strings.ToLower(instance), "ticdc_") && startLSN.String != "" {
+			set[mssqlCaptureCandidate{strings.ToLower(table), strings.ToLower(instance)}] = startLSN.String
 		}
 	}
 	if err := rows.Err(); err != nil {

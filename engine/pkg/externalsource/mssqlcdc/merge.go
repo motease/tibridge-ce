@@ -42,7 +42,11 @@ func readWindow(ctx context.Context, cfg *Config, from, to LSN, seq uint64, f *f
 	// Every reader holds a result set on its own connection while the window
 	// is merged.
 	for _, t := range cfg.Tables {
-		r, err := newChangeReader(ctx, cfg, t, from, to)
+		begin := cfg.joinFrom(t, from)
+		if begin.Compare(to) >= 0 {
+			continue
+		}
+		r, err := newChangeReader(ctx, cfg, t, begin, to)
 		if err != nil {
 			return seq, 0, err
 		}

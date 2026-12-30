@@ -362,7 +362,7 @@ func (s *dataSourceStore) delete(ctx context.Context, id string) error {
 
 func (c *Controller) dataSourceReferences(id string) []string {
 	refs := []string{}
-	for _, task := range c.store.list() {
+	for _, task := range c.store.visibleTasks() {
 		linked := false
 		if task.SourceDataSourceID == id || task.TargetDataSourceID == id || linked {
 			refs = append(refs, task.ID+"（"+task.Name+"）")

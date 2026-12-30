@@ -50,12 +50,7 @@ type TaskTelemetry struct {
 }
 
 func (c *Controller) TaskTelemetry(ctx context.Context, id string) (TaskTelemetry, error) {
-	out, err := c.taskTelemetry(ctx, id, true)
-	if err != nil {
-		return out, err
-	}
-
-	return out, nil
+	return c.groupTelemetry(ctx, id, c.store.tableWorkers(id), true)
 }
 
 func (c *Controller) taskTelemetry(ctx context.Context, id string, readCheckpoints bool) (TaskTelemetry, error) {
@@ -152,10 +147,19 @@ func (c *Controller) AllTaskTelemetry(ctx context.Context) []TaskTelemetry {
 
 func (c *Controller) allTaskTelemetry(ctx context.Context, readCheckpoints bool) []TaskTelemetry {
 	tasks := c.store.list()
+	workers := make(map[string][]Task)
+	for _, task := range tasks {
+		if task.parentID != "" {
+			workers[task.parentID] = append(workers[task.parentID], task)
+		}
+	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })
 	out := make([]TaskTelemetry, 0, len(tasks))
 	for _, task := range tasks {
-		metric, err := c.taskTelemetry(ctx, task.ID, readCheckpoints)
+		if task.parentID != "" {
+			continue
+		}
+		metric, err := c.groupTelemetry(ctx, task.ID, workers[task.ID], readCheckpoints)
 		if err == nil {
 			out = append(out, metric)
 		}
@@ -224,6 +228,9 @@ func (c *Controller) PrometheusMetrics(ctx context.Context) string {
 		for _, checkpoint := range task.Checkpoints {
 			labels = cloneLabels(base)
 			labels["kind"] = checkpoint.Kind
+			if checkpoint.Source != "" {
+				labels["kind"] = checkpoint.Source
+			}
 			promSample(&out, "dbnginx_web_ticdc_checkpoint_commit_sequence", labels, float64(checkpoint.CommitSeq))
 			promSample(&out, "dbnginx_web_ticdc_checkpoint_position_offset", labels, float64(checkpoint.PositionOffset))
 			if updated, err := time.Parse(time.RFC3339, checkpoint.UpdatedAt); err == nil {

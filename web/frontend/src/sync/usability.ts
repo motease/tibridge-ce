@@ -83,7 +83,7 @@ export function publicMessage(value?: string | null) {
     .replace(/\bapplier\b/gi, '同步组件')
     .replace(/sync-cmp/gi, '数据校验')
     .replace(/LogMiner/gi, '增量捕获')
-    .replace(/(?<![\w-])(?:ROW\s+)?binlog(?![\w-])/gi, '增量日志')
+    .replace(/(?<![\w-])(?:ROW\s+)?binlog(?![\w-]|\.\d)/gi, '增量日志')
     .replace(/logical replication/gi, '增量订阅')
     .replace(/redo\s+threads?/gi, '日志线程')
     .replace(/redo/gi, '数据库日志')

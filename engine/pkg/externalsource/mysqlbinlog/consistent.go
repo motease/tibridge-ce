@@ -111,7 +111,7 @@ func PrepareConsistentSnapshot(ctx context.Context, source *sql.DB, server strin
 	return prepareConsistentSnapshot(ctx, source, server, tables, dir, binding, maxBytes, chunkRows, lockWait, nil, nil)
 }
 
-type snapshotBoundary func(context.Context) (string, uint32, error)
+type snapshotBoundary func(context.Context) (string, uint64, error)
 
 func PrepareOceanBaseSnapshot(ctx context.Context, source *sql.DB, server string, tables []*Table, dir, binding string, maxBytes int64, chunkRows int, setupTimeout time.Duration, boundary snapshotBoundary) (externalsource.Checkpoint, error) {
 	if boundary == nil {
@@ -212,7 +212,7 @@ func prepareConsistentSnapshot(ctx context.Context, source *sql.DB, server strin
 	}
 	position := fixed
 	if position == nil {
-		position = func(ctx context.Context) (string, uint32, error) { return BinlogPosition(ctx, lock) }
+		position = func(ctx context.Context) (string, uint64, error) { return BinlogPosition(ctx, lock) }
 	}
 	file, offset, err := position(boundary)
 	if err != nil {

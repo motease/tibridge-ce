@@ -33,6 +33,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -174,6 +175,7 @@ type DDLPlan func(*externalsource.Txn) ([]*Table, error)
 
 // Config configures a MySQL source.
 type Config struct {
+	LiveJoin        *externalsource.TableJoin
 	OceanBaseBinlog *sql.DB
 	// ConsistentSnapshot coordinates all mapped InnoDB tables and captures
 	// complete binlog transactions concurrently into a bounded disk spool.
@@ -443,7 +445,7 @@ func Run(ctx context.Context, cfg Config, start externalsource.Checkpoint, sink 
 	return stream(ctx, &cfg, pos.file, pos.pos, seq, f)
 }
 
-func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint64, f *flow) error {
+func stream(ctx context.Context, cfg *Config, file string, pos uint64, seq uint64, f *flow) error {
 	if runtime, ok := f.sink.(persistedSnapshotSink); ok {
 		cfg.retentionCheckpoint = runtime.Persisted
 	}
@@ -485,10 +487,15 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		silence = 30 * time.Second
 	}
 	sc.ReadTimeout = 0
-	startOffset := pos
+	// The dump command has a 32-bit start field. A sealed resume always
+	// starts at byte 4, even when the checkpoint is beyond 4 GiB.
+	var startOffset uint32 = 4
 	if cfg.startSeal != "" {
-		startOffset = 4
 		sc.RawModeEnabled = true
+	} else if pos > math.MaxUint32 {
+		return errPositionLost("Binlog offsets beyond 4 GiB require a sealed checkpoint")
+	} else {
+		startOffset = uint32(pos)
 	}
 	var verify func(*client.Conn) error
 	seed := cfg.gtidSeed
@@ -571,6 +578,14 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		cfg.Tables = tables
 	}
 	asm := newAssembler(cfg, file, pos, seq)
+	if len(cfg.FailoverServers) > 0 || cfg.LiveJoin.Worker() && len(cfg.RowKeyTables) > 0 {
+		cfg.LiveJoin = nil
+	}
+	stopJoins, err := asm.watchJoin(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer stopJoins()
 	defer func() {
 		if asm.group != nil {
 			asm.group.closeSpill()
@@ -639,7 +654,15 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		ready = nil
 	}
 	remainingSilence := silence
+	lastEvent := time.Now()
+	var nextJoin time.Time
 	for {
+		if cfg.LiveJoin != nil && asm.group == nil && !time.Now().Before(nextJoin) {
+			if err := asm.joinTick(cfg); err != nil {
+				return err
+			}
+			nextJoin = time.Now().Add(150 * time.Millisecond)
+		}
 		retention.probe(ctx, cfg, time.Now())
 		var runtimeDue time.Time
 		if runtime != nil {
@@ -705,6 +728,11 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		if !idleDue.IsZero() && idleDue.Before(deadline) {
 			deadline, heartbeat, viewCheck, runtimeCheck, idleCheck = idleDue, false, false, false, true
 		}
+		joinCheck := false
+		if cfg.LiveJoin != nil && asm.group == nil && nextJoin.Before(deadline) && nextJoin.Before(lastEvent.Add(silence)) {
+			deadline = nextJoin
+			joinCheck = true
+		}
 		wait, cancel := context.WithDeadline(ctx, deadline)
 		var ev *replication.BinlogEvent
 		if runtime != nil {
@@ -719,6 +747,9 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 			}
 			if !errors.Is(err, context.DeadlineExceeded) {
 				return err
+			}
+			if joinCheck {
+				continue
 			}
 			if idleCheck {
 				continue // Actual idle delivery and its runtime check happen above.
@@ -743,6 +774,7 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 			lastHeartbeat, heldSince = time.Now(), time.Time{}
 			continue
 		}
+		lastEvent = time.Now()
 		if cfg.PollViewDefinitions && time.Since(lastViewCheck) >= 30*time.Second {
 			if err := checkViewDefinitions(ctx, cfg); err != nil {
 				return err
@@ -766,6 +798,12 @@ func stream(ctx context.Context, cfg *Config, file string, pos uint32, seq uint6
 		txns, err := asm.event(ev)
 		if err != nil {
 			return err
+		}
+		if cfg.LiveJoin.Worker() && len(txns) > 0 {
+			if err := cfg.LiveJoin.Withdraw(); err != nil {
+				return err
+			}
+			asm.lastWorkerWrite = gate{file: asm.file, pos: asm.end}
 		}
 		if err := rotation.observe(txns); err != nil {
 			return err
@@ -852,7 +890,7 @@ func checkViewDefinitions(ctx context.Context, cfg *Config) error {
 
 // trackedTables returns the tracked definitions of the captured tables at the
 // binlog position file:pos.
-func trackedTables(ctx context.Context, cfg *Config, file string, pos uint32) ([]*Table, error) {
+func trackedTables(ctx context.Context, cfg *Config, file string, pos uint64) ([]*Table, error) {
 	recorded, err := cfg.History.Load(ctx, file, pos)
 	if err != nil {
 		return nil, err
@@ -973,14 +1011,14 @@ func CheckServer(ctx context.Context, db *sql.DB) (_ *Server, err error) {
 }
 
 // BinlogPosition returns the position the server writes its binlog at.
-func BinlogPosition(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, err error) {
+func BinlogPosition(ctx context.Context, conn *sql.Conn) (_ string, _ uint64, err error) {
 	file, offset, _, err := binlogStatus(ctx, conn)
 	return file, offset, err
 }
 
 // The file offset and executed GTIDs must come from the same status row;
 // a separate GTID query can include a transaction beyond the file boundary.
-func binlogStatus(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, _ string, err error) {
+func binlogStatus(ctx context.Context, conn *sql.Conn) (_ string, _ uint64, _ string, err error) {
 	defer func() { err = ClassifyError(err) }()
 	// SHOW MASTER STATUS was renamed in MySQL 8.2 and removed in 8.4.
 	rows, err := conn.QueryContext(ctx, "SHOW BINARY LOG STATUS")
@@ -1004,7 +1042,7 @@ func binlogStatus(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, _ st
 	}
 	var (
 		file string
-		pos  uint32
+		pos  uint64
 		rest = make([]sql.RawBytes, len(cols))
 		dest = []any{&file, &pos}
 	)
@@ -1028,7 +1066,7 @@ func binlogStatus(ctx context.Context, conn *sql.Conn) (_ string, _ uint32, _ st
 // committing, so each of their transactions before the position is visible to
 // the copy that reads the tables afterwards. Without it, one that commits at
 // that moment may be neither copied nor streamed.
-func SnapshotStart(ctx context.Context, db *sql.DB, tables []*Table, lock bool, lockWait time.Duration) (string, uint32, error) {
+func SnapshotStart(ctx context.Context, db *sql.DB, tables []*Table, lock bool, lockWait time.Duration) (string, uint64, error) {
 	file, pos, _, err := snapshotStart(ctx, db, tables, lock, lockWait, false)
 	return file, pos, err
 }
@@ -1037,17 +1075,17 @@ func SnapshotStart(ctx context.Context, db *sql.DB, tables []*Table, lock bool, 
 // where it reads the position, while they are locked: the definitions that a
 // tracked capture decodes the binlog from the position with.
 func SnapshotStartDescribed(ctx context.Context, db *sql.DB, tables []*Table, lock bool, lockWait time.Duration,
-) (string, uint32, []*Table, error) {
+) (string, uint64, []*Table, error) {
 	return snapshotStart(ctx, db, tables, lock, lockWait, true)
 }
 
 func snapshotStart(ctx context.Context, db *sql.DB, tables []*Table, lock bool, lockWait time.Duration, describe bool,
-) (_ string, _ uint32, _ []*Table, err error) {
+) (_ string, _ uint64, _ []*Table, err error) {
 	names := make([]string, len(tables))
 	for i, t := range tables {
 		names[i] = t.String()
 	}
-	position := func(conn *sql.Conn) (string, uint32, []*Table, error) {
+	position := func(conn *sql.Conn) (string, uint64, []*Table, error) {
 		var described []*Table
 		if describe {
 			if described, err = DescribeTables(ctx, db, names); err != nil {
@@ -1094,7 +1132,7 @@ func snapshotStart(ctx context.Context, db *sql.DB, tables []*Table, lock bool, 
 // checkBinlogFile fails when the server no longer has a binlog file.
 func checkBinlogFile(ctx context.Context, queryer interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, file string, offset uint32) error {
+}, file string, offset uint64) error {
 	rows, err := queryer.QueryContext(ctx, "SHOW BINARY LOGS")
 	if err != nil {
 		return errors.WrapError(errors.ErrMySQLQueryError, err)
@@ -1125,7 +1163,7 @@ func checkBinlogFile(ctx context.Context, queryer interface {
 			if err != nil {
 				return errors.WrapError(errors.ErrExternalSourceFeed, err, "invalid Binlog file size")
 			}
-			if uint64(offset) > size {
+			if offset > size {
 				return errPositionLost(fmt.Sprintf("checkpoint offset %d is beyond binlog file %s size %d; checkpoint retained; restore continuous source logs or perform an explicit reconciled rebuild", offset, file, size))
 			}
 		}

@@ -47,6 +47,7 @@ type objectIsolationState struct {
 	Version    int              `json:"version"`
 	Capability string           `json:"capability"`
 	Identity   string           `json:"identity"`
+	JoinCohort string           `json:"join_cohort,omitempty"`
 	Objects    []isolatedObject `json:"objects"`
 	RetryIDs   []string         `json:"retry_ids,omitempty"`
 	Counts     map[string]int   `json:"counts"`
@@ -54,6 +55,7 @@ type objectIsolationState struct {
 }
 
 type isolatedObject struct {
+	JoinID    string   `json:"join_id,omitempty"`
 	Source    string   `json:"source"`
 	Key       []string `json:"key"`
 	RuleHash  string   `json:"rule_hash"`
@@ -130,7 +132,7 @@ func (s *objectIsolationState) save(path string) error {
 }
 
 func loadIsolationState(path, identity string, mapping *externalsource.MappingConfig) (*objectIsolationState, bool, error) {
-	s := &objectIsolationState{Version: 1, Capability: objectIsolationCapability, Identity: identity}
+	s := &objectIsolationState{JoinCohort: "base", Version: 1, Capability: objectIsolationCapability, Identity: identity}
 	data, err := os.ReadFile(path)
 	fresh := os.IsNotExist(err)
 	if err != nil && !fresh {
@@ -140,7 +142,10 @@ func loadIsolationState(path, identity string, mapping *externalsource.MappingCo
 		if err = json.Unmarshal(data, s); err != nil {
 			return nil, false, errors.WrapError(errors.ErrExternalSourceCheckpoint, err, "decode object state")
 		}
-		if s.Version != 1 || s.Capability != objectIsolationCapability || s.Identity != identity || len(s.Objects) != len(mapping.Tables) {
+		if s.JoinCohort == "" {
+			s.JoinCohort = "base"
+		}
+		if s.Version != 1 || s.Capability != objectIsolationCapability || s.Identity != identity || len(s.Objects) < len(mapping.Tables) {
 			return nil, false, isolationError("object state belongs to a different capture or mapping; retain the original state and use a new task for a different mapping")
 		}
 	}
@@ -150,7 +155,7 @@ func loadIsolationState(path, identity string, mapping *externalsource.MappingCo
 			continue
 		}
 		obj := s.Objects[i]
-		if obj.Source != rule.Source || obj.RuleHash != isolationHash(rule) && obj.State != "failed" {
+		if obj.JoinID != "" || obj.Source != rule.Source || obj.RuleHash != isolationHash(rule) && obj.State != "failed" {
 			return nil, false, isolationError("active mapping changed for " + rule.Source + "; its checkpoint cannot be reused")
 		}
 		if obj.RuleHash != isolationHash(rule) {
@@ -165,7 +170,119 @@ func loadIsolationState(path, identity string, mapping *externalsource.MappingCo
 			return nil, false, isolationError("invalid object state for " + rule.Source)
 		}
 	}
+	if _, err := syncIsolationJoins(s, mapping, 0); err != nil {
+		return nil, false, err
+	}
 	return s, fresh, nil
+}
+
+// Joined objects follow the immutable snapshot rules. Their order in the
+// ledger is stable even when a later worker ID sorts before an earlier one.
+// Never include this suffix in the original capture identity or ordinals.
+func syncIsolationJoins(s *objectIsolationState, mapping *externalsource.MappingConfig, pid int) (bool, error) {
+	root := os.Getenv("TIBRIDGE_JOIN_ROOT")
+	if root == "" {
+		if len(mapping.Tables) != len(s.Objects) {
+			return false, isolationError("missing isolation join receipts")
+		}
+		return false, nil
+	}
+	known := map[string]bool{}
+	if pid != 0 {
+		for _, obj := range s.Objects {
+			if obj.JoinID != "" {
+				known[obj.JoinID] = true
+			}
+		}
+	}
+	receipts, err := externalsource.ReadJoinedTables(root, "oracle", known)
+	if err != nil {
+		return false, err
+	}
+	if len(receipts) == 0 && len(s.Objects) == len(mapping.Tables) && pid != 0 {
+		return false, nil
+	}
+	byID := make(map[string]externalsource.TableRule, len(receipts))
+	for _, r := range receipts {
+		byID[r.WorkerID] = r.Rule
+	}
+	seen := map[string]bool{}
+	var rules []externalsource.TableRule
+	for i, obj := range s.Objects {
+		name := strings.ToUpper(obj.Source)
+		if seen[name] {
+			return false, isolationError("duplicate isolation object " + obj.Source)
+		}
+		seen[name] = true
+		if obj.JoinID == "" {
+			if i >= len(mapping.Tables) {
+				return false, isolationError("missing original isolation rule")
+			}
+			continue
+		}
+		if known[obj.JoinID] {
+			continue
+		}
+		rule, ok := byID[obj.JoinID]
+		if !ok || obj.Source != rule.Source || obj.RuleHash != isolationHash(rule) {
+			return false, isolationError("missing or changed handoff for " + obj.Source)
+		}
+		switch obj.State {
+		case "failed", "initializing", "running", "paused":
+		default:
+			return false, isolationError("invalid joined object state for " + obj.Source)
+		}
+		if obj.State != "failed" && obj.Cohort != s.JoinCohort && (!obj.Resnapshot || obj.Cohort == "") {
+			return false, isolationError("invalid joined object owner for " + obj.Source)
+		}
+		if i >= len(mapping.Tables) {
+			rules = append(rules, rule)
+		}
+		delete(byID, obj.JoinID)
+	}
+	var added []isolatedObject
+	for _, r := range receipts {
+		rule, ok := byID[r.WorkerID]
+		if !ok {
+			continue
+		}
+		name := strings.ToUpper(rule.Source)
+		if seen[name] {
+			return false, isolationError("duplicate table handoff for " + rule.Source)
+		}
+		seen[name] = true
+		rules = append(rules, rule)
+		added = append(added, isolatedObject{
+			JoinID: r.WorkerID, Source: rule.Source, RuleHash: isolationHash(rule), Key: rule.Key,
+			Cohort: s.JoinCohort, State: "running", Stage: "stream", WorkerPID: pid,
+		})
+	}
+	mapping.Tables = append(mapping.Tables, rules...)
+	s.Objects = append(s.Objects, added...)
+	return len(added) > 0, nil
+}
+
+// Only the primary receives the coordinator ledger. Keep this exclusion
+// set across in-process reconnects until the coordinator replaces the worker.
+func readDetachedJoins(path string) (map[string]bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var s objectIsolationState
+	if err = json.Unmarshal(data, &s); err != nil {
+		return nil, err
+	}
+	if s.Version != 1 || s.Capability != objectIsolationCapability || s.JoinCohort == "" || len(s.Objects) == 0 {
+		return nil, isolationError("invalid primary isolation ledger")
+	}
+	detached := map[string]bool{}
+	for _, obj := range s.Objects {
+		if obj.JoinID != "" && (obj.State == "failed" || obj.Cohort != s.JoinCohort) {
+			detached[strings.ToUpper(obj.Source)] = true
+		}
+	}
+	return detached, nil
 }
 
 func isolationOptions(o *Options, cohort string) Options {
@@ -238,6 +355,7 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 	if err = lock.Lock(); err != nil {
 		return errors.WrapError(errors.ErrExternalSourceCheckpoint, err, "lock object state")
 	}
+	baseCount := len(mapping.Tables)
 	state, fresh, err := loadIsolationState(o.ObjectStateFile, isolationIdentity(o, mapping), mapping)
 	if err != nil {
 		return err
@@ -279,7 +397,7 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan isolationExit, len(mapping.Tables))
-	workers := map[string]*exec.Cmd{}
+	workers := map[string]*isolationWorker{}
 	defer func() {
 		cancel()
 		for len(workers) > 0 {
@@ -312,9 +430,21 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 		stores[child.ApplierName] = created
 		return created.Load(ctx)
 	}
-	// Track the snapshot ordinals before pruning a resumed cohort. If a
-	// failed member changes those ordinals, only its unfinished snapshot
-	// cohort must start over; a streaming cohort keeps its checkpoint.
+	// A child may have persisted a snapshot failure just before shutdown.
+	// Recover it before any failed retry can be relaunched.
+	checked := map[string]bool{}
+	for _, obj := range state.Objects {
+		if obj.Cohort == "" || checked[obj.Cohort] {
+			continue
+		}
+		checked[obj.Cohort] = true
+		x, readErr := readSnapshotExclusions(o.ObjectStateFile + "." + obj.Cohort + ".mapping.json")
+		if readErr != nil {
+			return readErr
+		}
+		x.report(state, obj.Cohort)
+	}
+	// Track ordinals before pruning an unfinished snapshot cohort.
 	original := map[string][]int{}
 	for i, obj := range state.Objects {
 		if obj.Cohort != "" && obj.State != "failed" {
@@ -340,6 +470,9 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 		snapshots[cohort] = snapshots[cohort] || found && strings.HasPrefix(checkpoint.Position.File, "snapshot:")
 		if loadErr != nil {
 			return loadErr
+		}
+		if obj.JoinID != "" && cohort == state.JoinCohort && (!found || snapshots[cohort]) {
+			return isolationError("joined tables require the original streaming checkpoint")
 		}
 		stage, checkErr := prepareIsolatedObject(ctx, &child, ext, mapping, mapping.Tables[i], target, found)
 		if ctx.Err() != nil {
@@ -368,28 +501,51 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 			return nil
 		}
 		child := isolationOptions(o, cohort)
+		path := o.ObjectStateFile + "." + cohort + ".mapping.json"
+		exclusions, err := readSnapshotExclusions(path)
+		if err != nil {
+			return err
+		}
+		exclusions.report(state, cohort)
 		subset := *mapping
 		subset.Tables = nil
+		var firstJoined *externalsource.TableRule
 		for i, obj := range state.Objects {
+			if frozen, blocked := exclusions[strings.ToUpper(obj.Source)]; blocked {
+				subset.Tables = append(subset.Tables, frozen.Rule)
+				continue
+			}
 			if obj.Cohort == cohort && obj.State != "failed" {
+				// The primary replays dynamic rules after opening its original
+				// mapping. An explicit retry takes the rule as its own baseline.
+				if obj.JoinID != "" && cohort == state.JoinCohort {
+					if firstJoined == nil {
+						firstJoined = &mapping.Tables[i]
+					}
+					continue
+				}
 				subset.Tables = append(subset.Tables, mapping.Tables[i])
 				if obj.Resnapshot {
 					child.SnapshotMode = SnapshotTruncate
 				}
 			}
 		}
+		if len(subset.Tables) == 0 && firstJoined != nil {
+			subset.Tables = append(subset.Tables, *firstJoined)
+		}
 		if len(subset.Tables) == 0 {
 			return nil
 		}
-		path := o.ObjectStateFile + "." + cohort + ".mapping.json"
 		if err := saveIsolationJSON(path, &subset); err != nil {
 			return err
 		}
-		cmd, err := startIsolationChild(ctx, &child, path, cohort, done)
+		workerCtx, stop := context.WithCancel(ctx)
+		cmd, err := startIsolationChild(workerCtx, &child, path, cohort, state.JoinCohort, done)
 		if err != nil {
+			stop()
 			return err
 		}
-		workers[cohort] = cmd
+		workers[cohort] = &isolationWorker{pid: cmd.Process.Pid, cancel: stop}
 		log.Info("external source object worker started", zap.String("cohort", cohort), zap.Int("workerPID", cmd.Process.Pid), zap.String("applier", child.ApplierName))
 		for i := range state.Objects {
 			if state.Objects[i].Cohort == cohort && state.Objects[i].State != "failed" {
@@ -429,14 +585,40 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 			}
 			return state.save(o.ObjectStateFile)
 		case exit := <-done:
+			worker := workers[exit.cohort]
+			worker.cancel()
 			delete(workers, exit.cohort)
+			if ctx.Err() != nil {
+				return nil
+			}
+			child := isolationOptions(o, exit.cohort)
+			delete(stores, child.ApplierName)
+			if worker.retiring {
+				continue
+			}
+			if exit.cohort == state.JoinCohort {
+				// A handoff can commit between the last tick and a child fault.
+				if _, err = syncIsolationJoins(state, mapping, 0); err != nil {
+					return err
+				}
+			}
+			x, readErr := readSnapshotExclusions(o.ObjectStateFile + "." + exit.cohort + ".mapping.json")
+			if readErr != nil {
+				return readErr
+			}
+			excluded := x.report(state, exit.cohort)
 			var indexes []int
 			for i, obj := range state.Objects {
 				if obj.Cohort == exit.cohort && obj.State != "failed" {
 					indexes = append(indexes, i)
 				}
 			}
-			child := isolationOptions(o, exit.cohort)
+			if len(indexes) == 0 && excluded && exit.cohort != state.JoinCohort {
+				if err = state.save(o.ObjectStateFile); err != nil {
+					return err
+				}
+				continue
+			}
 			checkpoint, found, loadErr := loadCohort(&child)
 			if loadErr != nil {
 				return loadErr
@@ -444,6 +626,9 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 			failed := 0
 			for _, i := range indexes {
 				obj := &state.Objects[i]
+				if obj.JoinID != "" && exit.cohort == state.JoinCohort && (!found || strings.HasPrefix(checkpoint.Position.File, "snapshot:")) {
+					return isolationError("joined tables require the original streaming checkpoint")
+				}
 				if obj.Resnapshot {
 					child.SnapshotMode = SnapshotTruncate
 				}
@@ -490,6 +675,25 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 
 		case <-ticker.C:
 			changed := false
+			if owner := workers[state.JoinCohort]; owner != nil {
+				// Ownership was already committed by the live reader. A temporary
+				// ledger read failure must not interrupt its existing streams.
+				var joinErr error
+				changed, joinErr = syncIsolationJoins(state, mapping, owner.pid)
+				if joinErr != nil {
+					log.Warn("cannot refresh joined object status", zap.Error(externalsource.RedactError(joinErr)))
+				}
+			}
+			for cohort, worker := range workers {
+				exclusions, readErr := readSnapshotExclusions(o.ObjectStateFile + "." + cohort + ".mapping.json")
+				if readErr != nil {
+					return readErr
+				}
+				changed = exclusions.report(state, cohort) || changed
+				if worker.retireIfEmpty(state, cohort) {
+					log.Info("retiring empty isolation retry", zap.String("cohort", cohort), zap.Int("workerPID", worker.pid))
+				}
+			}
 			requests, readErr := readObjectRetries(o.ObjectRetryFile)
 			if readErr != nil {
 				message := externalsource.RedactError(readErr).Error()
@@ -522,6 +726,7 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 					mappingErr = isolationError("retry cannot change active task membership or global mapping settings")
 				}
 				if mappingErr == nil {
+					latest.Tables = append(latest.Tables, mapping.Tables[baseCount:]...)
 					mappingErr = updateFailedRules(state, latest)
 				}
 				if mappingErr != nil {
@@ -551,6 +756,7 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 					return nil
 				}
 				if checkErr != nil {
+					delete(stores, child.ApplierName)
 					if sharedObjectDependencyError(checkErr) {
 						log.Warn("external source object retry blocked by a shared dependency", zap.String("source", request.Source), zap.Error(externalsource.RedactError(checkErr)))
 						continue
@@ -570,7 +776,10 @@ func runObjectIsolation(ctx context.Context, o *Options, ext Extension) (runErr 
 					return err
 				}
 			}
-			for cohort := range workers {
+			for cohort, worker := range workers {
+				if worker.retiring {
+					continue
+				}
 				child := isolationOptions(o, cohort)
 				ckpt, found, loadErr := loadCohort(&child)
 				if loadErr != nil && targetConnectionLost(loadErr) {
@@ -647,13 +856,35 @@ func readObjectRetries(path string) ([]objectRetry, error) {
 	return requests, nil
 }
 
+type isolationWorker struct {
+	pid      int
+	cancel   context.CancelFunc
+	retiring bool
+}
+
+// Only the primary can gain new objects while running. Once a retry has
+// lost its last object it must stop mining. Its Wait result is still reaped.
+func (w *isolationWorker) retireIfEmpty(s *objectIsolationState, cohort string) bool {
+	if w.retiring || cohort == s.JoinCohort {
+		return false
+	}
+	for _, obj := range s.Objects {
+		if obj.Cohort == cohort && obj.State != "failed" {
+			return false
+		}
+	}
+	w.retiring = true
+	w.cancel()
+	return true
+}
+
 type isolationExit struct {
 	cohort string
 	err    error
 }
 
 func isolationChildArgs(args []string, o *Options, mapping string) []string {
-	overrides := map[string]string{"object-failure-policy": "stop", "object-state-file": "", "object-retry-file": "", "mapping": mapping, "applier-name": o.ApplierName, "source-id": o.SourceID, "pprof-addr": "", "snapshot": o.SnapshotMode, "log-file": "", "object-worker-parent": strconv.Itoa(os.Getpid())}
+	overrides := map[string]string{"object-failure-policy": "stop", "object-state-file": o.ObjectStateFile, "object-retry-file": "", "mapping": mapping, "applier-name": o.ApplierName, "source-id": o.SourceID, "pprof-addr": "", "snapshot": o.SnapshotMode, "log-file": "", "object-worker-parent": strconv.Itoa(os.Getpid())}
 	overrides["oracle-flashback"] = o.Oracle.Flashback
 	if !o.BaseTablesOnly {
 		overrides["oracle-view-inline-key-join"] = strconv.FormatBool(o.Oracle.ViewInlineKeyJoin)
@@ -687,7 +918,20 @@ func isolationChildArgs(args []string, o *Options, mapping string) []string {
 	return result
 }
 
-func startIsolationChild(ctx context.Context, o *Options, mapping, cohort string, done chan<- isolationExit) (*exec.Cmd, error) {
+// Only the primary capture may claim or replay a handoff. A single-object
+// retry has a different snapshot and must not compete for the same receipt.
+func isolationChildEnv(env []string, cohort, owner string) []string {
+	child := make([]string, 0, len(env))
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "TIBRIDGE_JOIN_") && (cohort != owner || !strings.HasPrefix(entry, "TIBRIDGE_JOIN_ROOT=")) {
+			continue
+		}
+		child = append(child, entry)
+	}
+	return child
+}
+
+func startIsolationChild(ctx context.Context, o *Options, mapping, cohort, owner string, done chan<- isolationExit) (*exec.Cmd, error) {
 	if err := os.Remove(mapping + ".error.json"); err != nil && !os.IsNotExist(err) {
 		return nil, errors.WrapError(errors.ErrExternalSourceCheckpoint, err, "clear prior worker failure")
 	}
@@ -695,7 +939,11 @@ func startIsolationChild(ctx context.Context, o *Options, mapping, cohort string
 	if err != nil {
 		return nil, errors.WrapError(errors.ErrExternalSourceInvalidConfig, err, "find object worker binary")
 	}
+	if cohort != owner {
+		o.ObjectStateFile = ""
+	}
 	cmd := exec.CommandContext(ctx, binary, isolationChildArgs(os.Args[1:], o, mapping)...)
+	cmd.Env = isolationChildEnv(os.Environ(), cohort, owner)
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 10 * time.Second
 	pipe, err := cmd.StdoutPipe()
@@ -734,6 +982,9 @@ func repairSnapshotCohorts(state *objectIsolationState, original map[string][]in
 			continue
 		}
 		next := isolationHash([]any{cohort, remaining})[:24]
+		if cohort == state.JoinCohort && len(remaining) > 0 {
+			state.JoinCohort = next
+		}
 		for _, i := range remaining {
 			state.Objects[i].Cohort = next
 			state.Objects[i].Resnapshot = true

@@ -507,7 +507,7 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 	// Keep the operation bounded, but leave time to return its result after the
 	// server's ordinary 60-second write deadline would otherwise close the socket.
 	if budget := taskResponseBudget(r.Method, action); budget > 0 {
-		if r.Method == http.MethodPost && (action == "start" || action == "resume" || action == "resync") {
+		if r.Method == http.MethodPost && (action == "start" || action == "resume" || action == "resync" || action == "add-table" || action == "retry-table") {
 			if task, ok := s.ticdc.Get(id); ok {
 				budget = ticdc.TaskStartBudget(task)
 			}
@@ -585,6 +585,35 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 			}
 			s.auditTiCDC(r, "task.object.retry", id, "accepted: "+request.Source)
 			writeJSON(w, http.StatusAccepted, map[string]string{"status": "accepted"})
+			return
+		}
+		if action == "add-table" || action == "retry-table" || action == "discard-table" {
+			var err error
+			if action == "add-table" {
+				var request struct {
+					Object ticdc.Object `json:"object"`
+				}
+				if !decodeTiCDC(w, r, &request) {
+					return
+				}
+				err = s.ticdc.AddTable(id, request.Object)
+			} else {
+				var request struct {
+					Source string `json:"source"`
+				}
+				if !decodeTiCDC(w, r, &request) {
+					return
+				}
+				err = s.ticdc.ManageAddedTable(id, request.Source, action == "discard-table")
+			}
+			if err != nil {
+				s.auditTiCDC(r, "task."+action, id, "rejected")
+				writeError(w, http.StatusConflict, err)
+				return
+			}
+			s.auditTiCDC(r, "task."+action, id, "accepted")
+			updated, _ := s.ticdc.Get(id)
+			writeJSON(w, http.StatusOK, updated)
 			return
 		}
 		if action == "objects" {
@@ -1046,13 +1075,7 @@ func (s *Server) handleTiCDCTask(w http.ResponseWriter, r *http.Request, path st
 	case "statistics":
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		var statistics ticdc.TaskStatistics
-		var err error
-		if r.URL.Query().Get("refresh") == "exact" {
-			statistics, err = s.ticdc.RefreshStatistics(ctx, id)
-		} else {
-			statistics, err = s.ticdc.CachedStatistics(id)
-		}
+		statistics, err := s.ticdc.DisplayStatistics(ctx, id, r.URL.Query().Get("refresh") == "exact")
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, err)
 			return
@@ -1080,7 +1103,7 @@ func taskResponseBudget(method, action string) time.Duration {
 	}
 	if method == http.MethodPost {
 		switch action {
-		case "start", "resume", "resync", "rollback-check", "objects", "prepare-target-tables", "repair-target-structure":
+		case "start", "resume", "resync", "rollback-check", "add-table", "retry-table", "objects", "prepare-target-tables", "repair-target-structure":
 			return 2 * time.Minute
 		}
 	}

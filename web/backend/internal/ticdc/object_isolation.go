@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -17,6 +18,8 @@ import (
 const objectIsolationCapability = "oracle-object-isolation-v1"
 
 type ObjectRuntime struct {
+	Resnapshot   bool     `json:"resnapshot,omitempty"`
+	JoinID       string   `json:"join_id,omitempty"`
 	Source       string   `json:"source"`
 	Kind         string   `json:"kind"`
 	Target       string   `json:"target"`
@@ -45,6 +48,7 @@ type objectStateDocument struct {
 	Version    int             `json:"version"`
 	Capability string          `json:"capability"`
 	Identity   string          `json:"identity"`
+	JoinCohort string          `json:"join_cohort"`
 	Objects    []ObjectRuntime `json:"objects"`
 	RetryIDs   []string        `json:"retry_ids"`
 	UpdatedAt  string          `json:"updated_at"`
@@ -87,6 +91,50 @@ func readObjectState(s *store, t Task, kind string) (objectStateDocument, error)
 	for _, obj := range t.Objects {
 		if obj.Kind == kind {
 			expected[obj.Source] = obj
+		}
+	}
+	// The receipt, coordinator ledger and expanded parent mapping can be
+	// published in either order. Only show configured objects, and never
+	// infer a new table's health or PID from another member of its cohort.
+	if kind == "table" {
+		merged := make(map[string]string, len(t.merged))
+		for _, m := range t.merged {
+			merged[m.Source] = m.ID
+		}
+		visible := doc.Objects[:0]
+		seen := map[string]bool{}
+		for _, entry := range doc.Objects {
+			if seen[entry.Source] {
+				return doc, errors.New("对象状态包含重复对象")
+			}
+			seen[entry.Source] = true
+			if entry.JoinID != "" {
+				if !joinWorkerName.MatchString(entry.JoinID) {
+					return doc, errors.New("无效的表交接记录")
+				}
+				if _, ok := expected[entry.Source]; !ok {
+					var receipt struct {
+						Rule   Object
+						Engine string
+						End    uint64
+					}
+					if err := readObjectJSON(filepath.Join(s.joinRoot(t.ID), entry.JoinID, "joined"), &receipt); err != nil || receipt.Engine != t.Engine || receipt.End == 0 || receipt.Rule.Source != entry.Source {
+						return doc, errors.New("对象状态与表交接记录不一致")
+					}
+					continue
+				}
+				if merged[entry.Source] != entry.JoinID {
+					return doc, errors.New("对象状态与任务映射不一致")
+				}
+				entry.JoinID = ""
+			}
+			visible = append(visible, entry)
+		}
+		doc.Objects = visible
+		for _, m := range t.merged {
+			if !seen[m.Source] {
+				doc.Objects = append(doc.Objects, ObjectRuntime{Source: m.Source, State: "initializing", Stage: "stream"})
+			}
 		}
 	}
 	if len(expected) != len(doc.Objects) {

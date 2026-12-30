@@ -48,7 +48,7 @@ func ValidateOceanBaseCheckpoint(ctx context.Context, db *sql.DB, server string,
 	return checkOceanBaseBinlogFile(ctx, db, server, pos.file, pos.pos)
 }
 
-func checkOceanBaseBinlogFile(ctx context.Context, db *sql.DB, expected, file string, offset uint32) error {
+func checkOceanBaseBinlogFile(ctx context.Context, db *sql.DB, expected, file string, offset uint64) error {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return errors.WrapError(errors.ErrMySQLConnectionError, err, "connect dedicated OceanBase Binlog instance")

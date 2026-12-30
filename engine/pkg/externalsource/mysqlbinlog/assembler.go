@@ -41,6 +41,12 @@ const maxTxnBytes = 32 << 20
 // an XID (or COMMIT), or a single statement such as DDL. The end of a group is
 // where streaming can resume.
 type assembler struct {
+	// One floor per waiting table. Traffic on unrelated tables does not
+	// invalidate an offer even if it continually advances the binlog.
+	joinFloor       map[string]gate
+	lastWorkerWrite gate
+
+	joined  map[*Table]gate
 	planDDL func(database, statement string, sqlMode uint64) (DDLPlan, error)
 
 	server   string
@@ -58,7 +64,7 @@ type assembler struct {
 	fixedMetadata bool
 	collations    map[string]string
 	retracked     []*Table
-	retrackedEnd  uint32
+	retrackedEnd  uint64
 
 	charsets                map[uint64]string
 	loc                     *time.Location
@@ -75,9 +81,9 @@ type assembler struct {
 	// file and end are the binlog file and the end of the last complete
 	// group, reported is the position last handed to the sink.
 	file         string
-	end          uint32
+	end          uint64
 	reportedFile string
-	reportedEnd  uint32
+	reportedEnd  uint64
 	prefix       *binlogPrefix
 	endSeal      string
 	reportedSeal string
@@ -91,7 +97,8 @@ type assembler struct {
 
 // group is the open event group of one transaction.
 type group struct {
-	start uint32
+	waiting map[string]bool
+	start   uint64
 	// begun is set by BEGIN: statements up to the COMMIT belong to the
 	// transaction.
 	begun      bool
@@ -108,7 +115,7 @@ type group struct {
 	spill   *binlogRowSpill
 }
 
-func newAssembler(cfg *Config, file string, pos uint32, seq uint64) *assembler {
+func newAssembler(cfg *Config, file string, pos uint64, seq uint64) *assembler {
 	return &assembler{
 		planDDL:  cfg.PlanDDL,
 		server:   cfg.ServerUUID,
@@ -134,17 +141,25 @@ func newAssembler(cfg *Config, file string, pos uint32, seq uint64) *assembler {
 // event takes the next binlog event and returns the transactions it
 // completes, and the part of a large transaction it fills.
 func (a *assembler) event(ev *replication.BinlogEvent) ([]*externalsource.Txn, error) {
+	var end uint64
 	if a.prefix != nil {
 		if err := a.prefix.add(ev); err != nil {
 			return nil, err
 		}
+		end = a.prefix.offset
 		if _, err := (position{server: a.server, file: a.prefix.file, pos: a.prefix.offset}).withSeal(a.prefix.sum()); err != nil {
 			return nil, err
 		}
+	} else {
+		end = uint64(ev.Header.LogPos)
 	}
+	return a.eventAt(ev, end)
+}
+
+func (a *assembler) eventAt(ev *replication.BinlogEvent, end uint64) ([]*externalsource.Txn, error) {
 	switch e := ev.Event.(type) {
 	case *replication.RotateEvent:
-		if a.prefix != nil && ev.Header.LogPos == 0 {
+		if a.prefix != nil && syntheticRotate(ev.Header) {
 			return nil, nil
 		} // Matching new-file introduction was checked by prefix.add.
 		if a.group != nil {
@@ -165,7 +180,7 @@ func (a *assembler) event(ev *replication.BinlogEvent) ([]*externalsource.Txn, e
 			}
 			a.endSeal = ""
 		}
-		a.file, a.end = string(e.NextLogName), uint32(e.Position)
+		a.file, a.end = string(e.NextLogName), e.Position
 		return nil, nil
 	case *replication.FormatDescriptionEvent:
 		return nil, a.setFormat(ev.RawData)
@@ -177,9 +192,9 @@ func (a *assembler) event(ev *replication.BinlogEvent) ([]*externalsource.Txn, e
 		for _, inner := range e.Events {
 			pe, err := a.payload.Parse(inner.RawData)
 			if err != nil {
-				return nil, errUnsupported(fmt.Sprintf("decode the compressed transaction at %s:%d: %v", a.file, ev.Header.LogPos, err))
+				return nil, errUnsupported(fmt.Sprintf("decode the compressed transaction at %s:%d: %v", a.file, end, err))
 			}
-			t, err := a.handle(pe, ev.Header.LogPos, true)
+			t, err := a.handle(pe, end, true)
 			if err != nil {
 				return nil, err
 			}
@@ -191,14 +206,14 @@ func (a *assembler) event(ev *replication.BinlogEvent) ([]*externalsource.Txn, e
 		return txns, nil
 	}
 	if a.prefix != nil && ev.Header.EventType == replication.PREVIOUS_GTIDS_EVENT && a.group == nil {
-		a.end, a.endSeal = ev.Header.LogPos, a.prefix.sum()
+		a.end, a.endSeal = end, a.prefix.sum()
 	}
 	if a.prefix != nil && ev.Header.EventType == replication.STOP_EVENT && a.group == nil {
 		// MySQL shutdown closes the old file with STOP instead of a
 		// physical ROTATE. Account for these bytes at the sealed boundary.
 		a.end, a.endSeal = a.prefix.offset, a.prefix.sum()
 	}
-	return a.handle(ev, ev.Header.LogPos, false)
+	return a.handle(ev, end, false)
 }
 
 // setFormat prepares the parser of compressed transactions from the format
@@ -221,8 +236,8 @@ func (a *assembler) setFormat(raw []byte) error {
 
 // handle takes an event that ends at end; an event of a compressed
 // transaction ends with the transaction payload.
-func (a *assembler) handle(ev *replication.BinlogEvent, end uint32, inPayload bool) ([]*externalsource.Txn, error) {
-	start := end - ev.Header.EventSize
+func (a *assembler) handle(ev *replication.BinlogEvent, end uint64, inPayload bool) ([]*externalsource.Txn, error) {
+	start := end - uint64(ev.Header.EventSize)
 	if inPayload {
 		start = end
 	}
@@ -257,7 +272,7 @@ func (a *assembler) handle(ev *replication.BinlogEvent, end uint32, inPayload bo
 	return nil, nil
 }
 
-func (a *assembler) begin(start uint32, gtid string, commitMicros uint64) error {
+func (a *assembler) begin(start uint64, gtid string, commitMicros uint64) error {
 	if a.completeGTIDs {
 		if a.completeBytes <= 0 {
 			return errUnsupported("complete GTID coverage requires a complete transaction budget")
@@ -276,7 +291,7 @@ func (a *assembler) begin(start uint32, gtid string, commitMicros uint64) error 
 	return nil
 }
 
-func (a *assembler) query(e *replication.QueryEvent, start, end uint32) ([]*externalsource.Txn, error) {
+func (a *assembler) query(e *replication.QueryEvent, start, end uint64) ([]*externalsource.Txn, error) {
 	query := clientText(e.Query, e.StatusVars)
 	if a.completeGTIDs && a.group == nil {
 		return nil, errUnsupported("complete GTID coverage found a statement without its GTID")
@@ -378,7 +393,16 @@ func (a *assembler) rows(typ replication.EventType, e *replication.RowsEvent) ([
 		return nil, errUnsupported("complete GTID coverage found row events without their GTID")
 	}
 	t := a.captured.get(string(e.Table.Schema), string(e.Table.Table))
-	if t == nil {
+	if t == nil && len(a.joinFloor) > 0 && a.group != nil {
+		key := a.captured.key(string(e.Table.Schema), string(e.Table.Table))
+		if _, ok := a.joinFloor[key]; ok {
+			if a.group.waiting == nil {
+				a.group.waiting = map[string]bool{}
+			}
+			a.group.waiting[key] = true
+		}
+	}
+	if t == nil || a.copiedByWorker(t) {
 		return nil, nil
 	}
 	if a.group == nil {
@@ -479,7 +503,7 @@ func (a *assembler) rows(typ replication.EventType, e *replication.RowsEvent) ([
 
 // takeRetracked returns the tracked definitions that DDL changed since the
 // last call, and the position of the binlog file they hold from.
-func (a *assembler) takeRetracked() ([]*Table, uint32) {
+func (a *assembler) takeRetracked() ([]*Table, uint64) {
 	tables := a.retracked
 	a.retracked = nil
 	return tables, a.retrackedEnd
@@ -503,10 +527,15 @@ func valuesSize(cols []externalsource.Column) int {
 
 // finish ends the open group at end and returns its transaction, if it
 // changed captured tables, or every complete GTID in watermark mode.
-func (a *assembler) finish(end uint32) ([]*externalsource.Txn, error) {
+func (a *assembler) finish(end uint64) ([]*externalsource.Txn, error) {
 	g := a.group
 	if a.completeGTIDs && (g == nil || g.gtid == "" || g.flushed) {
 		return nil, errUnsupported("complete GTID coverage found an incomplete transaction boundary")
+	}
+	if g != nil {
+		for k := range g.waiting {
+			a.joinFloor[k] = gate{file: a.file, pos: end}
+		}
 	}
 	if g != nil && g.spill != nil {
 		if err := g.restoreSpill(); err != nil {
@@ -530,7 +559,7 @@ func (a *assembler) finish(end uint32) ([]*externalsource.Txn, error) {
 	return []*externalsource.Txn{txn}, nil
 }
 
-func (a *assembler) xaPrepared(end uint32) error {
+func (a *assembler) xaPrepared(end uint64) error {
 	if a.completeGTIDs {
 		return errUnsupported("complete GTID coverage does not support XA transactions")
 	}
@@ -548,7 +577,7 @@ func (a *assembler) xaPrepared(end uint32) error {
 	return nil
 }
 
-func (a *assembler) txn(g *group, end uint32) *externalsource.Txn {
+func (a *assembler) txn(g *group, end uint64) *externalsource.Txn {
 	a.seq++
 	return &externalsource.Txn{
 		CommitSeq:      a.seq,

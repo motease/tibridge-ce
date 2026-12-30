@@ -33,7 +33,7 @@ import (
 // copy holds the transactions that end there or before, and none after.
 type gate struct {
 	file     string
-	pos      uint32
+	pos      uint64
 	seal     string
 	clock    *ReadClock
 	coverage string
@@ -43,16 +43,16 @@ func (g gate) String() string { return fmt.Sprintf("%s:%d", g.file, g.pos) }
 
 func parseGate(s string) (gate, error) {
 	file, pos, ok := strings.Cut(s, ":")
-	n, err := strconv.ParseUint(pos, 10, 32)
+	n, err := strconv.ParseUint(pos, 10, 64)
 	if !ok || file == "" || err != nil {
 		return gate{}, errors.ErrExternalSourceCheckpoint.GenWithStackByArgs(fmt.Sprintf("invalid row key copy gate %q", s))
 	}
-	return gate{file: file, pos: uint32(n)}, nil
+	return gate{file: file, pos: n}, nil
 }
 
 // covers reports whether a transaction that ends at file:pos is in the
 // copy. Binlog files of a server are named in order.
-func (g gate) covers(file string, pos uint32) bool {
+func (g gate) covers(file string, pos uint64) bool {
 	return file < g.file || file == g.file && pos <= g.pos
 }
 
@@ -146,7 +146,7 @@ func SnapshotGate(ctx context.Context, db *sql.DB, conn *sql.Conn, quoted string
 // barrier is released. quoted is a generated list of quoted table names.
 func snapshotGate(ctx context.Context, db *sql.DB, conn *sql.Conn, quoted string, lockWait time.Duration,
 	prepare func(*sql.Conn) error,
-	seal func(string, uint32, string) error,
+	seal func(string, uint64, string) error,
 ) (position string, end func(), err error) {
 	end = func() {}
 	lock, err := db.Conn(ctx)

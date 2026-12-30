@@ -4,10 +4,10 @@ Linux 安装包采用 `.tar.gz` 格式。安装机需要 systemd、bash、Python
 
 ## 安装
 
-在安装包和同名 `.sha256` 所在目录校验并解压。下面以 v1.0.0 的 Linux amd64 包为例，其他版本或架构请替换第一行的包名。
+在安装包和同名 `.sha256` 所在目录校验并解压。下面以 v1.2.0 的 Linux amd64 包为例，其他版本或架构请替换第一行的包名。
 
 ```sh
-pkg=tibridge-v1.0.0-linux-amd64.tar.gz
+pkg=tibridge-v1.2.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -91,7 +91,7 @@ PostgreSQL 示例通过 TLS 连接，在 `tibridge_meta.public` 中创建元数�
 2. 在存放新版安装包和同名 `.sha256` 的目录执行以下命令。将第一行换成实际包名，校验成功后会解压到独立的临时目录并进入新版目录。
 
    ```sh
-   pkg=tibridge-v1.0.0-linux-amd64.tar.gz
+   pkg=tibridge-v1.2.0-linux-amd64.tar.gz
    upgrade_dir=$(mktemp -d) &&
      sha256sum -c "$pkg.sha256" &&
      tar -xzf "$pkg" -C "$upgrade_dir" &&
@@ -147,8 +147,8 @@ sudo journalctl -u tibridge-ce.service -f
 
 在 tibridge-ce 工程根目录构建。构建机使用目标 Linux 架构、`engine/go.mod` 指定的 Go 工具链、Node.js 20、npm、make、tar、gzip 和 GNU coreutils。
 
-在工程根目录的 `VERSION` 文件中填写发布版本号，当前为 `v1.0.0`。执行 `make package` 使用此版本，也可用 `make package PACKAGE_VERSION=v1.0.1` 临时指定本次版本。支持 `v1.1.0-rc.1` 形式的预发布版本。
+在工程根目录的 `VERSION` 文件中填写发布版本号，当前为 `v1.2.0`。执行 `make package` 使用此版本，也可用 `make package PACKAGE_VERSION=v1.2.1` 临时指定本次版本。支持 `v1.2.0-rc.1` 形式的预发布版本。
 
-安装包命名为 `{product}-{version}-{os}-{arch}.{ext}`。Linux amd64 的当前产物为 `dist/tibridge-v1.0.0-linux-amd64.tar.gz` 和同名 `.sha256` 文件。在 Linux arm64 主机上构建时，架构字段为 `arm64`。解压后的顶层目录与去掉 `.tar.gz` 的包名一致。
+安装包命名为 `{product}-{version}-{os}-{arch}.{ext}`。Linux amd64 的当前产物为 `dist/tibridge-v1.2.0-linux-amd64.tar.gz` 和同名 `.sha256` 文件。在 Linux arm64 主机上构建时，架构字段为 `arm64`。解压后的顶层目录与去掉 `.tar.gz` 的包名一致。
 
 默认读取工程内的 `engine/`，可用 `ENGINE_DIR` 覆盖引擎目录、`OUTPUT_DIR` 覆盖输出目录。直接从源码打包时，包内 `BUILD` 的 `ENGINE_REVISION` 和 `WEB_REVISION` 均为 `source`。如需标记确切来源，可传入 `SOURCE_REVISION` 指定完整的 40 位提交号，也可分别指定原有的两个版本字段。包内同时记录产品名、发布版本、操作系统和架构，Web 的 `/api/health` 返回同一发布版本。`SHA256SUMS` 记录程序、脚本、静态资源和许可证摘要。可编辑的 `tibridge.conf` 独立于文件摘要。

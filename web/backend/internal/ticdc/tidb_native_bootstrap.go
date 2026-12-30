@@ -442,6 +442,10 @@ func runNativeBootstrap(ctx context.Context, t Task, dir, binary string, db *sql
 		}
 	}
 	defer func() {
+		if errors.Is(retErr, errNativeJoined) {
+			retErr = nil
+			return
+		}
 		if ctx.Err() != nil && errors.Is(retErr, context.Canceled) {
 			retErr = nil
 		}

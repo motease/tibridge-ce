@@ -738,8 +738,7 @@ func (m *miner) copyObjects(ctx context.Context, db *sql.DB, objects []SnapshotT
 		if err != nil {
 			return err
 		}
-		log.Info("oracle logminer snapshot copied a table",
-			zap.String("table", st.owner+"."+st.table), zap.Uint64("scn", scn), zap.Int64("rows", copied))
+		m.logSnapshotTable(sink, st.owner+"."+st.table, scn, copied)
 		if i+1 < len(tables) {
 			if err := m.cfg.SnapshotPacer.BetweenObjects(ctx); err != nil {
 				return err
@@ -749,6 +748,23 @@ func (m *miner) copyObjects(ctx context.Context, db *sql.DB, objects []SnapshotT
 	log.Info("oracle logminer snapshot finished",
 		zap.Int("tables", len(tables)), zap.Int64("rows", readRows), zap.Uint64("scn", scn))
 	return nil
+}
+
+// An isolated conversion failure still consumes the table's batch ordinals.
+// Its source reads are not evidence of a successful copy.
+func (m *miner) logSnapshotTable(sink externalsource.TxnSink, name string, scn uint64, rows int64, extra ...zap.Field) {
+	if isolated, ok := sink.(interface{ SnapshotExcluded(string) bool }); ok {
+		source := name
+		if m.cfg.PDB != "" {
+			source = strings.ToUpper(m.cfg.PDB) + "." + source
+		}
+		if isolated.SnapshotExcluded(source) {
+			log.Warn("oracle logminer skipped isolated snapshot table", zap.String("table", name), zap.Uint64("scn", scn), zap.Int64("rowsRead", rows))
+			return
+		}
+	}
+	fields := []zap.Field{zap.String("table", name), zap.Uint64("scn", scn), zap.Int64("rows", rows)}
+	log.Info("oracle logminer snapshot copied a table", append(fields, extra...)...)
 }
 
 // snapshotConn opens a session of db with the text formats of the capture,

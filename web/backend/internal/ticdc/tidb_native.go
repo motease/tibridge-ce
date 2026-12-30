@@ -712,8 +712,15 @@ func pauseBoundFeed(ctx context.Context, t Task, path string) {
 }
 
 func pauseTiDBTask(ctx context.Context, t Task, path string) error {
+	return pauseTiDBTaskWithState(ctx, t, path, false)
+}
+
+func pauseTiDBTaskWithState(ctx context.Context, t Task, path string, required bool) error {
 	s, err := readNativeState(path)
 	if os.IsNotExist(err) {
+		if required {
+			return errors.New("缺少已接管新增表的 TiCDC 状态，无法确认 changefeed 已暂停")
+		}
 		if nativeUsesBootstrap(t) {
 			if _, statErr := os.Stat(filepath.Join(filepath.Dir(path), nativeBootstrapFile)); !os.IsNotExist(statErr) {
 				return errors.New("缺少 Web 引导身份，不能确认原生 changefeed 已暂停")
@@ -930,6 +937,10 @@ func RunTiDBWorker(args []string) (retErr error) {
 	// Even failure during initial copying must stop remote writers. A forced kill
 	// is handled by the platform's pause path, which does not rely on worker PID.
 	defer func() {
+		if errors.Is(retErr, errNativeJoined) {
+			retErr = nil
+			return
+		}
 		// A user pause cancels an in-flight snapshot query or its throttle wait.
 		// Keep real errors, including failure to confirm the remote pause, visible.
 		if ctx.Err() != nil && errors.Is(retErr, context.Canceled) {
@@ -1163,6 +1174,26 @@ func watchNativeFeed(ctx context.Context, c nativeHTTP, t Task, s nativeState) e
 		return err
 	}
 	var retrySince time.Time
+	root := os.Getenv("TIBRIDGE_JOIN_ROOT")
+	var progress chan uint64
+	if root != "" && os.Getenv("TIBRIDGE_JOIN_WORKER") == "" {
+		progress = make(chan uint64, 1)
+		watchCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
+		go func() {
+			defer close(done)
+			watches := nativeWatches{}
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case frontier := <-progress:
+					watches.poll(watchCtx, c, root, t, s, frontier)
+				}
+			}
+		}()
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1191,6 +1222,15 @@ func watchNativeFeed(ctx context.Context, c nativeHTTP, t Task, s nativeState) e
 			}
 			if f.State == "failed" || f.State == "finished" || f.State == "stopped" || f.Error != nil && f.State != "warning" {
 				return fmt.Errorf("原生 changefeed 状态 %s，请检查原生服务脱敏日志", f.State)
+			}
+			if f.State == "normal" && f.Error == nil && f.CheckpointTS > 0 {
+				if nativeHandoff(root, t) {
+					return errNativeJoined
+				}
+				select {
+				case progress <- f.CheckpointTS:
+				default:
+				}
 			}
 			nativeLog("tidb native checkpoint", fmt.Sprintf("[checkpointPosition=tso:%d] [checkpointLagSeconds=%.3f]", f.CheckpointTS, nonNegative(time.Since(time.UnixMilli(int64(f.CheckpointTS>>18))).Seconds())))
 		}

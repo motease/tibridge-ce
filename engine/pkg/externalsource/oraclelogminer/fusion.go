@@ -56,7 +56,7 @@ func runFusion(ctx context.Context, cfg Config, start externalsource.Checkpoint,
 		}
 		initial.Position = restartPosition(restart)
 	}
-	key := strings.Join(append([]string{cfg.WindowStateKey, cfg.FusionID, cfg.PDB}, append(append([]string{}, cfg.Tables...), cfg.Views...)...), "\x00")
+	key := fusionBufferKey(cfg)
 	digest := sha256.Sum256([]byte(key))
 	identity := hex.EncodeToString(digest[:])
 	dir := filepath.Join(cfg.TxnStateDir, "fusion", identity)
@@ -109,9 +109,33 @@ func runFusion(ctx context.Context, cfg Config, start externalsource.Checkpoint,
 			}
 			log.Info("oracle fusion snapshot is durable and buffered log replay begins", zap.String("source", "logminer"), zap.Uint64("snapshotSCN", scn))
 		}
-		return drainFusion(gctx, q, sink, observePersisted)
+		var worker *miningJoin
+		if cfg.LiveJoin.Worker() && !cfg.NoDictionary {
+			worker = &miningJoin{j: cfg.LiveJoin, lastWrite: initial.CommitSeq}
+		}
+		return drainFusion(gctx, q, sink, observePersisted, worker, &miner{cfg: cfg})
 	})
 	return g.Wait()
+}
+
+// The journal generation belongs to the initial mapping. Replayed routes
+// expand the mining predicate, never the identity of the existing outbox.
+func fusionBufferKey(cfg Config) string {
+	joined := map[string]bool{}
+	if cfg.LiveJoin != nil {
+		for _, r := range cfg.LiveJoin.Replay {
+			if name, err := oracleJoinName(r.Rule.Source); err == nil {
+				joined[name] = true
+			}
+		}
+	}
+	parts := []string{cfg.WindowStateKey, cfg.FusionID, cfg.PDB}
+	for _, name := range cfg.Tables {
+		if !joined[strings.ToUpper(name)] {
+			parts = append(parts, name)
+		}
+	}
+	return strings.Join(append(parts, cfg.Views...), "\x00")
 }
 
 func waitFusionSnapshot(ctx context.Context, persisted func() externalsource.Checkpoint, seq uint64) error {
@@ -123,7 +147,7 @@ func waitFusionSnapshot(ctx context.Context, persisted func() externalsource.Che
 	return ctx.Err()
 }
 
-func drainFusion(ctx context.Context, q *fusionBuffer, sink externalsource.TxnSink, persisted func() externalsource.Checkpoint) error {
+func drainFusion(ctx context.Context, q *fusionBuffer, sink externalsource.TxnSink, persisted func() externalsource.Checkpoint, worker *miningJoin, m *miner) error {
 	after := persisted().CommitSeq
 	q.progress.delivered.Store(after)
 	var reclaimed uint64
@@ -149,6 +173,11 @@ func drainFusion(ctx context.Context, q *fusionBuffer, sink externalsource.TxnSi
 			return err
 		}
 		if txn == nil {
+			// The collector may have mined ahead. Only the consumer owns the
+			// target and may advertise an already persisted window heartbeat.
+			if err := worker.tick(m, 0); err != nil {
+				return err
+			}
 			if !reported && persisted().CommitSeq >= q.Watermark().CommitSeq {
 				log.Info("oracle fusion buffered replay reached its durable capture position", zap.String("source", "logminer"))
 				reported = true
@@ -157,6 +186,10 @@ func drainFusion(ctx context.Context, q *fusionBuffer, sink externalsource.TxnSi
 				return err
 			}
 			continue
+		}
+		// Withdraw before submitting even a single later record.
+		if err := worker.beforeApply(txn); err != nil {
+			return err
 		}
 		applied := q.progress.consumerApply.start()
 		_, err = sink.Apply(ctx, txn)

@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -23,7 +24,7 @@ var errNoEarlierCommit = errors.New("no retained binlog commit before requested 
 // ResolveIncrementalStart pins a file:offset on the same source connection as
 // its UUID and high-water mark. The dump used for time resolution independently
 // checks the UUID and never changes a durable cursor.
-func ResolveIncrementalStart(ctx context.Context, db *sql.DB, sc replication.BinlogSyncerConfig, file string, pos uint32, at time.Time) (string, string, error) {
+func ResolveIncrementalStart(ctx context.Context, db *sql.DB, sc replication.BinlogSyncerConfig, file string, pos uint64, at time.Time) (string, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	conn, err := db.Conn(ctx)
@@ -74,7 +75,7 @@ func ResolveIncrementalStart(ctx context.Context, db *sql.DB, sc replication.Bin
 			if errOpen != nil {
 				return "", "", errOpen
 			}
-			file, pos, err = binlogTimeBoundary(ctx, reader, file, last, high, at)
+			file, pos, err = binlogTimeBoundary(ctx, reader, uuid, file, last, high, at)
 			closeStream()
 			if err == nil {
 				break
@@ -88,6 +89,10 @@ func ResolveIncrementalStart(ctx context.Context, db *sql.DB, sc replication.Bin
 	}
 	if !binlogStartFile.MatchString(file) || len(file)+len(uuid)+1 > maxPositionFile || pos < 4 || file == last && pos > high {
 		return "", "", fmt.Errorf("invalid MySQL start position or position ahead of current binlog")
+	}
+	// A new incremental task has no prefix seal for a 64-bit restart.
+	if pos > math.MaxUint32 {
+		return "", "", fmt.Errorf("MySQL direct start offset exceeds 32 bits; choose a boundary in the next binlog")
 	}
 	if err := checkBinlogFile(ctx, conn, file, pos); err != nil {
 		return "", "", err
@@ -117,24 +122,45 @@ func transactionBoundaryEvent(name string) bool {
 // MySQL 8.0 records immediate_commit_timestamp in both named and anonymous
 // GTIDs. Event-header times are statement timestamps and are unsafe for a
 // long-running transaction. Never substitute them or silently seek to now.
-func binlogTimeBoundary(ctx context.Context, reader BinlogEventReader, file, last string, high uint32, at time.Time) (string, uint32, error) {
+func binlogTimeBoundary(ctx context.Context, reader BinlogEventReader, server, file, last string, high uint64, at time.Time) (string, uint64, error) {
+	prefix, err := newBinlogPrefix(server, file)
+	if err != nil {
+		return "", 0, err
+	}
 	prior := false
 	for {
 		ev, err := reader.GetEvent(ctx)
 		if err != nil {
 			return "", 0, err
 		}
+		// LogPos wraps at 4 GiB. Track physical boundaries exactly as the
+		// checkpoint verifier does, including artificial dump rotations.
+		start := prefix.offset
+		if err := prefix.add(ev); err != nil {
+			return "", 0, err
+		}
 		var micros uint64
 		switch x := ev.Event.(type) {
 		case *replication.RotateEvent:
-			file = string(x.NextLogName)
+			if syntheticRotate(ev.Header) {
+				continue
+			}
+			next := string(x.NextLogName)
+			if order, err := comparePhysicalFiles(file, next); err != nil || order >= 0 || x.Position != 4 {
+				return "", 0, fmt.Errorf("unexpected binlog rotation from %s to %s", file, next)
+			}
+			file = next
+			prefix, err = newBinlogPrefix(server, file)
+			if err != nil {
+				return "", 0, err
+			}
 			continue
 		case *replication.GTIDEvent:
 			micros = x.ImmediateCommitTimestamp
 		case *replication.GtidTaggedLogEvent:
 			micros = x.ImmediateCommitTimestamp
 		default:
-			if file == last && ev.Header.LogPos >= high {
+			if file == last && prefix.offset >= high {
 				if !prior {
 					return "", 0, errNoEarlierCommit
 				}
@@ -142,14 +168,14 @@ func binlogTimeBoundary(ctx context.Context, reader BinlogEventReader, file, las
 			}
 			continue
 		}
-		if micros == 0 || ev.Header.LogPos < ev.Header.EventSize+4 {
+		if micros == 0 {
 			return "", 0, fmt.Errorf("MySQL binlog lacks trustworthy transaction commit timestamps; specify file:position")
 		}
 		if !time.UnixMicro(int64(micros)).Before(at) {
 			if !prior {
 				return "", 0, errNoEarlierCommit
 			}
-			return file, ev.Header.LogPos - ev.Header.EventSize, nil
+			return file, start, nil
 		}
 		prior = true
 	}

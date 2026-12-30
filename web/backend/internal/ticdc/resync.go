@@ -49,14 +49,12 @@ type resyncChallenge struct {
 }
 
 func (c *Controller) PrepareResync(id string) (ResyncPlan, error) {
-	task, err := c.runner.resyncCandidate(id)
+	group, err := c.runner.resyncGroup(id)
 	if err != nil {
 		return ResyncPlan{}, err
 	}
-	if _, _, err := c.runner.mysqlRowPreflight(context.Background(), task); err != nil {
-		return ResyncPlan{}, fmt.Errorf("重新全量前大行预检失败: %w", err)
-	}
-	if err := c.checkResyncDDL(context.Background(), task); err != nil {
+	task := group.combined
+	if err := c.checkResyncMembers(context.Background(), group); err != nil {
 		return ResyncPlan{}, err
 	}
 	targets := resyncTargets(task)
@@ -82,7 +80,7 @@ func (c *Controller) PrepareResync(id string) (ResyncPlan, error) {
 	if c.resyncNow != nil {
 		now = c.resyncNow()
 	}
-	challenge := resyncChallenge{TaskID: id, TaskName: task.Name, Fingerprint: resyncFingerprint(task), ExpiresAt: now.Add(resyncChallengeTTL), Targets: targets}
+	challenge := resyncChallenge{TaskID: id, TaskName: task.Name, Fingerprint: group.fingerprint(), ExpiresAt: now.Add(resyncChallengeTTL), Targets: targets}
 	c.resyncMu.Lock()
 	if c.resyncChallenges == nil {
 		c.resyncChallenges = make(map[string]resyncChallenge)
@@ -101,7 +99,7 @@ func (c *Controller) PrepareResync(id string) (ResyncPlan, error) {
 	return ResyncPlan{
 		Challenge: token, ExpiresAt: challenge.ExpiresAt.UTC().Format(time.RFC3339), TaskID: id,
 		TaskName: task.Name, TargetAddress: task.Target.Address, TargetDatabase: database, TargetObjects: resyncNames(targets),
-		ConfirmationText: task.Name, ResetAction: resyncResetAction(task),
+		ConfirmationText: task.Name, ResetAction: group.action(),
 	}, nil
 }
 
@@ -129,28 +127,39 @@ func (c *Controller) Resync(id string, request ResyncRequest) error {
 	delete(c.resyncChallenges, request.Challenge)
 	c.resyncMu.Unlock()
 
-	task, err := c.runner.resyncCandidate(id)
-	if err != nil {
-		return err
-	}
-	if resyncFingerprint(task) != challenge.Fingerprint {
-		return errors.New("任务配置或状态已变化，请重新确认")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	if task.PGOrderedCommit {
-		if err := checkPGOrderedCommitEngine(ctx, c.runner.cdc); err != nil {
+	return c.groupOperation(id, func(_ Task, _ []Task) error {
+		group, err := c.runner.resyncGroup(id)
+		if err != nil {
 			return err
 		}
-	}
-	if _, _, err := c.runner.mysqlRowPreflight(ctx, task); err != nil {
-		return fmt.Errorf("大行预检失败，未清理目标表和检查点: %w", err)
-	}
-	if err := c.executeResync(ctx, task, challenge); err != nil {
-		return err
-	}
-	c.invalidateTaskStatistics(id)
-	return nil
+		if group.fingerprint() != challenge.Fingerprint {
+			return errors.New("任务配置或状态已变化，请重新确认")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		for _, member := range group.members {
+			if member.PGOrderedCommit {
+				if err := checkPGOrderedCommitEngine(ctx, c.runner.cdc); err != nil {
+					return err
+				}
+				break
+			}
+		}
+		if err := c.checkResyncMembers(ctx, group); err != nil {
+			return err
+		}
+		if err := c.cleanupMerged(group.combined); err != nil {
+			return err
+		}
+		err = c.executeResync(ctx, group, challenge)
+		for _, member := range group.members {
+			c.invalidateTaskStatistics(member.ID)
+		}
+		if err != nil {
+			return err
+		}
+		return c.resumeTableWorkers(c.store.tableWorkers(id))
+	})
 }
 
 func (c *Controller) checkResyncDDL(ctx context.Context, task Task) error {
@@ -300,18 +309,16 @@ func (c *Controller) checkPostgresResyncPeer(ctx context.Context, db targetQueri
 	return same, nil
 }
 
-func (c *Controller) executeResync(ctx context.Context, task Task, challenge resyncChallenge) error {
-	if err := c.checkResyncDDL(ctx, task); err != nil {
-		return err
-	}
+func (c *Controller) executeResync(ctx context.Context, group resyncGroup, challenge resyncChallenge) error {
+	task := group.combined
 	db, err := c.openResyncTarget(ctx, task)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
 	engine := targetEngine(task)
-	existing := targetTableMode(task) == TargetTableModeExisting
 	targets := resyncTargets(task)
+	keep, _ := group.splitTargets(targets)
 	claims, ddlTargets := targets, targets
 	var session resyncSQL
 	var tx *sql.Tx
@@ -330,10 +337,11 @@ func (c *Controller) executeResync(ctx context.Context, task Task, challenge res
 		defer conn.Close()
 		session = conn
 	}
-	if engine != "tidb" && existing {
-		check := mappedTargetTablesCheck(ctx, session, task, "")
-		if !check.OK {
-			return errors.New(check.Detail)
+	for _, member := range group.members {
+		if engine != "tidb" && targetTableMode(member) == TargetTableModeExisting {
+			if check := mappedTargetTablesCheck(ctx, session, member, ""); !check.OK {
+				return errors.New(check.Detail)
+			}
 		}
 	}
 	if engine == "postgres" {
@@ -341,7 +349,7 @@ func (c *Controller) executeResync(ctx context.Context, task Task, challenge res
 		if err != nil {
 			return err
 		}
-		if existing && len(scope.roots) != len(targets) {
+		if existingRoots, _ := group.splitTargets(scope.roots); len(existingRoots) != len(keep) {
 			return errors.New("部分目标表已不存在，请重新核对目标表")
 		}
 		claims, ddlTargets = scope.claimed, scope.roots
@@ -361,10 +369,16 @@ func (c *Controller) executeResync(ctx context.Context, task Task, challenge res
 			return err
 		}
 	}
-	statements, err := resyncTableStatements(ctx, session, task, ddlTargets, existing)
+	keep, recreate := group.splitTargets(ddlTargets)
+	statements, err := resyncTableStatements(ctx, session, task, keep, true)
 	if err != nil {
 		return err
 	}
+	drops, err := resyncTableStatements(ctx, session, task, recreate, false)
+	if err != nil {
+		return err
+	}
+	statements = append(statements, drops...)
 
 	var resolvePostgresAlias func(Task) (bool, error)
 	if engine == "postgres" {
@@ -374,29 +388,17 @@ func (c *Controller) executeResync(ctx context.Context, task Task, challenge res
 	}
 	// Reserve the verified physical scope before retiring local recovery state.
 	return c.runner.fullResync(ctx, task.ID, challenge.Fingerprint, claims, resolvePostgresAlias, func(ctx context.Context, task Task) error {
-		if nativeTiDBTask(task) {
-			stateFile := c.store.path(task.ID, "tidb-native.json")
-			bootstrapPath := c.store.path(task.ID, nativeBootstrapFile)
-			if _, err := os.Stat(stateFile); os.IsNotExist(err) {
-				if _, err := os.Stat(bootstrapPath); !os.IsNotExist(err) {
-					return errors.New("缺少原生 TiDB 恢复点，无法核对现有引导状态的任务身份")
-				}
-			}
-			if err := deleteTiDBFeed(ctx, task, stateFile); err != nil {
+		for _, member := range group.members {
+			if err := c.resetNativeMember(ctx, member); err != nil {
 				return err
 			}
-			for _, path := range []string{bootstrapPath, stateFile} {
-				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-			}
 		}
-		if engine == "tidb" && existing {
+		if engine == "tidb" && len(keep) > 0 {
 			if _, err := session.ExecContext(ctx, "SET FOREIGN_KEY_CHECKS = 0"); err != nil {
 				return fmt.Errorf("关闭目标表外键检查失败: %w", err)
 			}
 		}
-		if err := c.applyResyncReset(ctx, session, task, statements, len(ddlTargets)); err != nil {
+		if err := c.applyResyncReset(ctx, session, group, statements, len(ddlTargets)); err != nil {
 			return err
 		}
 		if tx != nil {
@@ -466,13 +468,15 @@ func resyncTableStatements(ctx context.Context, db resyncSQL, task Task, targets
 	return statements, nil
 }
 
-func (c *Controller) applyResyncReset(ctx context.Context, db resyncSQL, task Task, statements []resyncTableStatement, total int) error {
+func (c *Controller) applyResyncReset(ctx context.Context, db resyncSQL, group resyncGroup, statements []resyncTableStatement, total int) error {
+	task := group.combined
+	action := group.action()
 	for index, stmt := range statements {
-		if err := c.updateResyncProgress(task.ID, "targets", "正在准备 "+stmt.name+"；"+resyncResetAction(task), index, total); err != nil {
+		if err := c.updateResyncProgress(task.ID, "targets", "正在准备 "+stmt.name+"；"+action, index, total); err != nil {
 			return err
 		}
 		if _, err := db.ExecContext(ctx, stmt.sql); err != nil {
-			if targetEngine(task) == "oracle" && targetTableMode(task) != TargetTableModeExisting && targetTableMissing(task, err) {
+			if targetEngine(task) == "oracle" && strings.HasPrefix(stmt.sql, "DROP TABLE ") && targetTableMissing(task, err) {
 				continue
 			}
 			return fmt.Errorf("清理目标表 %s 失败: %w", stmt.name, err)
@@ -481,7 +485,12 @@ func (c *Controller) applyResyncReset(ctx context.Context, db resyncSQL, task Ta
 	if err := c.updateResyncProgress(task.ID, "checkpoints", "目标表已准备，正在清理旧断点和读取策略", total, total); err != nil {
 		return err
 	}
-	return deleteTaskCheckpoints(ctx, db, task)
+	for _, member := range group.members {
+		if err := deleteTaskCheckpoints(ctx, db, member); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func deleteTaskCheckpoints(ctx context.Context, db resyncSQL, task Task) error {
@@ -619,6 +628,9 @@ func (r *runner) resyncCandidateLocked(id string) (Task, error) {
 	if !ok {
 		return Task{}, os.ErrNotExist
 	}
+	if task.joinRecoveryError != "" {
+		return Task{}, errors.New(task.joinRecoveryError)
+	}
 	if err := validateEditionTask(task); err != nil {
 		return Task{}, err
 	}
@@ -668,8 +680,10 @@ func (s *store) clearResyncLogs(task Task) error {
 	s.writeCountersMu.Lock()
 	defer s.writeCountersMu.Unlock()
 	for _, kind := range kinds(task) {
-		if err := os.Remove(s.path(task.ID, kind+"-write-counters.json")); err != nil && !os.IsNotExist(err) {
-			return err
+		for _, suffix := range []string{"-write-counters.json", "-committed-write-counters.json"} {
+			if err := os.Remove(s.path(task.ID, kind+suffix)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
 		}
 		if err := os.WriteFile(s.path(task.ID, kind+".log"), nil, 0600); err != nil {
 			return err
@@ -678,100 +692,37 @@ func (s *store) clearResyncLogs(task Task) error {
 	return nil
 }
 
-func (r *runner) fullResync(ctx context.Context, id, fingerprint string, claims []resyncRelation, resolvePostgresAlias func(Task) (bool, error), reset func(context.Context, Task) error) error {
-	r.mu.Lock()
-	task, err := r.resyncCandidateLocked(id)
-	if err != nil {
-		r.mu.Unlock()
-		return err
-	}
-	if resyncFingerprint(task) != fingerprint {
-		r.mu.Unlock()
-		return errors.New("任务配置或状态已变化，请重新确认")
-	}
-	if err := r.requireNoResidualProcesses(task); err != nil {
-		r.mu.Unlock()
-		return err
-	}
-	if hasExchangeType(task) {
-		if checks := exchangeBinaryChecks(ctx, r.cdc, task); !allChecksPass(checks) {
-			r.mu.Unlock()
-			return fmt.Errorf("软删除引擎能力检查失败，未清理目标或检查点: %s", checks[0].Detail)
-		}
-	}
-	if err := r.requireTargetRelationsAvailable(task, claims, resolvePostgresAlias); err != nil {
-		r.mu.Unlock()
-		return err
-	}
-	previousState := task.State
-	r.resyncing[id] = true
-	r.resyncClaims[id] = claims
-	if err := r.store.update(id, func(current *Task) error {
+func (r *runner) beginResync(task Task, total int) error {
+	return r.store.update(task.ID, func(current *Task) error {
 		current.State, current.Error, current.AutoResume = "resetting", "", false
 		current.ResyncPending = true
 		current.SCNSync = nil
 		now := time.Now().UTC().Format(time.RFC3339)
-		current.ResyncProgress = &ResyncProgress{Stage: "local", Detail: "正在清理旧的本地基线状态", Total: len(resyncTargetObjects(task)), StartedAt: now, UpdatedAt: now}
+		current.ResyncProgress = &ResyncProgress{Stage: "local", Detail: "正在清理旧的本地基线状态", Total: total, StartedAt: now, UpdatedAt: now}
 		if hasExchangeType(task) {
 			current.ExchangeTypeResnapshot = true
 		}
 		current.PID, current.PIDs, current.NextRestartAt = 0, nil, ""
 		return nil
-	}); err != nil {
-		delete(r.resyncing, id)
-		delete(r.resyncClaims, id)
-		r.mu.Unlock()
-		return err
-	}
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		delete(r.resyncClaims, id)
-		r.mu.Unlock()
-	}()
+	})
+}
 
-	// This durable reset intent blocks normal/automatic starts if cleanup or
-	// target reset is interrupted. Discard local baselines before target DDL.
-	resetErr := r.clearSourceState(task)
-	if resetErr == nil {
-		resetErr = reset(ctx, task)
-	}
-	if resetErr == nil {
-		resetErr = r.store.clearResyncLogs(task)
-	}
-	if resetErr == nil {
-		for _, kind := range kinds(task) {
-			// Isolation may have been disabled since the previous baseline.
-			for _, suffix := range []string{"-objects.json", "-object-retries.json"} {
-				if err := os.Remove(r.store.path(id, kind+suffix)); err != nil && !os.IsNotExist(err) {
-					resetErr = err
-					break
-				}
-			}
-			if resetErr != nil {
-				break
-			}
-			if err := os.RemoveAll(r.store.path(id, "diff-"+kind)); err != nil {
-				resetErr = err
-				break
-			}
-		}
-	}
-	r.mu.Lock()
-	delete(r.resyncing, id)
-	state := "stopped"
-	message := ""
+func (r *runner) finishResync(task Task, resetErr error) error {
+	state, message := "stopped", ""
 	if resetErr != nil {
-		state, message = previousState, "重新全量同步准备失败: "+resetErr.Error()
+		state, message = task.State, "重新全量同步准备失败: "+resetErr.Error()
 	}
-	updateErr := r.store.update(id, func(current *Task) error {
+	return r.store.update(task.ID, func(current *Task) error {
 		current.State, current.Error, current.AutoResume = state, message, false
 		current.StopResult, current.StopRequestedAt, current.LastExitReason = nil, "", ""
 		current.Compare, current.CompareStartedAt, current.LastComparedAt = "", "", ""
 		current.LastCompareTrigger, current.NextCompareAt = "", ""
 		current.CompareObjects, current.LastCompareObjects = nil, nil
+		current.LastCompareSelection, current.LastFullComparedAt = nil, ""
+		current.CompareScope, current.LastCompareScope = "", ""
 		if resetErr == nil {
 			current.ResyncPending = false
+			current.merged = nil
 			current.ResyncProgress = nil
 			current.BaselinePending, current.BaselineSourceTaskID = false, ""
 			// a new snapshot tries the capture of changes again: an
@@ -791,12 +742,119 @@ func (r *runner) fullResync(ctx context.Context, id, fingerprint string, claims 
 		current.PID, current.PIDs = 0, nil
 		return nil
 	})
-	r.mu.Unlock()
-	if resetErr != nil {
-		return resetErr
+}
+
+func (r *runner) clearResetArtifacts(task Task) error {
+	if err := r.store.clearResyncLogs(task); err != nil {
+		return err
 	}
-	if updateErr != nil {
-		return updateErr
+	for _, kind := range kinds(task) {
+		entries, err := os.ReadDir(r.store.path(task.ID, ""))
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), kind+"-objects.json.") && strings.HasSuffix(entry.Name(), ".mapping.json.excluded.json") {
+				if err := os.Remove(r.store.path(task.ID, entry.Name())); err != nil {
+					return err
+				}
+			}
+		}
+		for _, suffix := range []string{"-objects.json", "-object-retries.json"} {
+			if err := os.Remove(r.store.path(task.ID, kind+suffix)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		if err := os.RemoveAll(r.store.path(task.ID, "diff-"+kind)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runner) reserveResync(ctx context.Context, id, fingerprint string, claims []resyncRelation, resolvePostgresAlias func(Task) (bool, error)) (resyncGroup, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	group, err := r.resyncGroupLocked(id)
+	if err != nil {
+		return resyncGroup{}, err
+	}
+	if group.fingerprint() != fingerprint {
+		return resyncGroup{}, errors.New("任务配置或状态已变化，请重新确认")
+	}
+	for _, member := range group.members {
+		if err := r.requireNoResidualProcesses(member); err != nil {
+			return resyncGroup{}, err
+		}
+		if hasExchangeType(member) {
+			if checks := exchangeBinaryChecks(ctx, r.cdc, member); !allChecksPass(checks) {
+				return resyncGroup{}, fmt.Errorf("软删除引擎能力检查失败，未清理目标或检查点: %s", checks[0].Detail)
+			}
+		}
+	}
+	if err := r.requireTargetRelationsAvailable(group.combined, claims, resolvePostgresAlias); err != nil {
+		return resyncGroup{}, err
+	}
+	// Mark the parent first. Even a crash between writes then prevents
+	// startup of every worker until the user repeats the confirmed reset.
+	for i, member := range group.members {
+		total := len(member.Objects)
+		if i == 0 {
+			total = len(group.combined.Objects)
+		}
+		if err := r.beginResync(member, total); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				previous := group.members[j]
+				delete(r.resyncing, previous.ID)
+				err = errors.Join(err, r.finishResync(previous, err))
+			}
+			return resyncGroup{}, err
+		}
+		r.resyncing[member.ID] = true
+	}
+	r.resyncClaims[id] = claims
+	return group, nil
+}
+
+func (r *runner) fullResync(ctx context.Context, id, fingerprint string, claims []resyncRelation, resolvePostgresAlias func(Task) (bool, error), reset func(context.Context, Task) error) error {
+	group, err := r.reserveResync(ctx, id, fingerprint, claims, resolvePostgresAlias)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		r.mu.Lock()
+		delete(r.resyncClaims, id)
+		r.mu.Unlock()
+	}()
+
+	for _, member := range group.members {
+		if err = r.clearSourceState(member); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = reset(ctx, group.combined)
+	}
+	if err == nil {
+		for _, member := range group.members {
+			if err = r.clearResetArtifacts(member); err != nil {
+				break
+			}
+		}
+	}
+	// Finish the parent last. A worker cleanup or persistence failure
+	// leaves it pending, so stale checkpoints cannot be resumed.
+	r.mu.Lock()
+	for i := len(group.members) - 1; i >= 0; i-- {
+		member := group.members[i]
+		delete(r.resyncing, member.ID)
+		if updateErr := r.finishResync(member, err); updateErr != nil {
+			err = errors.Join(err, updateErr)
+		}
+	}
+	r.mu.Unlock()
+	if err != nil {
+		return err
 	}
 	if err := r.start(id); err != nil {
 		_ = r.store.update(id, func(current *Task) error {

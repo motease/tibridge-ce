@@ -115,10 +115,11 @@ type CompareColumn struct {
 // CompareColumns only describes an object already included in the task. The
 // zero-row query also works when catalog metadata access is unavailable.
 func (c *Controller) CompareColumns(ctx context.Context, id, source string) ([]CompareColumn, error) {
-	task, ok := c.store.get(id)
+	task, workers, ok := c.store.groupSnapshot(id)
 	if !ok {
 		return nil, os.ErrNotExist
 	}
+	task = withTableWorkers(task, workers)
 	var object *Object
 	for _, o := range task.Objects {
 		if o.Source == source {

@@ -39,9 +39,9 @@ import (
 type SchemaHistory interface {
 	// Load returns the definition of every table recorded last at or before
 	// the binlog position file:pos.
-	Load(ctx context.Context, file string, pos uint32) ([]*Table, error)
+	Load(ctx context.Context, file string, pos uint64) ([]*Table, error)
 	// Save records definitions that hold from the binlog position file:pos.
-	Save(ctx context.Context, file string, pos uint32, tables []*Table) error
+	Save(ctx context.Context, file string, pos uint64, tables []*Table) error
 }
 
 // untracked is the error of DDL that the definitions cannot follow.

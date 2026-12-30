@@ -196,7 +196,7 @@ func (o *MySQLOptions) complete(snapshotMode string) error {
 }
 
 // parseBinlogPosition parses FILE:POS.
-func parseBinlogPosition(s string) (string, uint32, error) {
+func parseBinlogPosition(s string) (string, uint64, error) {
 	i := strings.LastIndexByte(s, ':')
 	if i <= 0 {
 		return "", 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("the binlog position must be FILE:POS, got " + s)
@@ -205,7 +205,7 @@ func parseBinlogPosition(s string) (string, uint32, error) {
 	if err != nil || pos < 4 {
 		return "", 0, errors.ErrExternalSourceInvalidConfig.GenWithStackByArgs("the binlog position must be FILE:POS, got " + s)
 	}
-	return s[:i], uint32(pos), nil
+	return s[:i], pos, nil
 }
 
 // defaultServerID derives the server_id of the binlog connection from the
@@ -556,7 +556,7 @@ func daylightSaving(loc *time.Location) bool {
 func newMySQLCapture(ctx context.Context, o *Options, target *sql.DB, mapping *externalsource.MappingConfig,
 	db *sql.DB, server *mysqlbinlog.Server, tables, snapshot []*mysqlbinlog.Table, history *mysqlHistory,
 ) (externalsource.Checkpoint, error) {
-	record := func(file string, pos uint32, described []*mysqlbinlog.Table) error {
+	record := func(file string, pos uint64, described []*mysqlbinlog.Table) error {
 		if history == nil {
 			return nil
 		}
@@ -615,7 +615,7 @@ func newMySQLCapture(ctx context.Context, o *Options, target *sql.DB, mapping *e
 	}
 	var (
 		file      string
-		pos       uint32
+		pos       uint64
 		described []*mysqlbinlog.Table
 		err       error
 	)
@@ -636,7 +636,7 @@ func newMySQLCapture(ctx context.Context, o *Options, target *sql.DB, mapping *e
 	return externalsource.Checkpoint{Position: mysqlbinlog.SnapshotPosition(server.UUID, file, pos, snapshot)}, nil
 }
 
-func parseStartPosition(ctx context.Context, position string, db *sql.DB) (string, uint32, error) {
+func parseStartPosition(ctx context.Context, position string, db *sql.DB) (string, uint64, error) {
 	if position != "" {
 		return parseBinlogPosition(position)
 	}
@@ -941,7 +941,7 @@ func mysqlSyncerConfig(o *Options, password string, tlsCfg *tls.Config) (replica
 func ResolveMySQLStart(ctx context.Context, o *Options, request string) (string, string, error) {
 	var at time.Time
 	var file string
-	var pos uint32
+	var pos uint64
 	var err error
 	if request != "current" {
 		if at, err = time.Parse(time.RFC3339Nano, request); err != nil {

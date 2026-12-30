@@ -45,10 +45,10 @@ TiBridge CE 是 TiBridge DTS 的开源版。通过 Web 控制台，你可以一�
 
 ### Linux 安装包
 
-在使用 systemd 的 Linux 主机上，从[发布页](https://github.com/motease/tibridge-ce/releases)下载完整安装包和同名 `.sha256` 文件。以下以 v1.1.0 的 amd64 包为例，arm64 主机请替换包名。
+在使用 systemd 的 Linux 主机上准备完整安装包和同名 `.sha256` 文件。可查看[发布页](https://github.com/motease/tibridge-ce/releases)，也可在对应架构的主机上，从 `v1.2.0` 分支根目录执行 `make package`，在 `dist/` 中获取这两个文件。以下示例适用于 x86_64（amd64）。在 aarch64（arm64）主机上，请将第一行改为 `pkg=tibridge-v1.2.0-linux-arm64.tar.gz`。
 
 ```sh
-pkg=tibridge-v1.1.0-linux-amd64.tar.gz
+pkg=tibridge-v1.2.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -63,18 +63,25 @@ sudo ./install.sh
 
 ### Docker Compose
 
-在装有 Docker Compose 的 Linux 主机上，将 [v1.1.0 的 Compose 模板](https://raw.githubusercontent.com/motease/tibridge-ce/890846fdc5735d2de3b5ee91c423b7382636440a/deploy/docker/docker-compose.yaml)保存为 `docker-compose.yaml`。在同一目录创建 `.env` 并替换密码占位符。密码至少 8 位，包含大小写字母和数字，且不能包含用户名。模板默认使用 amd64 镜像。
+在 Linux 主机上将 [v1.2.0 的 Compose 模板](https://raw.githubusercontent.com/motease/tibridge-ce/8391be689a0d529c3ebca7a25afdbda83b5cc1ef/deploy/docker/docker-compose.yaml)保存为 `docker-compose.yaml`。在同一目录创建 `.env` 并替换密码占位符。密码至少 8 位，包含大小写字母和数字，且不能包含用户名。
+
+在部署主机上运行 `uname -m`。下面的 `.env` 默认使用 x86_64（amd64）镜像。若结果为 `aarch64`（arm64），请注释第一条 `TIBRIDGE_IMAGE`，再取消第二条的注释。
 
 ```dotenv
+# x86_64 (amd64)
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0
+# aarch64 (arm64)
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0-arm64
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为实际密码'
-# arm64 主机取消下一行注释
-# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64
 ```
+
+启动前，用 `docker compose config --images` 核对实际镜像地址。升级已有部署时，只修改原 `.env` 中的 `TIBRIDGE_IMAGE`，保留数据目录和其他配置。
 
 ```sh
 chmod 600 .env
 docker compose config -q &&
+  docker compose pull &&
   docker compose up -d &&
   docker compose ps
 ```

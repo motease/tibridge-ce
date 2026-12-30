@@ -70,11 +70,11 @@ TiBridge CE 由 **Web 管理端**和**同步引擎 Engine** 两个组件组成�
 
 试迁时可以缩小范围，快速验证字段转换和映射。正式切换前，建议暂停源端业务写入，等待在途事务结束和增量追平，清除试迁时的过滤条件，再核对全部待切换表。
 
-**迁移指南**　[Oracle 到 TiDB](https://github.com/motease/tibridge-ce/blob/main/docs/migrate-oracle-to-tidb.zh.md) · [PostgreSQL 到 TiDB](https://github.com/motease/tibridge-ce/blob/main/docs/migrate-postgresql-to-tidb.zh.md) · [SQL Server 到 TiDB](https://github.com/motease/tibridge-ce/blob/main/docs/migrate-sqlserver-to-tidb.zh.md)
+**迁移指南**　[Oracle 到 TiDB](https://github.com/motease/tibridge-ce/blob/v1.2.0/docs/migrate-oracle-to-tidb.zh.md) · [PostgreSQL 到 TiDB](https://github.com/motease/tibridge-ce/blob/v1.2.0/docs/migrate-postgresql-to-tidb.zh.md) · [SQL Server 到 TiDB](https://github.com/motease/tibridge-ce/blob/v1.2.0/docs/migrate-sqlserver-to-tidb.zh.md)
 
 ## 部署与开源社区
 
-TiBridge CE 提供 [Linux 二进制安装包](https://github.com/motease/tibridge-ce/blob/main/deploy/package/README.md) 和 [Docker Compose](https://github.com/motease/tibridge-ce/blob/main/README.zh.md#docker-compose) 两种部署方式，覆盖 amd64 和 arm64 架构。以外部数据库迁入 TiDB 为例，准备一台可以访问两端数据库的 Linux 主机，即可部署管理端和同步引擎。
+TiBridge CE 提供 [Linux 二进制安装包](https://github.com/motease/tibridge-ce/blob/v1.2.0/deploy/package/README.md) 和 [Docker Compose](https://github.com/motease/tibridge-ce/blob/v1.2.0/README.zh.md#docker-compose) 两种部署方式。x86_64（amd64）使用 `v1.2.0` 镜像，aarch64（arm64）使用 `v1.2.0-arm64` 镜像。以外部数据库迁入 TiDB 为例，准备一台可以访问两端数据库的 Linux 主机，即可部署管理端和同步引擎。
 
 首次评估建议选择有稳定主键、字段类型能代表实际业务的普通表。表结构、全量和增量可以放在同一次试迁中验证。视图、存储过程和应用里的数据库专用 SQL 需要另外评估。
 

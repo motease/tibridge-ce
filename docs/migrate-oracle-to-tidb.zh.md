@@ -31,21 +31,21 @@ Web 负责配置和启停任务，Engine 连接两端数据库。任务中断后
 
 ## 2. 环境准备
 
-在能访问 Oracle 监听服务和 TiDB SQL 端口的 Linux 主机上，任选下面一种方式安装 TiBridge CE。Oracle 源连接使用普通 TCP，应走受控网络。使用 Docker 时，还要确认容器内能解析并访问两个数据库地址。以下以 `v1.1.0`、SQLite 元数据库和本机 `8080` 端口为例。
+在能访问 Oracle 监听服务和 TiDB SQL 端口的 Linux 主机上，任选下面一种方式安装 TiBridge CE。Oracle 源连接使用普通 TCP，应走受控网络。使用 Docker 时，还要确认容器内能解析并访问两个数据库地址。以下以 `v1.2.0`、SQLite 元数据库和本机 `8080` 端口为例。
 
 ### 方式一：使用 Linux 二进制包（bin）
 
-**准备安装包。** 以下步骤使用含 `install.sh`、前端页面和 `tibridge.conf` 的完整 Linux 安装包。将安装包和配套的 `.sha256` 放在同一目录。若手头只有发布页的 `-bin.tar.gz`，其中只有三个可执行文件；需要使用下列安装脚本时，可先按[打包说明](https://github.com/motease/tibridge-ce/blob/67bd8c78b2625a173f00b37bd7195436ba893ce7/deploy/package/README.md#从源码打包)生成完整包。[v1.1.0 发布包](https://github.com/motease/tibridge-ce/releases/tag/v1.1.0)
+准备与主机架构匹配的完整安装包及同名 `.sha256` 文件。完整包包含 `install.sh`、前端页面和 `tibridge.conf`。如需从源码生成完整包，参阅[打包说明](../deploy/package/README.md#从源码打包)。
 
 ```sh
-# Run this in the directory containing the full installer archive and its SHA-256 file.
-pkg=tibridge-v1.1.0-linux-amd64.tar.gz
+# aarch64（arm64）主机请将下一行改为 pkg=tibridge-v1.2.0-linux-arm64.tar.gz
+pkg=tibridge-v1.2.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
 ```
 
-打开 `tibridge.conf`，填写首次登录使用的 `INITIAL_ADMIN_USERNAME` 和 `INITIAL_ADMIN_PASSWORD`。默认使用 SQLite，元数据库位于 `/opt/tibridge-ce/data/metadata.db`。需要使用已有的 MySQL 或 PostgreSQL 实例时，在同一文件里配置连接。具体参数见[安装与升级说明](https://github.com/motease/tibridge-ce/blob/main/deploy/package/README.md)。
+打开 `tibridge.conf`，填写首次登录使用的 `INITIAL_ADMIN_USERNAME` 和 `INITIAL_ADMIN_PASSWORD`。默认使用 SQLite，元数据库位于 `/opt/tibridge-ce/data/metadata.db`。需要使用已有的 MySQL 或 PostgreSQL 实例时，在同一文件里配置连接。具体参数见[安装与升级说明](../deploy/package/README.md)。
 
 ```sh
 chmod 600 tibridge.conf
@@ -53,34 +53,37 @@ sudo ./install.sh
 curl -fsS http://127.0.0.1:8080/api/ready
 ```
 
-返回的 `status` 和 `ticdc` 都是 `ready` 时，在本机浏览器打开 `http://127.0.0.1:8080`，用刚才配置的账号登录。[完整安装包的安装步骤](https://github.com/motease/tibridge-ce/blob/a0a13be127c109c985db1c7009fa7329cd543064/deploy/package/README.md#安装)
+返回的 `status` 和 `ticdc` 都是 `ready` 时，在本机浏览器打开 `http://127.0.0.1:8080`，用刚才配置的账号登录。
 
 ### 方式二：使用 Docker Compose
 
-在装有 Docker Engine 和 Compose 插件的 Linux 主机上执行 `docker compose version`。镜像已经包含 Web 页面和同步引擎。创建部署目录，下载项目的 Compose 文件。`v1.1.0` 模板中的管理员密码变量需改为 Compose 支持的必填写法，下面的 `sed` 命令只改这一行。
+在装有 Docker Engine 和 Compose 插件的 Linux 主机上创建部署目录，下载 v1.2.0 的 Compose 模板。
 
 ```sh
 mkdir -p "/data1/tibridge-compose" && cd "/data1/tibridge-compose"
-curl -fL -o docker-compose.yaml https://github.com/motease/tibridge-ce/blob/main/deploy/docker/docker-compose.yaml
+curl -fL -o docker-compose.yaml https://raw.githubusercontent.com/motease/tibridge-ce/8391be689a0d529c3ebca7a25afdbda83b5cc1ef/deploy/docker/docker-compose.yaml
 touch .env && chmod 600 .env
 ```
 
-编辑同目录的 `.env`，把密码占位符替换成实际密码。下例为 amd64，arm64 主机将镜像标签改为 `v1.1.0-arm64`。容器以 UID/GID `10001:10001` 运行，宿主机的 `/srv/tibridge/data` 挂载到容器内的 `/var/lib/tibridge`，用于保存元数据库、任务状态和日志。
+在部署主机上运行 `uname -m`。下面的 `.env` 默认使用 x86_64（amd64）镜像。若结果为 `aarch64`（arm64），请注释第一条 `TIBRIDGE_IMAGE`，再取消第二条的注释。将管理员密码占位符替换为实际密码。
 
 ```dotenv
-TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0
+# x86_64 (amd64)
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0
+# aarch64 (arm64)
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0-arm64
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为实际密码'
-# Publish the web console on all host interfaces. Use 127.0.0.1 for local access only.
-WEB_HOST=0.0.0.0
+WEB_HOST=127.0.0.1
 WEB_PORT=8080
 DATA_DIR=/srv/tibridge/data
 ```
 
+启动前，用 `docker compose config --images` 核对实际镜像地址。
 
 ```sh
-docker compose --env-file .env -f docker-compose.yaml up -d
-docker compose --env-file .env -f docker-compose.yaml ps
+docker compose config -q && docker compose pull && docker compose up -d
+docker compose ps
 ```
 
 Compose 默认以 root 运行服务，首次启动时会创建 `DATA_DIR`。需要使用其他用户时，在 `.env` 中设置 `TIBRIDGE_USER`（例如 `1000:1000`），并授予该用户对数据目录和已有文件的写权限。

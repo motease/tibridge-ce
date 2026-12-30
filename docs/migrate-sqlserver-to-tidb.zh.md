@@ -53,15 +53,15 @@ GO
 
 ## 2. 环境准备
 
-在能连接两端数据库的 Linux 主机上部署 TiBridge CE。示例使用 `v1.1.0` 和内置 SQLite 元数据库，SQL Server 监听 `1433`，TiDB SQL 服务监听 `4000`。当前 Web 连接 SQL Server 时设置了 `encrypt=disable`，请在受控网络中部署。使用 Docker 时还需确认容器能解析并访问两个数据库地址。
+在能连接两端数据库的 Linux 主机上部署 TiBridge CE。示例使用 `v1.2.0` 和内置 SQLite 元数据库，SQL Server 监听 `1433`，TiDB SQL 服务监听 `4000`。当前 Web 连接 SQL Server 时设置了 `encrypt=disable`，请在受控网络中部署。使用 Docker 时还需确认容器能解析并访问两个数据库地址。
 
 ### 方式一：使用 Linux 二进制包（bin）
 
-准备与主机架构匹配的完整安装包和同名 `.sha256` 文件。安装包中应有 `install.sh`、`tibridge.conf`、`bin/` 和 `ui/`。如果拿到的压缩包只有三个可执行文件，可在目标架构的 Linux 构建机上进入项目根目录执行 `make package`，从 `dist/` 取完整包。安装机需要 systemd、Python 3.6+ 和 root 权限。[Linux 打包与安装说明](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/deploy/package/README.md)
+准备与主机架构匹配的完整安装包和同名 `.sha256` 文件。安装包中应有 `install.sh`、`tibridge.conf`、`bin/` 和 `ui/`。如果拿到的压缩包只有三个可执行文件，可在目标架构的 Linux 构建机上进入项目根目录执行 `make package`，从 `dist/` 取完整包。安装机需要 systemd、Python 3.6+ 和 root 权限。[Linux 打包与安装说明](../deploy/package/README.md)
 
 ```sh
-# For arm64, use the matching linux-arm64 archive.
-pkg=tibridge-v1.1.0-linux-amd64.tar.gz
+# aarch64（arm64）主机请将下一行改为 pkg=tibridge-v1.2.0-linux-arm64.tar.gz
+pkg=tibridge-v1.2.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -77,24 +77,31 @@ systemctl status tibridge-ce.service --no-pager
 
 ### 方式二：使用 Docker Compose
 
-安装 Docker Engine 和 Compose 插件后，创建部署目录并下载[项目的 Compose 文件](https://github.com/motease/tibridge-ce/blob/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/deploy/docker/docker-compose.yaml)。
+在装有 Docker Engine 和 Compose 插件的 Linux 主机上创建部署目录，下载 v1.2.0 的 Compose 模板。
 
 ```sh
 mkdir -p ~/tibridge-compose && cd ~/tibridge-compose
-curl -fL -o docker-compose.yaml https://raw.githubusercontent.com/motease/tibridge-ce/58ec78538f9c7c61372dc71bab14dc3d5f7cf40e/deploy/docker/docker-compose.yaml
+curl -fL -o docker-compose.yaml https://raw.githubusercontent.com/motease/tibridge-ce/8391be689a0d529c3ebca7a25afdbda83b5cc1ef/deploy/docker/docker-compose.yaml
 touch .env && chmod 600 .env
 ```
 
-将以下内容写入 `.env` 并替换密码。arm64 主机使用 `v1.1.0-arm64` 标签。容器把元数据库、任务文件和日志保存在宿主机的 `DATA_DIR` 中。服务默认以 root 运行，指定 `TIBRIDGE_USER` 时要给对应用户授予数据目录的读写权限。
+在部署主机上运行 `uname -m`。下面的 `.env` 默认使用 x86_64（amd64）镜像。若结果为 `aarch64`（arm64），请注释第一条 `TIBRIDGE_IMAGE`，再取消第二条的注释。将管理员密码占位符替换为实际密码。
 
 ```dotenv
-TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0
+# x86_64 (amd64)
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0
+# aarch64 (arm64)
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0-arm64
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='替换为实际强密码'
 WEB_HOST=127.0.0.1
 WEB_PORT=8080
 DATA_DIR=/srv/tibridge/data
 ```
+
+容器默认以 root 运行，`DATA_DIR` 保存元数据库、任务文件和日志。若设置 `TIBRIDGE_USER`，请先授予对应 UID/GID 对该目录和已有文件的读写权限。
+
+启动前，用 `docker compose config --images` 核对实际镜像地址。
 
 ```sh
 docker compose config -q && docker compose pull && docker compose up -d

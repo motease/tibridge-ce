@@ -4,7 +4,7 @@ Linux 安装包采用 `.tar.gz` 格式。安装机需要 systemd、bash、Python
 
 ## 安装
 
-在安装包和同名 `.sha256` 所在目录校验并解压。下面以 v1.2.0 的 Linux amd64 包为例，其他版本或架构请替换第一行的包名。
+在安装包和同名 `.sha256` 所在目录校验并解压。下面以 v1.2.0 的 Linux x86_64（amd64）包为例。在 aarch64（arm64）主机上，请将第一行改为 `pkg=tibridge-v1.2.0-linux-arm64.tar.gz`。
 
 ```sh
 pkg=tibridge-v1.2.0-linux-amd64.tar.gz

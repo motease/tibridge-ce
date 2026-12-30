@@ -45,10 +45,10 @@ Choose either deployment option. The host must be able to reach both databases. 
 
 ### Linux installer
 
-On a Linux host running systemd, download the full installer and its matching `.sha256` file from the [release page](https://github.com/motease/tibridge-ce/releases). This example uses v1.1.0 for amd64. On arm64, substitute the corresponding filename.
+On a Linux host running systemd, use the full installer and its matching `.sha256` file. Check the [release page](https://github.com/motease/tibridge-ce/releases) or run `make package` from the root of the `v1.2.0` branch on the target architecture and use the files in `dist/`. The example uses the x86_64 (amd64) installer. On aarch64 (arm64), set `pkg=tibridge-v1.2.0-linux-arm64.tar.gz` instead.
 
 ```sh
-pkg=tibridge-v1.1.0-linux-amd64.tar.gz
+pkg=tibridge-v1.2.0-linux-amd64.tar.gz
 sha256sum -c "$pkg.sha256" &&
   tar -xzf "$pkg" &&
   cd "${pkg%.tar.gz}"
@@ -63,18 +63,25 @@ sudo ./install.sh
 
 ### Docker Compose
 
-On a Linux host with Docker Compose, save the [Compose template for v1.1.0](https://raw.githubusercontent.com/motease/tibridge-ce/890846fdc5735d2de3b5ee91c423b7382636440a/deploy/docker/docker-compose.yaml) as `docker-compose.yaml`. In the same directory, create `.env` and replace the password placeholder. Use at least eight characters with uppercase and lowercase letters and a digit, and keep the username out of the password. The template defaults to the amd64 image.
+Save the [v1.2.0 Compose template](https://raw.githubusercontent.com/motease/tibridge-ce/8391be689a0d529c3ebca7a25afdbda83b5cc1ef/deploy/docker/docker-compose.yaml) as `docker-compose.yaml` on the Linux host. Create `.env` in the same directory. Replace the password placeholder with at least eight characters, including uppercase and lowercase letters and a digit. Keep the username out of the password.
+
+Run `uname -m` on the host. The example selects x86_64 (amd64) by default. For `aarch64` (arm64), comment out the first `TIBRIDGE_IMAGE` line and uncomment the second.
 
 ```dotenv
+# x86_64 (amd64)
+TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0
+# aarch64 (arm64)
+# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.2.0-arm64
 INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD='replace-with-your-password'
-# Uncomment on arm64:
-# TIBRIDGE_IMAGE=registry.cn-hangzhou.aliyuncs.com/tibridge/tibridge-ce:v1.1.0-arm64
 ```
+
+Check the output of `docker compose config --images` before starting the service. If you are upgrading, update only `TIBRIDGE_IMAGE` in your existing `.env` to keep your data directory and other settings.
 
 ```sh
 chmod 600 .env
 docker compose config -q &&
+  docker compose pull &&
   docker compose up -d &&
   docker compose ps
 ```
